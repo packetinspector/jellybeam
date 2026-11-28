@@ -9,13 +9,18 @@ trap 'pkill -P $$ 2>/dev/null; rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/stop"
 
 # Fake docker: `compose up` succeeds, `compose exec ... cat /proc/meminfo` reports $T/free_mb,
-# a daemon stop is logged with the slot count at that moment, `stats` lists two containers.
+# a daemon stop is logged with the slot count at that moment, `stats` lists two containers,
+# `ps` lists this checkout's container (aaa) and another (bbb); exec into either is logged.
 cat > "$T/bin/docker" <<EOF
 #!/bin/bash
 case "\$*" in
   *meminfo*) echo "MemAvailable: \$(( \$(cat "$T/free_mb") * 1024 )) kB" ;;
   *gradlew\ --stop*otlinCompileDaemon*) echo "stop slots=\$(ls -d "$T/slots"/slot.* 2>/dev/null | wc -l | tr -d ' ')" >> "$T/docker.log" ;;
   stats*) printf '%s\n' '112MiB / 7.8GiB small-wt-android-build-arm64-1' '3.8GiB / 7.8GiB big-wt-android-build-arm64-1' ;;
+  compose\ ps\ -q*) echo aaa111 ;;
+  ps\ -q*) printf '%s\n' aaa bbb ;;
+  exec\ aaa*|exec\ bbb*) echo "elsewhere \$2" >> "$T/elsewhere.log" ;;
+  inspect*) echo /bbb-wt ;;
 esac
 exit 0
 EOF
@@ -122,9 +127,10 @@ check "release with empty queue keeps daemons" "" "$(cat "$T/docker.log")"
 
 # No slot held, head blocked on memory: head and the waiter behind it each stop their own
 # idle daemons once, and the wait line names the largest container.
-free 500; : > "$T/docker.log"
+free 500; : > "$T/docker.log"; : > "$T/elsewhere.log"
 holder i; sleep 0.5; holder k; sleep 2.5
 check "memory-blocked waiters stop own daemons once each" "stop slots=0 stop slots=0" "$(tr '\n' ' ' < "$T/docker.log" | sed 's/ $//')"
+check "then each checks other containers once, never its own" "elsewhere bbb elsewhere bbb" "$(tr '\n' ' ' < "$T/elsewhere.log" | sed 's/ $//')"
 grep -q 'waiting .* to run i: .*no build running, largest container: big-wt-android-build-arm64-1 3891 MB' "$T/err"
 check "wait line names the largest container" 0 $?
 free 7000; wait_log "i capped=0" 5; check "idle waiter admitted once memory frees" 0 $?

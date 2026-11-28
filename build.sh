@@ -20,6 +20,9 @@ build_image() {
 # Apple Silicon, the default; Dockerfile.arm64) or android-build (amd64 under
 # Rosetta; Dockerfile). See docs/06-build-container.md "Two images".
 SERVICE="${JELLYBEAM_BUILD_SERVICE:-android-build-arm64}"
+# docs/06 "Host test target": Rust test and lint builds link inside the container, off the bind
+# mount, where links failed on missing rcgu.o files; the APK build keeps the shared target.
+HOST_TARGET="${JELLYBEAM_HOST_TARGET_DIR:-/var/tmp/jellybeam-host-target}"
 . tools/build-admission.sh
 # A capped run (admitted beside another build) gets a single-use daemon: its smaller heap
 # would otherwise leave a second idle daemon holding memory beside the warm one.
@@ -92,11 +95,11 @@ case "${1:-shell}" in
         echo "Running Rust workspace tests (host arch, proves the container toolchain)..."
         # JELLYBEAM_TEST_JOBS caps cargo's parallel compiles (default 2) so the
         # memory-limited build container is not exhausted (docs/06).
-        run_cmd env "CARGO_BUILD_JOBS=${JELLYBEAM_TEST_JOBS:-2}" bash -c 'cd /app/core && cargo test --workspace'
+        run_cmd env "CARGO_BUILD_JOBS=${JELLYBEAM_TEST_JOBS:-2}" "CARGO_TARGET_DIR=$HOST_TARGET" bash -c 'cd /app/core && cargo test --workspace'
         ;;
     lint-rust)
         echo "Rust format + clippy (warnings are errors)..."
-        run_cmd env "CARGO_BUILD_JOBS=${JELLYBEAM_TEST_JOBS:-2}" bash -c 'cd /app/core && { cargo fmt --all --check; f=$?; cargo clippy --workspace -- -D warnings; c=$?; echo "fmt=$f clippy=$c"; [ $f -eq 0 ] && [ $c -eq 0 ]; }'
+        run_cmd env "CARGO_BUILD_JOBS=${JELLYBEAM_TEST_JOBS:-2}" "CARGO_TARGET_DIR=$HOST_TARGET" bash -c 'cd /app/core && { cargo fmt --all --check; f=$?; cargo clippy --workspace -- -D warnings; c=$?; echo "fmt=$f clippy=$c"; [ $f -eq 0 ] && [ $c -eq 0 ]; }'
         ;;
     test)
         ./build.sh test-rust

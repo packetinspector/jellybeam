@@ -19,6 +19,8 @@ Want more Rust? [Try out Jellybeam on your Mac.](https://github.com/packetinspec
 - **More Direct Play than you're used to.** The TV's decoders are probed, not assumed. Files other clients transcode play as files here.
 - **TrueHD, DTS, DTS-HD, Atmos, HDR10, Dolby Vision.** Decoded on the device or passed straight through. The server stays cool.
 - **Seerr is built in.** Trending, upcoming, search, request. From the couch, with the remote.
+- **QuickView, a second Home built around what you're watching.** One row per show or movie in progress: its season map, how much is left, and the next move one press away. Then what's new, your libraries by how much time you have, and Shuffle across favorites, collections or genres.
+- **Lock any account with a pattern.** Draw 4 to 12 presses on the remote's arrows, set from Manage Servers. A forgotten pattern never locks you out of removing the server.
 - **Your music library, too.** Albums, artists, songs, playlists and genres. Gapless, Direct Play, lyrics, a queue, and it keeps playing while you browse or leave the app.
 - **Watch together.** Jellyfin's own SyncPlay, no plugin. Start a room from any title and everyone's pause and seek moves the whole group, each with their own audio and subtitles.
 - **A player that was designed, not inherited.** Glyph-only OSD, chapter ticks, skips per segment type.
@@ -32,6 +34,8 @@ Want more Rust? [Try out Jellybeam on your Mac.](https://github.com/packetinspec
 
 <p align="center"><img src="docs/readme/screens/home.webp" width="100%" alt="Home: a Continue Watching hero with Continue Watching and Next Up shelves"></p>
 
+<p align="center"><img src="docs/readme/screens/quickview.webp" width="100%" alt="QuickView: shows and movies in progress, one row open with its poster, progress and Resume buttons"></p>
+
 <table>
 <tr>
 <td width="50%"><img src="docs/readme/screens/detail.webp" alt="A movie detail page with cast and the file's format strip"></td>
@@ -43,7 +47,7 @@ Want more Rust? [Try out Jellybeam on your Mac.](https://github.com/packetinspec
 </tr>
 </table>
 
-<sub>Screenshots use public-domain films and Blender Foundation open movies (CC BY) on a demo server.</sub>
+<sub>Screenshots use public-domain films and shows and Blender Foundation open movies (CC BY) on a demo server.</sub>
 
 <br>
 

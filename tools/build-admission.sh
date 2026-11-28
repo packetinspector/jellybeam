@@ -74,8 +74,7 @@ _adm_reclaim() {
     done
 }
 
-# Stops this checkout's idle Gradle and Kotlin daemons (never another container's): a warm
-# daemon holds GBs after its build, which no other waiter can free.
+# Stops this checkout's idle Gradle and Kotlin daemons: a warm daemon holds GBs after its build.
 _adm_stop_own_daemons() {
     echo "build-queue: stopping $(basename "$PWD")'s idle Gradle/Kotlin daemons ($1)" >&2
     docker compose exec -T "$SERVICE" sh -c '
@@ -84,6 +83,29 @@ _adm_stop_own_daemons() {
             c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null) || continue
             case "$c" in *[K]otlinCompileDaemon*) kill "${d#/proc/}" 2>/dev/null ;; esac
         done' >/dev/null 2>&1
+}
+
+# Stops idle Gradle/Kotlin daemons in other checkouts' build containers, called only while no
+# slot is held and memory alone blocks the queue: a container is idle when no Gradle client,
+# cargo or rustc runs in it, so a build started outside build.sh is never touched.
+_adm_stop_idle_daemons_elsewhere() {
+    local own c
+    own=$(docker compose ps -q "$SERVICE" 2>/dev/null)
+    for c in $(docker ps -q --filter "name=-${SERVICE}-" 2>/dev/null); do
+        case "$own" in "$c"*) continue ;; esac
+        docker exec "$c" sh -c '
+            for d in /proc/[0-9]*; do
+                c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null) || continue
+                case "$c" in *[G]radleWrapperMain*|*[c]argo\ *|*[r]ustc\ *) exit 1 ;; esac
+            done
+            n=0
+            for d in /proc/[0-9]*; do
+                c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null) || continue
+                case "$c" in *[G]radleDaemon*|*[K]otlinCompileDaemon*) kill "${d#/proc/}" 2>/dev/null && n=$((n + 1)) ;; esac
+            done
+            [ "$n" -gt 0 ]' >/dev/null 2>&1 \
+            && echo "build-queue: stopped idle Gradle/Kotlin daemons in $(docker inspect -f '{{.Name}}' "$c" | tr -d /) (queue blocked on memory, no build running)" >&2
+    done
 }
 
 # Largest container by memory, for the wait line when nothing holds a slot (report only).
@@ -178,6 +200,11 @@ admission_acquire() {
         if [ "$blocked" -eq 1 ] && [ "$cleaned" -eq 0 ]; then
             _adm_stop_own_daemons "queue blocked on memory with no build running"
             cleaned=1; continue
+        fi
+        # Still blocked after that: other checkouts' idle daemons are the memory left to free.
+        if [ "$blocked" -eq 1 ] && [ "$cleaned" -eq 1 ]; then
+            _adm_stop_idle_daemons_elsewhere
+            cleaned=2; continue
         fi
         now=$(date +%s)
         big=""

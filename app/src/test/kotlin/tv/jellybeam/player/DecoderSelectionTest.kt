@@ -1,6 +1,8 @@
 package tv.jellybeam.player
 
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
+import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.BaseRenderer
 import androidx.media3.exoplayer.Renderer
@@ -189,5 +191,36 @@ class DecoderSelectionTest {
         assertTrue(out[1] is DelayedTextRenderer)
         out[1].render(5_000_000L, 0L)
         assertEquals(listOf(4_000_000L to 0L), text.rendered)
+    }
+
+    private fun video(mime: String = MimeTypes.VIDEO_H265, codecs: String? = null, transfer: Int? = null): Format =
+        Format.Builder().setSampleMimeType(mime).setCodecs(codecs)
+            .apply { if (transfer != null) setColorInfo(ColorInfo.Builder().setColorTransfer(transfer).build()) }
+            .build()
+
+    @Test
+    fun `HDR and Dolby Vision decoders wait for the display surface`() {
+        assertTrue(holdsForDisplaySurface(video(transfer = C.COLOR_TRANSFER_ST2084), MimeTypes.VIDEO_H265))
+        assertTrue(holdsForDisplaySurface(video(transfer = C.COLOR_TRANSFER_HLG), MimeTypes.VIDEO_H265))
+        assertTrue(holdsForDisplaySurface(video(MimeTypes.VIDEO_DOLBY_VISION, "dvhe.08.10"), MimeTypes.VIDEO_DOLBY_VISION))
+        // A DV profile 8.1 stream decoded by the HEVC decoder still carries its DV codecs string.
+        assertTrue(holdsForDisplaySurface(video(codecs = "dvhe.08.06"), MimeTypes.VIDEO_H265))
+        assertTrue(holdsForDisplaySurface(null, MimeTypes.VIDEO_DOLBY_VISION))
+    }
+
+    @Test
+    fun `SDR keeps the placeholder start`() {
+        assertFalse(holdsForDisplaySurface(video(MimeTypes.VIDEO_H264, "avc1.640028"), MimeTypes.VIDEO_H264))
+        assertFalse(holdsForDisplaySurface(video(transfer = C.COLOR_TRANSFER_SDR), MimeTypes.VIDEO_H265))
+        assertFalse(holdsForDisplaySurface(video(codecs = "hvc1.2.4.L153"), MimeTypes.VIDEO_H265))
+        assertFalse(holdsForDisplaySurface(null, MimeTypes.VIDEO_H264))
+    }
+
+    @Test
+    fun `a held HDR start stays buffering until its codec exists, never mid-playback`() {
+        assertTrue(holdsReadyForSurface(started = false, hasCodec = false, held = true))
+        assertFalse(holdsReadyForSurface(started = false, hasCodec = true, held = true))
+        assertFalse(holdsReadyForSurface(started = true, hasCodec = false, held = true))
+        assertFalse(holdsReadyForSurface(started = false, hasCodec = false, held = false))
     }
 }

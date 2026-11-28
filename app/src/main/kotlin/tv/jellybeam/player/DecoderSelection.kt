@@ -106,6 +106,30 @@ fun chooseDecoderList(
         DecoderListChoice.NORMAL
     }
 
+/**
+ * docs/05 "HDR surface hold": HDR and Dolby Vision decoders start only on the real video surface, never
+ * Media3's placeholder, because some TV decoders fix their HDR path when configured and stay SDR after a
+ * later surface move.
+ */
+@OptIn(UnstableApi::class)
+internal fun holdsForDisplaySurface(format: Format?, codecMimeType: String?): Boolean {
+    if (codecMimeType == MimeTypes.VIDEO_DOLBY_VISION || format?.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION) return true
+    if (format == null) return false
+    if (format.codecs?.let { codecs -> DOLBY_VISION_CODEC_PREFIXES.any { codecs.startsWith(it) } } == true) return true
+    val transfer = format.colorInfo?.colorTransfer
+    return transfer == C.COLOR_TRANSFER_ST2084 || transfer == C.COLOR_TRANSFER_HLG
+}
+
+/**
+ * docs/05 "HDR surface hold": while a held HDR codec waits for its surface, Media3 calls the codec-less
+ * renderer ready, so the player stays buffering until it exists, before playback starts only; mid-playback
+ * surface loss keeps audio going as stock does.
+ */
+internal fun holdsReadyForSurface(started: Boolean, hasCodec: Boolean, held: Boolean): Boolean =
+    held && !hasCodec && !started
+
+private val DOLBY_VISION_CODEC_PREFIXES = listOf("dvhe", "dvh1", "dvav", "dva1", "dav1")
+
 @OptIn(UnstableApi::class)
 private class LevelTolerantMediaCodecVideoRenderer(
     builder: MediaCodecVideoRenderer.Builder,
@@ -118,12 +142,26 @@ private class LevelTolerantMediaCodecVideoRenderer(
     private val tolerateMislabeledLevels: () -> Boolean,
 ) : MediaCodecVideoRenderer(builder) {
 
+    /** The format the next codec is chosen for; Media3 asks [shouldUsePlaceholderSurface] with only the codec. */
+    private var decoderFormat: Format? = null
+
+    private fun heldFormat(): Format? = codecInputFormat ?: decoderFormat
+
+    @OptIn(UnstableApi::class)
+    override fun shouldUsePlaceholderSurface(codecInfo: MediaCodecInfo): Boolean =
+        super.shouldUsePlaceholderSurface(codecInfo) && !holdsForDisplaySurface(heldFormat(), codecInfo.mimeType)
+
+    @OptIn(UnstableApi::class)
+    override fun isReady(): Boolean = super.isReady() &&
+        !holdsReadyForSurface(state == Renderer.STATE_STARTED, codec != null, holdsForDisplaySurface(heldFormat(), null))
+
     @OptIn(UnstableApi::class)
     override fun getDecoderInfos(
         mediaCodecSelector: MediaCodecSelector,
         format: Format,
         requiresSecureDecoder: Boolean,
     ): List<MediaCodecInfo> {
+        decoderFormat = format
         val normal = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
         val firstChoice = normal.firstOrNull()
         val tolerate = tolerateMislabeledLevels()

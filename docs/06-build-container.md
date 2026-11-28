@@ -82,15 +82,27 @@ all checkouts (`${XDG_CACHE_HOME:-~/.cache}/jellybeam/build-slots`,
   (default 90) it fails with exit 75 (`gate.sh`: 3).
 
 A warm daemon holds GBs after its build, so a checkout stops its own idle
-Gradle and Kotlin daemons (never another container's) when it releases a slot
-with builds queued, or once while it waits after the head of the queue found
-memory alone blocking it with no build running; that wait line also names the
-largest container. A slot whose process died is reclaimed
+Gradle and Kotlin daemons when it releases a slot with builds queued, or once
+while it waits after the head of the queue found memory alone blocking it with
+no build running. If that is not enough, it then stops idle daemons in the
+other checkouts' build containers, once: idle means no Gradle client, cargo or
+rustc runs there, so a build started outside `build.sh` is never touched. The
+wait line also names the largest container. A slot whose process died is reclaimed
 by the next waiter. Nested `build.sh`
 calls run under their parent's slot. `JELLYBEAM_BUILD_QUEUE=off` bypasses all
 of this. Builds started outside `build.sh` (a bare `docker compose exec`) hold
 no slot and only show up as lower free memory. Tests:
 `tools/test/build-admission-test.sh` (fake `docker` on `PATH`).
+
+## Host test target
+
+`./build.sh test-rust` and `lint-rust` (and so `tools/gate.sh`) build into
+`JELLYBEAM_HOST_TARGET_DIR` (default `/var/tmp/jellybeam-host-target`) inside
+the container, not the bind-mounted `core/target-docker-arm64`: host-target
+links on the bind mount failed on missing `rcgu.o` files, and a container-local
+target linked cleanly. The first run in a new container compiles cold; the
+target lives until the container is recreated. APK builds keep the shared
+target, which worktree cache seeding copies.
 
 ## Local substation checkout
 

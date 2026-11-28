@@ -164,3 +164,12 @@ level ceilings, max resolution, HDR support) passed in from Kotlin. `MaxStreamin
 is always sent explicitly — omitting it makes the server apply a low default cap and
 silently deny Direct Play. The profile deliberately omits fake interlace/level
 constraints and never advertises transcoding as anything but a fallback.
+
+### HDR surface hold
+
+HDR (PQ, HLG) and Dolby Vision decoders start only on the real video surface,
+never on Media3's placeholder surface (`holdsForDisplaySurface`,
+`DecoderSelection.kt`). A warm start can prepare the player before the
+player screen's surface exists; some TV decoders (MStar Dolby Vision) fix
+their HDR output when configured and stay SDR after the later surface move.
+SDR keeps the placeholder start, so its time to first frame is unchanged.
