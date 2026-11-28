@@ -82,7 +82,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `loads the first bounded page with default sort and filters`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = listOf(testCard(id = "b", name = "Beta"), testCard(id = "a", name = "Alpha"))
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to items))
 
@@ -101,7 +101,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `prefs are loaded before the first query and used in it`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val savedSort = GridSort(GridSortField.YEAR, descending = true)
         val savedFilters = noFilters().copy(watched = WatchedFilter.UNWATCHED)
         val gateway = FakeCoreGateway(
@@ -154,6 +154,35 @@ class LibraryViewModelTest {
     }
 
     @Test
+    fun `a QuickView list re-queries on any upsert or removal`() = runTest {
+        val view = ViewSnapshot(id = "quickview:band:under30", name = "Under 30 min", kind = ViewKind.LIBRARY, collectionType = "quickview")
+        val fake = FakeCoreGateway(libraryGridByView = mapOf(view.id to listOf(testCard(id = "a"))))
+        val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
+        val gateway = object : CoreGateway by fake {
+            override fun changeEvents(): Flow<ChangeEvent> = changes
+        }
+
+        withLibraryViewModel(gateway, view) {
+            assertEquals(1, fake.libraryGridCalls.size)
+
+            // A title that just arrived elsewhere may now belong to the list.
+            changes.tryEmit(ChangeEvent.Upserted(ids = listOf("new-elsewhere"), libraryId = "films"))
+            runCurrent()
+            assertEquals(2, fake.libraryGridCalls.size)
+
+            // Past the scheduler's 500 ms rest, so the removal gets its own refresh.
+            advanceTimeBy(600)
+            changes.tryEmit(ChangeEvent.Removed(ids = listOf("gone-elsewhere"), libraryId = "films"))
+            runCurrent()
+            assertEquals(3, fake.libraryGridCalls.size)
+            // docs/16 §4.1: nothing draws a summary, rail or genre panel here, so none is read.
+            assertEquals(0, fake.libraryGridCountsCalls.size)
+            assertEquals(0, fake.libraryGridGroupsCalls.size)
+            assertEquals(0, fake.libraryGenresCalls.size)
+        }
+    }
+
+    @Test
     fun `a library view never asks for favorite types`() = runTest {
         val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a"))))
@@ -166,7 +195,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `the first load also fetches counts groups and genres`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val counts = GridCounts(filtered = 3uL, total = 5uL)
         val groups = listOf(GridGroup(key = "A", count = 3uL))
         val genres = listOf("Action", "Comedy")
@@ -187,7 +216,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `counts default to filtered equal to total equal to the list size`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = listOf(testCard(id = "a"), testCard(id = "b"))
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to items))
 
@@ -200,7 +229,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a refresh that returns null keeps the last good items counts groups and hasMore`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = listOf(testCard(id = "a", name = "Alpha"))
         val counts = GridCounts(filtered = 1uL, total = 1uL)
         val groups = listOf(GridGroup(key = "A", count = 1uL))
@@ -236,7 +265,7 @@ class LibraryViewModelTest {
     fun `a refresh that returns a genuinely empty list still clears the grid`() = runTest {
         // docs/16 §4.6: emptyList() (Some(vec![])) is a real result, not a failure -- replaces the
         // prior page.
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = listOf(testCard(id = "a", name = "Alpha"))
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to items))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
@@ -260,7 +289,7 @@ class LibraryViewModelTest {
     fun `a sort intent that fails at the gateway keeps prior items counts and groups but still applies the new sort`() = runTest {
         // Pins: requery() (sort/filter path) shares refresh()'s null-retention behavior (docs/16
         // §4.6).
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = listOf(testCard(id = "a", name = "Alpha"))
         val counts = GridCounts(filtered = 1uL, total = 1uL)
         val groups = listOf(GridGroup(key = "A", count = 1uL))
@@ -289,7 +318,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `setSort on an inactive field activates it in its natural direction`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to emptyList()))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -303,7 +332,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `setSort on the already-active field flips its direction`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to emptyList()))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -367,7 +396,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `setGenre sets and clears the genre filter`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to emptyList()))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -383,7 +412,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `setDecade sets and clears the decade filter`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to emptyList()))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -398,8 +427,42 @@ class LibraryViewModelTest {
     }
 
     @Test
+    fun `setEndsBy queries and saves the Movie night deadline, and Any clears it`() = runTest {
+        val view = ViewSnapshot(id = "quickview:movies", name = "Movie night", kind = ViewKind.LIBRARY, collectionType = "movies")
+        val gateway = FakeCoreGateway(libraryGridByView = mapOf(view.id to emptyList()))
+        val deadline = 1_800_000_000_000L
+
+        withLibraryViewModel(gateway, view) { viewModel ->
+            viewModel.setEndsBy(deadline)
+            runCurrent()
+            assertEquals(deadline, gateway.libraryGridCalls.last().filters.endsByMs)
+            assertEquals(deadline, gateway.setLibraryGridPrefsCalls.last().prefs.filters.endsByMs)
+
+            viewModel.setEndsBy(null)
+            runCurrent()
+            assertNull(gateway.libraryGridCalls.last().filters.endsByMs)
+            assertNull(gateway.setLibraryGridPrefsCalls.last().prefs.filters.endsByMs)
+        }
+    }
+
+    @Test
+    fun `resetSortAndFilters clears the Ends by deadline`() = runTest {
+        val view = ViewSnapshot(id = "quickview:movies", name = "Movie night", kind = ViewKind.LIBRARY, collectionType = "movies")
+        val gateway = FakeCoreGateway(libraryGridByView = mapOf(view.id to emptyList()))
+
+        withLibraryViewModel(gateway, view) { viewModel ->
+            viewModel.setEndsBy(1_800_000_000_000L)
+            runCurrent()
+            viewModel.resetSortAndFilters()
+            runCurrent()
+            assertNull(viewModel.state.value.filters.endsByMs)
+            assertNull(gateway.setLibraryGridPrefsCalls.last().prefs.filters.endsByMs)
+        }
+    }
+
+    @Test
     fun `cycleStatus wraps Any to Continuing to Ended to Any`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Shows", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Shows", kind = ViewKind.LIBRARY, collectionType = "tvshows")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to emptyList()))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -421,7 +484,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `resetSortAndFilters restores defaults and persists them`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to emptyList()))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -449,7 +512,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `every intent persists exactly once per call and re-queries from offset 0`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Shows", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Shows", kind = ViewKind.LIBRARY, collectionType = "tvshows")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to emptyList()))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -480,7 +543,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `an intent also refreshes counts and groups but not genres`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to emptyList()))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -501,7 +564,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a refresh blocked in the gateway does not overwrite a newer sort's results`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val nameItems = listOf(testCard(id = "a", name = "Alpha"))
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to nameItems))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
@@ -535,7 +598,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a page append started under the old sort is discarded after an intent`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val nameItems = (0 until 250).map { testCard(id = "name-$it", name = "Item $it") }
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to nameItems))
 
@@ -566,7 +629,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `ensureLoadedThrough is a no-op when the offset is already covered`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = (0 until 200).map { testCard(id = "item-$it", name = "Item $it") }
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to items))
 
@@ -581,7 +644,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `ensureLoadedThrough reads only the missing tail`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = (0 until 500).map { testCard(id = "item-$it", name = "Item $it") }
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to items))
 
@@ -603,7 +666,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `ensureLoadedThrough is a no-op when nothing more exists`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = (0 until 50).map { testCard(id = "item-$it", name = "Item $it") }
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to items))
 
@@ -622,7 +685,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `ensureLoadedThrough waits for a blocked page load, then returns true covering the offset`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = (0 until 500).map { testCard(id = "item-$it", name = "Item $it") }
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to items))
 
@@ -655,7 +718,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `loadNextPage appends a bounded second page`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = (0 until 250).map { testCard(id = "item-$it", name = "Item $it") }
         val gateway = FakeCoreGateway(libraryGridByView = mapOf(view.id to items))
 
@@ -674,7 +737,7 @@ class LibraryViewModelTest {
     /** docs/16 §4.6: a change refresh re-reads everything loaded, not just a first page. */
     @Test
     fun `a change refresh after an append re-reads the whole loaded prefix`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = (0 until 500).map { testCard(id = "item-$it", name = "Item $it") }
         val fake = FakeCoreGateway(libraryGridByView = mapOf(view.id to items))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
@@ -700,7 +763,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `loadNextPage passes the current sort and filters`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = (0 until 250).map { testCard(id = "item-$it", name = "Item $it") }
         val gateway = FakeCoreGateway(libraryGridByView = mapOf(view.id to items))
 
@@ -723,7 +786,7 @@ class LibraryViewModelTest {
     fun `loadNextPage discards a null page, leaving items and hasMore unchanged for a later retry`() = runTest {
         // docs/16 §4.6: a null page (failure) leaves hasMore alone, unlike a short page
         // (page.size < PAGE_SIZE) which legitimately sets hasMore = false.
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val items = (0 until 250).map { testCard(id = "item-$it", name = "Item $it") }
         val gateway = FakeCoreGateway(libraryGridByView = mapOf(view.id to items))
 
@@ -747,7 +810,7 @@ class LibraryViewModelTest {
     fun `a mirror change event refreshes the grid immediately, no debounce wait`() = runTest {
         // changeRefreshScheduler's leading edge fires on the first event, not after a debounce
         // window.
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
         val gateway = object : CoreGateway by fake {
@@ -766,7 +829,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a change event re-queries with the current sort and filters and refreshes counts groups and genres`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
         val gateway = object : CoreGateway by fake {
@@ -797,7 +860,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a change event for an unrelated id does not trigger a refetch`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
         val gateway = object : CoreGateway by fake {
@@ -816,7 +879,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a Refresh event always re-queries, even with no id to check`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
         val gateway = object : CoreGateway by fake {
@@ -835,7 +898,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a Removed event for an item already on screen triggers a refetch`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
         val gateway = object : CoreGateway by fake {
@@ -854,7 +917,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `ViewsChanged refetches so a revoked open library clears`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
         val gateway = object : CoreGateway by fake {
@@ -874,7 +937,7 @@ class LibraryViewModelTest {
     @Test
     fun `an Upserted event always refetches an empty grid, even for an unrelated id`() = runTest {
         // No items loaded yet, so no cheap id-containment check to skip the refetch with.
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway()
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
         val gateway = object : CoreGateway by fake {
@@ -1011,7 +1074,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `onBecameTop is a no-op for a LIBRARY view`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val gateway = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))
 
         withLibraryViewModel(gateway, view) { viewModel ->
@@ -1134,7 +1197,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a next-page tail in flight across a requery is dropped, leaving a prefix of the new order`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val nameOrder = (0 until 500).map { testCard(id = "name-$it", name = "Item $it") }
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to nameOrder))
 
@@ -1166,7 +1229,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a rail-jump tail in flight across a requery is dropped, leaving a prefix of the new order`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val nameOrder = (0 until 500).map { testCard(id = "name-$it", name = "Item $it") }
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to nameOrder))
 
@@ -1201,7 +1264,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `an older refresh's counts and groups never land after a newer refresh's`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a"))))
         val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
         val firstSummaryGate = CompletableDeferred<Unit>()
@@ -1271,7 +1334,7 @@ class LibraryViewModelTest {
      * whichever read started last.
      */
     private fun TestScope.lastStartedWins(requeryFirst: Boolean, lastStartedCompletesFirst: Boolean) {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "init"))))
         val grid = HeldGrid(fake, MutableSharedFlow(extraBufferCapacity = 4))
         withLibraryViewModel(grid, view) { viewModel ->
@@ -1319,7 +1382,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `a slow prefs write does not delay the requery`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "name-order"))))
 
         withLibraryViewModel(fake, view) { viewModel ->
@@ -1347,7 +1410,7 @@ class LibraryViewModelTest {
     private enum class Superseder { SCHEDULER_REFRESH, REQUERY }
 
     private fun genresSettleAfterSupersededFirstLoad(superseder: Superseder, summaryInFlight: Boolean) = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(
             libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a"))),
             libraryGenresByView = mapOf("view-1" to listOf("Action", "Comedy")),
@@ -1398,7 +1461,7 @@ class LibraryViewModelTest {
 
     @Test
     fun `the latest sort intent is persisted though the screen is cleared before the write lands`() = runTest {
-        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY)
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a"))))
         val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         val viewModel = LibraryViewModel(fake, view, persistScope)

@@ -1,7 +1,9 @@
 package tv.jellybeam.ui.home
 
 import androidx.compose.runtime.Composable
+import tv.jellybeam.nav.Screen
 import tv.jellybeam.ui.home.classic.ClassicLayout
+import tv.jellybeam.ui.home.quickview.QuickViewLayout
 import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.HomeLayout
 
@@ -11,6 +13,8 @@ import uniffi.jellybeam_core.HomeLayout
 data class HomeHostArgs(
     val onOpenDetail: (Card) -> Unit,
     val isTop: Boolean,
+    /** Opens another screen from inside a layout (docs/25 §5.3); Classic opens none. */
+    val onNavigate: (Screen) -> Unit,
 )
 
 /** docs/25 §5.2: a layout's single entry point on the UI side. */
@@ -25,4 +29,5 @@ interface HomeLayoutSpec {
 val HomeLayout.spec: HomeLayoutSpec
     get() = when (this) {
         HomeLayout.CLASSIC -> ClassicLayout
+        HomeLayout.QUICK_VIEW -> QuickViewLayout
     }

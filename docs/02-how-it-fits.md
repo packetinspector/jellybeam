@@ -177,6 +177,7 @@ the entry named here is the one to extend.
 | Change events | `RealCoreGateway._changeEvents` (`DROP_OLDEST`, no replay) | every `ChangeRefreshScheduler` | — / — / the core rebinds the listener to the new mirror |
 | Seerr revision | `RealCoreGateway.bumpSeerrRevision` | Discover view models, drawer | never cleared; drawer answer reset in `resetSessionState` |
 | Settings record | `SettingsStore.update` (persists through `JellybeamCore::set_settings`) | `SettingsViewModel`, `PlaybackViewModel` | — / — / not account-scoped |
+| Account lock (opened/ask) | `LockGate` (Main-only): `opened` and `ask` are tagged with `AppForeground.visit`, which is bumped only at the started-Activity 1→0 edge | `MainActivity` root (`gateOf`) | a visit change / switching away from the opened account / — |
 | Pending 401 | `AuthorizationRecoveryCoordinator.pending` | `JellybeamRoot` | `consume` / — / `noteReauthorized` |
 | Playback request | `PlaybackViewModel.claimRequest` → `currentRequest`, `accountEpoch` | `adoptPlan`, `publishFailure` | `retireRequests` / `retireRequests` / `closeForAccountChange` |
 | Track choice (audio/subtitle) | `TrackChoice` reducer (`player/TrackChoice.kt`), single writer `PlaybackViewModel.sendTrack`; the core owns the canonical transcode rows (`PlaybackPlan.track_rows`) and `commit_transcode` | player picker, `PlaybackViewModel` effects | a new plan resets it / a fallback landing keeps it / session end clears it |

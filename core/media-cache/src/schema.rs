@@ -342,13 +342,22 @@ pub(crate) enum IndexGroup {
     /// columns `watched_sql!` reads, so the grouping stays COVERING. Until built, the query
     /// uses `idx_items_latest_series` (INDEX, slower); never answers empty.
     LatestWatched,
+    /// docs/32 §3: QuickView's caught-up walk and runtime-band counts. Until built, the builder
+    /// draws a skeleton and asks for it (`sync::index_group_builder`); a viewer who never opens
+    /// QuickView never pays for it on sync writes.
+    QuickView,
 }
 
 /// The [`IndexGroup::LatestWatched`] index's name, for `INDEXED BY`.
 pub(crate) const LATEST_WATCHED_INDEX: &str = "idx_items_latest_series_watched";
 
 impl IndexGroup {
-    pub(crate) const ALL: [Self; 3] = [Self::Favorites, Self::Resume, Self::LatestWatched];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Favorites,
+        Self::Resume,
+        Self::LatestWatched,
+        Self::QuickView,
+    ];
 
     /// `(name, CREATE INDEX IF NOT EXISTS ...)` for every index in the group.
     const fn indexes(self) -> &'static [(&'static str, &'static str)] {
@@ -389,6 +398,26 @@ impl IndexGroup {
                  playback_position_ticks, runtime_ticks) \
                  WHERE item_type = 'Episode' AND series_id IS NOT NULL",
             )],
+            Self::QuickView => &[
+                // Episodes newest-played first, walked until the caught-up window closes.
+                (
+                    "idx_items_recent_watched",
+                    "CREATE INDEX IF NOT EXISTS idx_items_recent_watched \
+                     ON items(last_played_date DESC, series_id) \
+                     WHERE item_type = 'Episode' AND last_played_date IS NOT NULL",
+                ),
+                // docs/32 §1.7: covers `not_started_sql!`, so a band counts from the index alone
+                // and lists in its order; it replaces the older runtime index on a mirror that has
+                // it. SQLite (`wherePartIdxExpr`) credits a `= 0` term as covered only at those
+                // two AND positions, hence the parentheses.
+                (
+                    "idx_items_unwatched_band",
+                    "DROP INDEX IF EXISTS idx_items_unwatched_runtime; \
+                     CREATE INDEX IF NOT EXISTS idx_items_unwatched_band \
+                     ON items(runtime_ticks, item_type, library_id, playback_position_ticks) \
+                     WHERE played = 0 AND (is_virtual = 0 AND item_type IN ('Episode', 'Movie'))",
+                ),
+            ],
         }
     }
 
@@ -397,6 +426,7 @@ impl IndexGroup {
     pub(crate) const fn app_wide(self) -> bool {
         match self {
             Self::Favorites | Self::Resume | Self::LatestWatched => true,
+            Self::QuickView => false,
         }
     }
 
@@ -495,6 +525,41 @@ mod tests {
         conn.execute_batch("DROP INDEX idx_items_parent_played;")
             .expect("drop one");
         assert!(!IndexGroup::Favorites.is_built(&conn));
+    }
+
+    /// docs/25 §4.8: a layout's group waits for that layout even on a fresh mirror.
+    #[test]
+    fn quickview_indexes_wait_for_quickview_even_on_a_fresh_mirror() {
+        let (_dir, conn) = open_test_db();
+        assert!(!IndexGroup::QuickView.app_wide());
+        assert!(!IndexGroup::QuickView.is_built(&conn));
+        IndexGroup::QuickView.build(&conn).expect("build");
+        assert_eq!(
+            built_index_groups(&conn) & IndexGroup::QuickView.bit(),
+            IndexGroup::QuickView.bit()
+        );
+    }
+
+    /// docs/32 §3: a mirror that built the older runtime index counts the group unbuilt until
+    /// the band index replaces it, and the build drops the old one.
+    #[test]
+    fn the_quickview_build_replaces_the_old_runtime_index_with_the_band_index() {
+        let (_dir, conn) = open_test_db();
+        conn.execute_batch(
+            "CREATE INDEX idx_items_recent_watched ON items(last_played_date DESC, series_id) \
+             WHERE item_type = 'Episode' AND last_played_date IS NOT NULL; \
+             CREATE INDEX idx_items_unwatched_runtime ON items(item_type, runtime_ticks) \
+             WHERE played = 0 AND is_virtual = 0;",
+        )
+        .expect("the older mirror's indexes");
+        assert!(!IndexGroup::QuickView.is_built(&conn));
+        IndexGroup::QuickView.build(&conn).expect("rebuild");
+        assert!(IndexGroup::QuickView.is_built(&conn));
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'idx_items_unwatched%'")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .expect("index names");
+        assert_eq!(names, ["idx_items_unwatched_band"]);
     }
 
     #[test]

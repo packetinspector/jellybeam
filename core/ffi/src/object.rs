@@ -17,18 +17,19 @@ use crate::home::{HomeLayout, HomeSnapshot};
 use crate::library_prefs::LibraryGridPrefsFile;
 use crate::remote::{CapsEvent, CapsInput, CapsLink, RemoteControlListener, ReportFactsFfi};
 use crate::settings::{PlaybackQuality, Settings};
-use crate::syncplay::{rejoin_event, sync_play_feed, StepCtx, SyncPlayOwner};
+use crate::syncplay::{rejoin_event, sync_play_feed, wall_ms, StepCtx, SyncPlayOwner};
 use crate::track_prefs::TrackPrefsFile;
 use crate::types::{
     AccountIdentity, AccountInfo, BrowseRead, Card, ChangeEvent, CollectionInfo, DeviceCaps,
     EpisodeNeighbors, ExtraItem, FailedTrackFfi, GridCounts, GridFilters, GridGroup, GridSort,
-    ImageKind, ImageUrlPrefix, ItemDetail, LibraryGridPrefs, LiveSort, MediaSegment,
-    MirrorItemCounts, MirrorLibrary, MirrorStats, NamedStreams, PlayMethodFfi, PlaybackOsdDetail,
-    PlaybackPlan, PlaybackRequest, QuickConnectSession, SecondNegotiation, SeriesSummaryRead,
-    ServerDetails, ServerInfoSnapshot, SortOrder, StreamHints, SyncStatus, TrackDecisionFfi,
-    TrackInfo, TrackKindFfi, TrackMemoryFfi, TranscodeCauseFfi, TranscodeStreamsFfi, ViewSnapshot,
+    ImageKind, ImageUrlPrefix, ItemDetail, LibraryGridPrefs, LiveSort, LockAttempt, LockStep,
+    MediaSegment, MirrorItemCounts, MirrorLibrary, MirrorStats, NamedStreams, PlayMethodFfi,
+    PlaybackOsdDetail, PlaybackPlan, PlaybackRequest, QuickConnectSession, SecondNegotiation,
+    SeriesSummaryRead, ServerDetails, ServerInfoSnapshot, SortOrder, StreamHints, SyncStatus,
+    TrackDecisionFfi, TrackInfo, TrackKindFfi, TrackMemoryFfi, TranscodeCauseFfi,
+    TranscodeStreamsFfi, ViewSnapshot,
 };
-use crate::{device_id, library_prefs, session, settings, signin, track_prefs};
+use crate::{device_id, library_prefs, lock, session, settings, signin, track_prefs};
 use playback_policy::syncplay::Event as SyncPlayIn;
 
 /// Foreign-implemented sink for mirror change notifications. Kotlin hands an
@@ -1438,6 +1439,60 @@ impl JellybeamCore {
         }
     }
 
+    /// docs/33 §1: locks `account` with `steps` (4 to 12 presses); [`CoreError::InvalidLock`] when
+    /// no saved account is named, the length is off, or it already has a lock.
+    pub fn set_account_lock(
+        &self,
+        account: AccountIdentity,
+        steps: Vec<LockStep>,
+    ) -> Result<(), CoreError> {
+        let salt = uuid::Uuid::new_v4().simple().to_string();
+        session::mutate(&self.data_dir, &self.session_lock, |list| {
+            let row = list
+                .row_mut(&account.server_url, &account.user_id)
+                .ok_or(CoreError::InvalidLock)?;
+            if row.lock.is_some() {
+                return Err(CoreError::InvalidLock);
+            }
+            row.lock = Some(lock::AccountLock::new(&steps, salt).ok_or(CoreError::InvalidLock)?);
+            Ok::<_, CoreError>(())
+        })?;
+        Ok(())
+    }
+
+    /// docs/33 §3: checks `steps` against `account`'s lock and saves the miss count and wait the
+    /// attempt left; [`CoreError::InvalidLock`] when no saved account is named or it has no lock.
+    pub fn try_account_lock(
+        &self,
+        account: AccountIdentity,
+        steps: Vec<LockStep>,
+    ) -> Result<LockAttempt, CoreError> {
+        let now_ms = u64::try_from(wall_ms()).unwrap_or(0);
+        Ok(session::mutate(
+            &self.data_dir,
+            &self.session_lock,
+            |list| {
+                let pattern = list
+                    .row_mut(&account.server_url, &account.user_id)
+                    .and_then(|row| row.lock.as_mut())
+                    .ok_or(CoreError::InvalidLock)?;
+                Ok::<_, CoreError>(pattern.attempt(&steps, now_ms))
+            },
+        )?)
+    }
+
+    /// docs/33 §1: drops `account`'s lock, needing no pattern; the caller has already shown the
+    /// account to be unlocked. [`CoreError::InvalidLock`] when no saved account is named.
+    pub fn remove_account_lock(&self, account: AccountIdentity) -> Result<(), CoreError> {
+        session::mutate(&self.data_dir, &self.session_lock, |list| {
+            list.row_mut(&account.server_url, &account.user_id)
+                .ok_or(CoreError::InvalidLock)?
+                .lock = None;
+            Ok::<_, CoreError>(())
+        })?;
+        Ok(())
+    }
+
     /// Switches the active account to `index` and installs its client with **no network validation** (like
     /// [`Self::restore_session`]): persists the new `active` index first, then resets the account and tears down the
     /// outgoing mirror/listener. Does **not** call [`Self::open_mirror`].
@@ -1541,9 +1596,14 @@ impl JellybeamCore {
     /// docs/25 §4.3: the Home snapshot for `layout`, the layout the caller will draw; never
     /// the persisted `Settings::home_layout`, so a request can't race a settings write.
     pub fn home_snapshot(&self, layout: HomeLayout) -> HomeSnapshot {
-        let mirror = self.require_mirror().ok();
-        let settings = self.lock_state().settings.clone();
-        crate::home::snapshot(layout, mirror.as_ref(), &settings)
+        let (mirror, settings, account_key) = self.home_inputs();
+        crate::home::snapshot(
+            layout,
+            mirror.as_ref(),
+            &settings,
+            &account_key,
+            chrono::Utc::now(),
+        )
     }
 
     /// docs/16 §2.7: the item types present among favorites (`"Movie"`, `"Series"`, ...), for
@@ -1622,8 +1682,15 @@ impl JellybeamCore {
         limit: u32,
     ) -> Option<Vec<Card>> {
         let mirror = self.require_mirror().ok()?;
-        let cards =
-            mirror.library_grid_checked(&view_id, sort.into(), &filters.into(), offset, limit)?;
+        let hidden = self.lock_state().settings.hidden_library_ids.clone();
+        let cards = mirror.library_grid_checked(
+            &view_id,
+            &hidden,
+            sort.into(),
+            &filters.at(chrono::Utc::now().timestamp_millis()),
+            offset,
+            limit,
+        )?;
         Some(cards.into_iter().map(Card::list_cell).collect())
     }
 
@@ -1633,8 +1700,13 @@ impl JellybeamCore {
     /// [`Self::library_grid`].
     pub fn library_grid_counts(&self, view_id: String, filters: GridFilters) -> Option<GridCounts> {
         let mirror = self.require_mirror().ok()?;
+        let hidden = self.lock_state().settings.hidden_library_ids.clone();
         mirror
-            .library_grid_counts_checked(&view_id, &filters.into())
+            .library_grid_counts_checked(
+                &view_id,
+                &hidden,
+                &filters.at(chrono::Utc::now().timestamp_millis()),
+            )
             .map(GridCounts::from)
     }
 
@@ -1648,7 +1720,10 @@ impl JellybeamCore {
         filters: GridFilters,
     ) -> Option<Vec<GridGroup>> {
         let mirror = self.require_mirror().ok()?;
-        let groups = mirror.library_grid_groups_checked(&view_id, sort.into(), &filters.into())?;
+        let hidden = self.lock_state().settings.hidden_library_ids.clone();
+        let filters = filters.at(chrono::Utc::now().timestamp_millis());
+        let groups =
+            mirror.library_grid_groups_checked(&view_id, &hidden, sort.into(), &filters)?;
         Some(groups.into_iter().map(GridGroup::from).collect())
     }
 
@@ -1659,7 +1734,8 @@ impl JellybeamCore {
         let Ok(mirror) = self.require_mirror() else {
             return Vec::new();
         };
-        mirror.library_genres(&view_id)
+        let hidden = self.lock_state().settings.hidden_library_ids.clone();
+        mirror.library_genres(&view_id, &hidden)
     }
 
     /// Mirror-backed free-text search (title/original-title/series-name prefix
@@ -2150,6 +2226,15 @@ impl JellybeamCore {
     /// "never opened" and an unknown view id indistinguishably. Loaded once
     /// at construction and kept current by [`Self::set_library_grid_prefs`].
     pub fn get_library_grid_prefs(&self, view_id: String) -> LibraryGridPrefs {
+        // docs/32 §1.9: a runtime band has one fixed order and no saved prefs.
+        if let Some(sort) =
+            media_cache::QuickList::of_view_id(&view_id).and_then(media_cache::QuickList::grid_sort)
+        {
+            return LibraryGridPrefs {
+                sort: sort.into(),
+                filters: GridFilters::default(),
+            };
+        }
         self.lock_state()
             .library_grid_prefs
             .get(&view_id)
@@ -4786,6 +4871,7 @@ impl JellybeamCore {
             // value back to `None`. Same reasoning for `server_name`.
             server_version: None,
             server_name: None,
+            lock: None,
         };
         let persisted = session::mutate(&self.data_dir, &self.session_lock, |sessions| {
             sessions.add_or_update(to_persist);
@@ -4832,6 +4918,22 @@ impl JellybeamCore {
                 tracing::warn!(error = %error, "failed to delete removed account's mirror directory");
             }
         }
+    }
+
+    /// docs/25 §4.4: the open mirror, the settings and the installed account's key (its hashed
+    /// mirror directory; empty while signed out), read under one lock so a Home read never pairs
+    /// one account's mirror with another's key.
+    pub(crate) fn home_inputs(&self) -> (Option<media_cache::Mirror>, Settings, String) {
+        let state = self.lock_state();
+        (
+            state.account.bundle().map(|b| b.mirror.clone()),
+            state.settings.clone(),
+            state
+                .account
+                .installed()
+                .map(|i| i.mirror_dir.clone())
+                .unwrap_or_default(),
+        )
     }
 
     /// The one place that turns "no mirror open" into [`CoreError`]. Plain
@@ -5338,11 +5440,7 @@ impl JellybeamCore {
         let mut record_changed = false;
         let mut storage_failed = false;
         let saved = session::mutate(&self.data_dir, &self.session_lock, |list| {
-            let row = list
-                .sessions
-                .iter_mut()
-                .find(|row| row.is_account(client.base_url(), user_id))
-                .ok_or(())?;
+            let row = list.row_mut(client.base_url(), user_id).ok_or(())?;
             record_changed = row.user_name != name;
             row.user_name.clone_from(&name);
             Ok::<(), ()>(())
@@ -5501,11 +5599,7 @@ impl JellybeamCore {
         name: Option<&str>,
     ) {
         let persisted = session::mutate(data_dir, session_lock, |sessions| {
-            let record = sessions
-                .sessions
-                .iter_mut()
-                .find(|s| s.is_account(server_url, user_id))
-                .ok_or(())?;
+            let record = sessions.row_mut(server_url, user_id).ok_or(())?;
             if let Some(version) = version.filter(|v| record.server_version.as_deref() != Some(v)) {
                 record.server_version = Some(version.to_string());
             }
@@ -5695,10 +5789,9 @@ fn filter_virtual_episodes(cards: Vec<Card>, show_virtual_episodes: bool) -> Vec
 /// The pure half of [`JellybeamCore::children_read`]'s Series -> Seasons follow-on
 /// to [`filter_virtual_episodes`]: hides a Season chip whose every episode
 /// is virtual, so a fully-unaired season never opens onto an empty grid.
-/// `counts` is [`media_cache::Mirror::season_episode_counts`]'s
-/// `(season_id, total_episodes, non_virtual_episodes)`; a `Season` card is
-/// dropped only when its row is present with `total_episodes > 0` and
-/// `non_virtual_episodes == 0`.
+/// `counts` is [`media_cache::Mirror::season_episode_counts`]'s; a `Season` card
+/// is dropped only when its row is present with `total > 0` and
+/// `non_virtual == 0`.
 ///
 /// FAIL OPEN by construction: zero episode rows synced yet, or a season
 /// absent from `counts` entirely, are both kept. A virtual `Season`
@@ -5707,7 +5800,7 @@ fn filter_virtual_episodes(cards: Vec<Card>, show_virtual_episodes: bool) -> Vec
 /// Scoped to `Season` rows only; every other card passes through untouched.
 fn filter_all_virtual_seasons(
     cards: Vec<Card>,
-    counts: &[(String, i64, i64)],
+    counts: &[media_cache::SeasonEpisodeCounts],
     show_virtual_episodes: bool,
 ) -> Vec<Card> {
     if show_virtual_episodes {
@@ -5719,10 +5812,8 @@ fn filter_all_virtual_seasons(
             if card.item_type != "Season" {
                 return true;
             }
-            match counts.iter().find(|(id, _, _)| id == &card.id) {
-                Some((_, total_episodes, non_virtual_episodes)) => {
-                    *total_episodes == 0 || *non_virtual_episodes > 0
-                }
+            match counts.iter().find(|c| c.season_id == card.id) {
+                Some(c) => c.total == 0 || c.non_virtual > 0,
                 // Fail open: no counts row for this season -- never hide on
                 // absence of evidence.
                 None => true,
@@ -6181,7 +6272,9 @@ pub(crate) mod tests {
             BrowseRead::NotReady
         ));
         assert!(core.search("anything".to_string(), 10).is_empty());
-        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic);
+        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+            panic!("asked for Classic");
+        };
         assert_eq!(home, crate::home::ClassicHome::default());
     }
 
@@ -6470,6 +6563,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
 
@@ -6507,6 +6601,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -6869,6 +6964,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -7056,6 +7152,16 @@ pub(crate) mod tests {
         );
     }
 
+    fn season_counts(id: &str, total: i64, non_virtual: i64) -> media_cache::SeasonEpisodeCounts {
+        media_cache::SeasonEpisodeCounts {
+            season_id: id.to_string(),
+            index_number: None,
+            total,
+            non_virtual,
+            watched: 0,
+        }
+    }
+
     /// A season whose counts row says every episode is virtual must be hidden.
     #[test]
     fn filter_all_virtual_seasons_hides_a_fully_unaired_season() {
@@ -7064,8 +7170,8 @@ pub(crate) mod tests {
             sample_card("season-5", "Season", false),
         ];
         let counts = vec![
-            ("season-1".to_string(), 10, 10),
-            ("season-5".to_string(), 3, 0),
+            season_counts("season-1", 10, 10),
+            season_counts("season-5", 3, 0),
         ];
         let filtered = filter_all_virtual_seasons(cards, &counts, false);
         assert_eq!(
@@ -7079,7 +7185,7 @@ pub(crate) mod tests {
     #[test]
     fn filter_all_virtual_seasons_keeps_a_mixed_season() {
         let cards = vec![sample_card("season-1", "Season", true)];
-        let counts = vec![("season-1".to_string(), 10, 1)];
+        let counts = vec![season_counts("season-1", 10, 1)];
         let filtered = filter_all_virtual_seasons(cards, &counts, false);
         assert_eq!(
             filtered.into_iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -7091,7 +7197,7 @@ pub(crate) mod tests {
     #[test]
     fn filter_all_virtual_seasons_keeps_a_season_with_no_episode_rows() {
         let cards = vec![sample_card("season-1", "Season", false)];
-        let counts = vec![("season-1".to_string(), 0, 0)];
+        let counts = vec![season_counts("season-1", 0, 0)];
         let filtered = filter_all_virtual_seasons(cards, &counts, false);
         assert_eq!(
             filtered.into_iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -7118,8 +7224,8 @@ pub(crate) mod tests {
             sample_card("season-5", "Season", false),
         ];
         let counts = vec![
-            ("season-1".to_string(), 10, 10),
-            ("season-5".to_string(), 3, 0),
+            season_counts("season-1", 10, 10),
+            season_counts("season-5", 3, 0),
         ];
         let filtered = filter_all_virtual_seasons(cards, &counts, true);
         assert_eq!(
@@ -7132,7 +7238,7 @@ pub(crate) mod tests {
     #[test]
     fn filter_all_virtual_seasons_ignores_non_season_cards() {
         let cards = vec![sample_card("movie-1", "Movie", false)];
-        let counts = vec![("movie-1".to_string(), 3, 0)];
+        let counts = vec![season_counts("movie-1", 3, 0)];
         let filtered = filter_all_virtual_seasons(cards, &counts, false);
         assert_eq!(
             filtered.into_iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -7529,6 +7635,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -7555,6 +7662,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: Some("10.11.10".to_string()),
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -7633,6 +7741,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: Some("12.0.0".to_string()),
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -7683,6 +7792,7 @@ pub(crate) mod tests {
             mirror_dir: session::mirror_dir_name(server_url, user_id),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir, session).expect("seed a session file")
     }
@@ -7750,6 +7860,135 @@ pub(crate) mod tests {
             expected_mirror_db.exists(),
             "open_mirror should have used account 0's mirror directory, not account 1's"
         );
+    }
+
+    #[test]
+    fn setting_a_lock_on_a_locked_account_is_invalid() {
+        let (dir, core) = core_in_tempdir();
+        let account = AccountIdentity::of(&seed_session(dir.path(), "http://server-a.test", "u1"));
+        core.set_account_lock(account.clone(), lock::PATTERN.to_vec())
+            .expect("an unlocked account takes a lock");
+
+        let err = core
+            .set_account_lock(account.clone(), lock::PATTERN.to_vec())
+            .expect_err("already locked");
+        assert!(matches!(err, CoreError::InvalidLock));
+        let short = vec![LockStep::Up; 3];
+        let other = seed_session(dir.path(), "http://server-b.test", "u2");
+        let err = core
+            .set_account_lock(AccountIdentity::of(&other), short)
+            .expect_err("3 presses");
+        assert!(matches!(err, CoreError::InvalidLock));
+        assert_eq!(
+            core.try_account_lock(account, lock::PATTERN.to_vec())
+                .expect("try"),
+            LockAttempt::Accepted,
+            "the first lock is still the one in force"
+        );
+    }
+
+    #[test]
+    fn the_lock_calls_refuse_an_account_that_is_not_saved() {
+        let (dir, core) = core_in_tempdir();
+        seed_session(dir.path(), "http://server-a.test", "u1");
+        let unknown = AccountIdentity {
+            server_url: "http://server-a.test".to_string(),
+            user_id: "nobody".to_string(),
+        };
+        assert!(matches!(
+            core.set_account_lock(unknown.clone(), lock::PATTERN.to_vec()),
+            Err(CoreError::InvalidLock)
+        ));
+        assert!(matches!(
+            core.try_account_lock(unknown.clone(), lock::PATTERN.to_vec()),
+            Err(CoreError::InvalidLock)
+        ));
+        assert!(matches!(
+            core.remove_account_lock(unknown),
+            Err(CoreError::InvalidLock)
+        ));
+    }
+
+    #[test]
+    fn removing_a_lock_unlocks_the_account_without_a_pattern() {
+        let (dir, core) = core_in_tempdir();
+        let account = AccountIdentity::of(&seed_session(dir.path(), "http://server-a.test", "u1"));
+        core.set_account_lock(account.clone(), lock::PATTERN.to_vec())
+            .expect("lock");
+        assert!(core.list_accounts()[0].locked);
+
+        core.remove_account_lock(account.clone()).expect("remove");
+
+        assert!(!core.list_accounts()[0].locked);
+        assert!(session::load_list(dir.path()).sessions[0].lock.is_none());
+        assert!(matches!(
+            core.try_account_lock(account, lock::PATTERN.to_vec()),
+            Err(CoreError::InvalidLock)
+        ));
+    }
+
+    #[test]
+    fn list_accounts_shows_locked_and_never_the_salt_or_hash() {
+        let (dir, core) = core_in_tempdir();
+        seed_session(dir.path(), "http://server-a.test", "u1");
+        let second = seed_session(dir.path(), "http://server-b.test", "u2");
+        core.set_account_lock(AccountIdentity::of(&second), lock::PATTERN.to_vec())
+            .expect("lock the second account");
+
+        let accounts = core.list_accounts();
+        assert!(!accounts[0].locked);
+        assert!(accounts[1].locked);
+        let stored = serde_json::to_value(&session::load_list(dir.path()).sessions[1].lock)
+            .expect("serialize");
+        let shown = format!("{accounts:?}");
+        for field in ["salt", "hash"] {
+            let secret = stored[field].as_str().expect("the row stores it");
+            assert!(
+                secret.len() >= 32 && !shown.contains(secret),
+                "{field} leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn misses_and_the_wait_they_start_are_saved_with_the_account() {
+        let (dir, core) = core_in_tempdir();
+        let account = AccountIdentity::of(&seed_session(dir.path(), "http://server-a.test", "u1"));
+        core.set_account_lock(account.clone(), lock::PATTERN.to_vec())
+            .expect("lock");
+        let wrong = vec![LockStep::Down; 4];
+        let misses = || {
+            serde_json::to_value(&session::load_list(dir.path()).sessions[0].lock)
+                .expect("serialize")["misses"]
+                .clone()
+        };
+
+        // docs/33 §3: each wrong entry counts when the next one starts.
+        for _ in 0..5 {
+            assert_eq!(
+                core.try_account_lock(account.clone(), wrong.clone())
+                    .expect("try"),
+                LockAttempt::Rejected { wait_ms: 0 }
+            );
+        }
+        assert_eq!(misses(), 4, "each miss reached the file");
+        assert_eq!(
+            core.try_account_lock(account.clone(), wrong.clone())
+                .expect("try"),
+            LockAttempt::Waiting { wait_ms: 30_000 }
+        );
+        assert_eq!(misses(), 5);
+
+        let file = || std::fs::read(dir.path().join("sessions.json")).expect("bytes");
+        let before = file();
+        let waiting = core
+            .try_account_lock(account.clone(), lock::PATTERN.to_vec())
+            .expect("try");
+        assert!(
+            matches!(waiting, LockAttempt::Waiting { wait_ms } if (1..=30_000).contains(&wait_ms)),
+            "the right pattern still waits, got {waiting:?}"
+        );
+        assert_eq!(file(), before, "a Waiting attempt writes nothing");
     }
 
     #[test]
@@ -8391,6 +8630,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// docs/32 §1.9: a runtime band keeps its one order whatever was saved for it; All movies and
+    /// All shows keep their saved sort and filters, from disk too.
+    #[test]
+    fn quickview_bands_keep_their_fixed_order_but_the_all_lists_keep_saved_prefs() {
+        use crate::types::GridSortField;
+        use media_cache::{NewKind, QuickList, RuntimeBand};
+        let (dir, core) = core_in_tempdir();
+        let saved = LibraryGridPrefs {
+            sort: GridSort {
+                field: GridSortField::Name,
+                descending: false,
+            },
+            filters: GridFilters {
+                genre: Some("Drama".to_string()),
+                ends_by_ms: Some(1_700_000_000_000),
+                ..GridFilters::default()
+            },
+        };
+        let newest = LibraryGridPrefs {
+            sort: GridSort {
+                field: GridSortField::DateAdded,
+                descending: true,
+            },
+            filters: GridFilters::default(),
+        };
+        for list in [
+            QuickList::Band {
+                band: RuntimeBand::Under30,
+            },
+            QuickList::Band {
+                band: RuntimeBand::AboutAnHour,
+            },
+        ] {
+            core.set_library_grid_prefs(list.view_id().to_string(), saved.clone());
+            assert_eq!(
+                core.get_library_grid_prefs(list.view_id().to_string()),
+                newest,
+                "{list:?}"
+            );
+        }
+        for kind in [NewKind::Movies, NewKind::Shows] {
+            let all = QuickList::All { kind }.view_id().to_string();
+            core.set_library_grid_prefs(all.clone(), saved.clone());
+            assert_eq!(core.get_library_grid_prefs(all.clone()), saved);
+            assert_eq!(library_prefs::load(dir.path()).get(&all), Some(&saved));
+        }
+    }
+
     #[test]
     fn set_library_grid_prefs_persists_to_disk_and_updates_in_memory_state() {
         let (dir, core) = core_in_tempdir();
@@ -8405,6 +8692,7 @@ pub(crate) mod tests {
                 decade: Some(crate::types::Decade::D2010s),
                 status: crate::types::StatusFilter::Any,
                 item_type: None,
+                ends_by_ms: None,
             },
         };
 
@@ -8570,7 +8858,9 @@ pub(crate) mod tests {
             .expect("grid reads");
         assert_eq!(grid.len(), 1);
         assert_eq!(grid[0].overview, None);
-        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic);
+        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+            panic!("asked for Classic");
+        };
         let shelved: Vec<&Card> = home.shelves.iter().flat_map(|s| &s.cards).collect();
         assert!(!shelved.is_empty(), "the in-progress movie is shelved");
         assert!(shelved.iter().all(|c| c.overview.is_none()));
@@ -8620,8 +8910,646 @@ pub(crate) mod tests {
         };
         core.set_settings(new_settings);
 
-        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic);
+        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+            panic!("asked for Classic");
+        };
         assert!(home.shelves.is_empty());
+    }
+
+    // ---- QuickView (docs/32) ----------------------------------------------
+
+    /// docs/32 §3: reads QuickView, riding out the first read's index build: each mirror change
+    /// re-reads until the snapshot is ready.
+    fn ready_quickview(core: &JellybeamCore) -> crate::home::quickview::QuickViewHome {
+        let mut changes = core.require_mirror().expect("mirror").changes();
+        let read = || match core.home_snapshot(HomeLayout::QuickView) {
+            HomeSnapshot::QuickView { home } => home,
+            HomeSnapshot::Classic { .. } => panic!("asked for QuickView"),
+        };
+        let mut home = read();
+        while !home.ready {
+            core.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), changes.recv())
+                    .await
+                    .expect("QuickView's indexes build within 10 s")
+                    .expect("change feed open");
+            });
+            home = read();
+        }
+        home
+    }
+
+    /// Synthetic libraries and titles for QuickView, seeded straight into the open mirror; every
+    /// row carries a high play count, which no output may reflect.
+    fn seed_quickview(dir: &Path, core: &JellybeamCore) -> rusqlite::Connection {
+        let conn =
+            rusqlite::Connection::open(dir.join(installed_mirror_dir(core)).join("mirror.db"))
+                .expect("opens the mirror file");
+        conn.busy_timeout(Duration::from_secs(5)).expect("timeout");
+        conn.execute_batch(
+            "INSERT INTO views (id, name, collection_type, sort_index, item_type) VALUES \
+             ('v-shows', 'Synthetic Shows', 'tvshows', 0, 'CollectionFolder'), \
+             ('v-movies', 'Synthetic Movies', 'movies', 1, 'CollectionFolder'), \
+             ('v-kids', 'Synthetic Kids', 'tvshows', 2, 'CollectionFolder'), \
+             ('v-music', 'Synthetic Music', 'music', 3, 'CollectionFolder'), \
+             ('v-live', 'Synthetic Channel', '', 4, 'Channel'); \
+             INSERT INTO meta (key, value) VALUES ('next_up_ids', '[\"b2\"]');",
+        )
+        .expect("seeds views");
+        // (id, type, series, library, season, index, runtime min, position min, played,
+        //  last played, favourite, date created)
+        type Seed<'a> = (
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            &'a str,
+            Option<i32>,
+            Option<i32>,
+            Option<i64>,
+            i64,
+            bool,
+            Option<&'a str>,
+            bool,
+            Option<&'a str>,
+        );
+        let rows: [Seed<'_>; 17] = [
+            (
+                "show-a", "Series", None, "v-shows", None, None, None, 0, false, None, true, None,
+            ),
+            (
+                "season-a1",
+                "Season",
+                Some("show-a"),
+                "v-shows",
+                None,
+                Some(1),
+                None,
+                0,
+                false,
+                None,
+                false,
+                None,
+            ),
+            (
+                "a1",
+                "Episode",
+                Some("show-a"),
+                "v-shows",
+                Some(1),
+                Some(1),
+                Some(40),
+                0,
+                true,
+                Some("2026-11-20T10:00:00Z"),
+                false,
+                None,
+            ),
+            (
+                "a2",
+                "Episode",
+                Some("show-a"),
+                "v-shows",
+                Some(1),
+                Some(2),
+                Some(40),
+                10,
+                false,
+                Some("2026-11-23T10:00:00Z"),
+                false,
+                None,
+            ),
+            (
+                "a3",
+                "Episode",
+                Some("show-a"),
+                "v-shows",
+                Some(1),
+                Some(3),
+                Some(40),
+                0,
+                false,
+                None,
+                false,
+                None,
+            ),
+            (
+                "show-b", "Series", None, "v-shows", None, None, None, 0, false, None, false, None,
+            ),
+            (
+                "b1",
+                "Episode",
+                Some("show-b"),
+                "v-shows",
+                Some(1),
+                Some(1),
+                Some(40),
+                0,
+                true,
+                Some("2026-11-22T10:00:00Z"),
+                false,
+                None,
+            ),
+            (
+                "b2",
+                "Episode",
+                Some("show-b"),
+                "v-shows",
+                Some(1),
+                Some(2),
+                Some(40),
+                0,
+                false,
+                None,
+                false,
+                None,
+            ),
+            (
+                "show-c", "Series", None, "v-shows", None, None, None, 0, false, None, false, None,
+            ),
+            (
+                "c1",
+                "Episode",
+                Some("show-c"),
+                "v-shows",
+                Some(1),
+                Some(1),
+                Some(40),
+                0,
+                true,
+                Some("2026-11-21T10:00:00Z"),
+                false,
+                None,
+            ),
+            (
+                "show-k", "Series", None, "v-kids", None, None, None, 0, false, None, true, None,
+            ),
+            (
+                "k1",
+                "Episode",
+                Some("show-k"),
+                "v-kids",
+                Some(1),
+                Some(1),
+                Some(22),
+                10,
+                false,
+                Some("2026-11-24T09:00:00Z"),
+                false,
+                None,
+            ),
+            (
+                "film-1",
+                "Movie",
+                None,
+                "v-movies",
+                None,
+                None,
+                Some(100),
+                40,
+                false,
+                Some("2026-11-24T08:00:00Z"),
+                false,
+                Some("2026-01-01T00:00:00Z"),
+            ),
+            (
+                "new-movie",
+                "Movie",
+                None,
+                "v-movies",
+                None,
+                None,
+                Some(100),
+                0,
+                false,
+                None,
+                false,
+                Some("2026-11-01T00:00:00Z"),
+            ),
+            (
+                "show-n",
+                "Series",
+                None,
+                "v-shows",
+                None,
+                None,
+                None,
+                0,
+                false,
+                None,
+                false,
+                Some("2026-11-02T00:00:00Z"),
+            ),
+            (
+                "season-n1",
+                "Season",
+                Some("show-n"),
+                "v-shows",
+                None,
+                Some(1),
+                None,
+                0,
+                false,
+                None,
+                false,
+                None,
+            ),
+            (
+                "n1",
+                "Episode",
+                Some("show-n"),
+                "v-shows",
+                Some(1),
+                Some(1),
+                Some(22),
+                0,
+                false,
+                None,
+                false,
+                None,
+            ),
+        ];
+        for (
+            id,
+            kind,
+            series,
+            library,
+            season,
+            index,
+            runtime,
+            position,
+            played,
+            last,
+            favourite,
+            created,
+        ) in rows
+        {
+            conn.execute(
+                "INSERT INTO items (id, item_type, name, sort_name, series_id, series_name, \
+                 library_id, parent_index_number, index_number, runtime_ticks, \
+                 playback_position_ticks, played, last_played_date, is_favorite, date_created, \
+                 play_count, dto, updated_at) VALUES (?1, ?2, ?1, ?1, ?3, ?3 || ' name', ?4, ?5, \
+                 ?6, ?7, ?8, ?9, ?10, ?11, ?12, 9999, '{}', 0)",
+                rusqlite::params![
+                    id,
+                    kind,
+                    series,
+                    library,
+                    season,
+                    index,
+                    runtime.map(|m| m * MIN),
+                    position * MIN,
+                    played,
+                    last,
+                    favourite,
+                    created,
+                ],
+            )
+            .expect("seeds an item");
+        }
+        conn.execute(
+            "UPDATE items SET series_status = 'Ended' WHERE id = 'show-a'",
+            [],
+        )
+        .expect("status");
+        conn
+    }
+
+    fn quickview_settings(
+        core: &JellybeamCore,
+        saved: Vec<crate::home::quickview::SavedShuffleSource>,
+    ) {
+        core.set_settings(Settings {
+            hidden_library_ids: vec!["v-kids".to_string()],
+            quickview: crate::home::quickview::QuickViewSettings {
+                shuffle_sources: saved,
+            },
+            ..Settings::default()
+        });
+    }
+
+    /// docs/32 §1: the snapshot drives every section from the mirror: shows grouped and ordered
+    /// by their newest play, the caught-up show, New, chips, the ledger and Shuffle, with the
+    /// hidden library absent everywhere.
+    #[test]
+    fn quickview_snapshot_draws_every_section_from_the_mirror() {
+        let (dir, core) = core_with_open_mirror();
+        let _conn = seed_quickview(dir.path(), &core);
+        quickview_settings(&core, Vec::new());
+
+        let home = ready_quickview(&core);
+
+        let board: Vec<(&str, crate::home::quickview::RowKind)> = home
+            .board
+            .iter()
+            .map(|r| (r.key.as_str(), r.kind))
+            .collect();
+        use crate::home::quickview::RowKind;
+        assert_eq!(
+            board,
+            [
+                ("film-1", RowKind::Movie),
+                ("show-a", RowKind::Resume),
+                ("show-b", RowKind::Next)
+            ]
+        );
+        let show_a = &home.board[1];
+        assert_eq!(show_a.item.id, "a2");
+        assert_eq!(
+            show_a.last_played_date.as_deref(),
+            Some("2026-11-23T10:00:00Z")
+        );
+        assert_eq!(
+            show_a.buttons.len(),
+            5,
+            "Resume, Restart, E3, Random, All episodes"
+        );
+        assert!(matches!(
+            &show_a.buttons[4].action,
+            crate::home::quickview::RowAction::Details { card } if card.id == "show-a"
+        ));
+        assert_eq!(home.caught_up, ["show-c name"]);
+        let ids = |g: &crate::home::quickview::NewGroup| -> Vec<String> {
+            g.cards.iter().map(|c| c.item.id.clone()).collect()
+        };
+        assert_eq!(ids(&home.new_movies), ["new-movie"]);
+        assert_eq!(ids(&home.new_shows), ["show-n"]);
+        let show_n = &home.new_shows.cards[0];
+        assert_eq!(
+            (show_n.seasons, show_n.episodes, show_n.first_runtime_ticks),
+            (Some(1), Some(1), Some(22 * MIN))
+        );
+        let chips: Vec<u32> = home.chips.iter().map(|c| c.count).collect();
+        assert_eq!(chips, [1, 0], "n1 is under 30 min");
+        assert!(home.movie_night);
+        let libraries: Vec<&str> = home.libraries.iter().map(|l| l.view.id.as_str()).collect();
+        assert_eq!(libraries, ["v-shows", "v-movies"]);
+        assert_eq!(home.libraries[0].total, 4);
+        assert_eq!(home.libraries[1].in_progress, 1);
+        assert!(home.has_shuffle_sources);
+        assert_eq!((home.last_shuffle, home.last_shuffle_name), (None, None));
+        assert_eq!(home.account_key, installed_mirror_dir(&core));
+    }
+
+    /// docs/32 §3: caught up is minus board series, so a show watched since QuickView opened
+    /// (a Pending row) is never also named caught up; its finished season states no fact.
+    #[test]
+    fn a_pending_rows_show_is_never_caught_up() {
+        let (dir, core) = core_with_open_mirror();
+        let conn = seed_quickview(dir.path(), &core);
+        quickview_settings(&core, Vec::new());
+        assert_eq!(ready_quickview(&core).caught_up, ["show-c name"]);
+        conn.execute(
+            "UPDATE items SET last_played_date = '2099-01-01T00:00:00Z' WHERE id = 'c1'",
+            [],
+        )
+        .expect("watch c1 after QuickView opened");
+        let home = ready_quickview(&core);
+        let show_c = home.board.iter().find(|r| r.key == "show-c");
+        assert_eq!(
+            show_c.map(|r| (r.kind, r.fact.clone())),
+            Some((crate::home::quickview::RowKind::Pending, None))
+        );
+        assert!(home.caught_up.is_empty(), "{:?}", home.caught_up);
+    }
+
+    /// docs/32: no play count and no date added reach any output; the count changing changes
+    /// nothing.
+    #[test]
+    fn quickview_output_reads_neither_play_counts_nor_dates_added() {
+        let (dir, core) = core_with_open_mirror();
+        let conn = seed_quickview(dir.path(), &core);
+        quickview_settings(&core, Vec::new());
+        let before = ready_quickview(&core);
+        let cards: Vec<&Card> = before
+            .board
+            .iter()
+            .map(|r| &r.item)
+            .chain(before.new_movies.cards.iter().map(|c| &c.item))
+            .chain(before.new_shows.cards.iter().map(|c| &c.item))
+            .collect();
+        assert!(!cards.is_empty());
+        assert!(cards
+            .iter()
+            .all(|c| c.play_count == 0 && c.date_created.is_none()));
+        conn.execute("UPDATE items SET play_count = 1", [])
+            .expect("update");
+        assert_eq!(ready_quickview(&core), before);
+    }
+
+    /// docs/32 §1.8: the saved source shows while it is listed and falls back once it is gone;
+    /// another account's saved source never shows; picks draw from the source.
+    #[test]
+    fn quickview_shuffle_follows_the_accounts_saved_source_and_picks_from_it() {
+        let (dir, core) = core_with_open_mirror();
+        let conn = seed_quickview(dir.path(), &core);
+        conn.execute_batch(
+            "INSERT INTO item_genres (item_id, genre) VALUES ('show-a', 'Drama'), \
+             ('show-k', 'Drama');",
+        )
+        .expect("genres");
+        use media_cache::{ShuffleKind, ShuffleSourceRef};
+        let drama = ShuffleSourceRef {
+            kind: ShuffleKind::Genre,
+            id: "Drama".to_string(),
+        };
+        let saved = |key: String| crate::home::quickview::SavedShuffleSource {
+            account_key: key,
+            source: drama.clone(),
+        };
+        quickview_settings(&core, vec![saved("mirror-elsewhere".to_string())]);
+        assert_eq!(ready_quickview(&core).last_shuffle, None);
+
+        quickview_settings(&core, vec![saved(installed_mirror_dir(&core))]);
+        let home = ready_quickview(&core);
+        assert_eq!(home.last_shuffle.as_ref(), Some(&drama));
+        assert_eq!(home.last_shuffle_name.as_deref(), Some("Drama"));
+        let sources: Vec<(ShuffleKind, u32)> = core
+            .quickview_shuffle_sources()
+            .into_iter()
+            .map(|s| (s.source.kind, s.series_count))
+            .collect();
+        assert_eq!(
+            sources,
+            [(ShuffleKind::Favorites, 1), (ShuffleKind::Genre, 1)]
+        );
+        let picked = core.quickview_pick(drama.clone()).expect("pick");
+        assert!(
+            matches!(picked.as_deref(), Some("a1" | "a2" | "a3")),
+            "{picked:?}"
+        );
+        let random = core
+            .quickview_pick(ShuffleSourceRef {
+                kind: ShuffleKind::Series,
+                id: "show-b".to_string(),
+            })
+            .expect("pick");
+        assert!(matches!(random.as_deref(), Some("b1" | "b2")), "{random:?}");
+
+        conn.execute("DELETE FROM item_genres WHERE item_id = 'show-a'", [])
+            .expect("drop genre");
+        let home = ready_quickview(&core);
+        assert_eq!((home.last_shuffle, home.last_shuffle_name), (None, None));
+        assert_eq!(
+            core.quickview_pick(drama).expect("pick"),
+            None,
+            "the hidden kids show is never picked"
+        );
+    }
+
+    /// docs/32 §1.9: each list opens in Library as a pseudo-view: it pages and counts from the
+    /// mirror without the hidden library; without a mirror the grid is `None` and a pick fails.
+    #[test]
+    fn quickview_lists_page_as_library_views_and_need_a_mirror() {
+        use media_cache::{NewKind, QuickList, RuntimeBand, ShuffleKind, ShuffleSourceRef};
+        let all_movies = crate::quickview_list_view(
+            QuickList::All {
+                kind: NewKind::Movies,
+            },
+            "All movies".to_string(),
+        );
+        assert_eq!(all_movies.collection_type.as_deref(), Some("movies"));
+        let all_shows = crate::quickview_list_view(
+            QuickList::All {
+                kind: NewKind::Shows,
+            },
+            "All shows".to_string(),
+        );
+        assert_eq!(all_shows.collection_type.as_deref(), Some("tvshows"));
+        let band = crate::quickview_list_view(
+            QuickList::Band {
+                band: RuntimeBand::Under30,
+            },
+            "Under 30".to_string(),
+        );
+        assert_eq!(band.collection_type.as_deref(), Some("quickview"));
+        assert_eq!(all_movies.id, "quickview:movies");
+        assert_eq!(all_shows.id, "quickview:shows");
+        let (_dir, core) = core_in_tempdir();
+        let newest = GridSort {
+            field: crate::types::GridSortField::DateAdded,
+            descending: true,
+        };
+        assert!(core
+            .library_grid(all_movies.id.clone(), newest, GridFilters::default(), 0, 10)
+            .is_none());
+        assert!(matches!(
+            core.quickview_pick(ShuffleSourceRef {
+                kind: ShuffleKind::Series,
+                id: "s".to_string()
+            }),
+            Err(CoreError::MirrorNotOpen)
+        ));
+
+        let (dir, core) = core_with_open_mirror();
+        let conn = seed_quickview(dir.path(), &core);
+        conn.execute(
+            "UPDATE items SET playback_position_ticks = 0 WHERE id = 'k1'",
+            [],
+        )
+        .expect("the kids episode is unstarted, so only the hidden list keeps it out");
+        conn.execute(
+            "INSERT INTO items (id, item_type, name, sort_name, series_id, library_id, \
+             parent_index_number, index_number, runtime_ticks, date_created, dto, updated_at) \
+             VALUES ('n2', 'Episode', 'n2', 'n2', 'show-n', 'v-shows', 1, 2, ?1, \
+             '2026-11-03T00:00:00Z', '{}', 0)",
+            [22 * MIN],
+        )
+        .expect("a second short episode of show-n");
+        quickview_settings(&core, Vec::new());
+        let home = ready_quickview(&core);
+        let chips: Vec<(media_cache::RuntimeBand, u32)> =
+            home.chips.iter().map(|c| (c.band, c.count)).collect();
+        assert_eq!(
+            chips,
+            [(RuntimeBand::Under30, 1), (RuntimeBand::AboutAnHour, 0)],
+            "a chip counts cards, and All movies is no chip"
+        );
+        assert!(home.movie_night);
+        let list = |list: QuickList, sort: GridSort, offset| -> Vec<String> {
+            let view = crate::quickview_list_view(list, String::new());
+            core.library_grid(view.id, sort, GridFilters::default(), offset, 10)
+                .expect("a page")
+                .into_iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        let shortest = GridSort {
+            field: crate::types::GridSortField::Runtime,
+            descending: false,
+        };
+        let movies = QuickList::All {
+            kind: NewKind::Movies,
+        };
+        assert_eq!(list(movies, newest, 0), ["new-movie", "film-1"]);
+        assert_eq!(
+            list(
+                QuickList::All {
+                    kind: NewKind::Shows
+                },
+                newest,
+                0
+            ),
+            ["show-n", "show-c", "show-b", "show-a"],
+            "every series of the visible tvshows libraries, any state; the kids show is hidden"
+        );
+        let under30 = QuickList::Band {
+            band: RuntimeBand::Under30,
+        };
+        let under30_view = under30.view_id().to_string();
+        let page = core
+            .library_grid(
+                under30_view.clone(),
+                shortest,
+                GridFilters::default(),
+                0,
+                10,
+            )
+            .expect("a page");
+        let cards: Vec<(&str, Option<i64>)> = page
+            .iter()
+            .map(|c| (c.id.as_str(), c.unplayed_count))
+            .collect();
+        assert_eq!(
+            cards,
+            [("show-n", Some(2))],
+            "one card for show-n's two episodes; the hidden kids show is left out"
+        );
+        let counts = core
+            .library_grid_counts(under30_view, GridFilters::default())
+            .expect("counts");
+        assert_eq!((counts.filtered, counts.total), (1, 1));
+        assert_eq!(list(movies, newest, 1), ["film-1"]);
+        assert!(list(movies, newest, 2).is_empty());
+
+        let name = GridSort::default();
+        assert_eq!(list(movies, name, 0), ["film-1", "new-movie"]);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ends_by = |ms: i64| -> Vec<String> {
+            let filters = GridFilters {
+                ends_by_ms: Some(ms),
+                ..GridFilters::default()
+            };
+            core.library_grid(all_movies.id.clone(), name, filters, 0, 10)
+                .expect("a page")
+                .into_iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        assert_eq!(
+            ends_by(now_ms + 70 * 60_000),
+            ["film-1"],
+            "60 min left of film-1"
+        );
+        assert_eq!(
+            ends_by(now_ms - 60_000),
+            ["film-1", "new-movie"],
+            "a past deadline filters nothing"
+        );
+        core.set_settings(Settings {
+            hidden_library_ids: vec!["v-kids".to_string(), "v-movies".to_string()],
+            ..Settings::default()
+        });
+        assert!(!ready_quickview(&core).movie_night);
     }
 
     fn track(id: i64, kind: TrackKindFfi, lang: Option<&str>) -> TrackInfo {
@@ -9175,6 +10103,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -10016,6 +10945,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -11564,6 +12494,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -13821,6 +14752,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
         assert!(core.restore_session().is_some());
@@ -13965,7 +14897,9 @@ pub(crate) mod tests {
         // only the shelf.
         assert!(core.has_favorites());
         let favorites_shelf = |core: &JellybeamCore| -> Vec<String> {
-            let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic);
+            let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+                panic!("asked for Classic");
+            };
             home.shelves
                 .into_iter()
                 .filter(|s| s.source == crate::home::ShelfSource::Favorites)
@@ -16128,6 +17062,7 @@ pub(crate) mod tests {
                 mirror_dir: session::mirror_dir_name(&mock.base_url, user_id),
                 server_version: None,
                 server_name: None,
+                lock: None,
             },
         )
         .expect("seed a session file")
@@ -16530,6 +17465,32 @@ pub(crate) mod tests {
         assert_eq!(saved.sessions[0].token, "tok-b");
     }
 
+    /// docs/33 §1: signing in again keeps the lock, for a parked row (edited in place) and for the
+    /// active row (replaced through `add_or_update`).
+    #[test]
+    fn reauthorizing_an_account_keeps_its_lock() {
+        let (_dir, core, mock_a, mock_b) = two_accounts_on_mocks();
+        route_authentication(&mock_a, ACCOUNT_A_ID, "new-a");
+        route_authentication(&mock_b, ACCOUNT_B_ID, "new-b");
+        for row in &session::load_list(core.data_dir()).sessions {
+            core.set_account_lock(AccountIdentity::of(row), lock::PATTERN.to_vec())
+                .expect("lock the row");
+        }
+        let before = session::load_list(core.data_dir()).sessions;
+
+        core.reauthorize_session(0, "user".to_string(), "pass".to_string())
+            .expect("the parked account reauthorizes");
+        core.reauthorize_session(1, "user".to_string(), "pass".to_string())
+            .expect("the active account reauthorizes");
+
+        let after = session::load_list(core.data_dir()).sessions;
+        for (ix, (old, new)) in before.iter().zip(&after).enumerate() {
+            assert_ne!(old.token, new.token, "row {ix} was reauthorized");
+            assert!(old.lock.is_some(), "row {ix} was locked");
+            assert_eq!(old.lock, new.lock, "row {ix} kept its lock");
+        }
+    }
+
     const QUICK_CONNECT_USER_ID: &str = "00000000-0000-0000-0000-000000000001";
 
     /// Registers the three Quick Connect routes under `prefix` (a reverse-proxy path prefix, or "").
@@ -16660,6 +17621,7 @@ pub(crate) mod tests {
                 mirror_dir: "mirror".to_string(),
                 server_version: None,
                 server_name: None,
+                lock: None,
             },
         )
         .expect("seed a saved account");
@@ -16801,6 +17763,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: Some("10.11.10".to_string()),
             server_name: None,
+            lock: None,
         };
         session::add_or_update(dir.path(), saved).expect("seed a session file");
 
@@ -18731,6 +19694,7 @@ pub(crate) mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         session::write_legacy(dir, &legacy);
     }
@@ -19054,6 +20018,7 @@ pub(crate) mod tests {
             mirror_dir: session::mirror_dir_name(server_url, user_id),
             server_version: Some(version.to_string()),
             server_name: Some(name.to_string()),
+            lock: None,
         }
     }
 

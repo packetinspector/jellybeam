@@ -136,6 +136,7 @@ import tv.jellybeam.ui.focus.gateEnter
 import tv.jellybeam.ui.focus.tryRequestFocus
 import tv.jellybeam.ui.home.HomeHost
 import tv.jellybeam.ui.home.HomeHostArgs
+import tv.jellybeam.ui.home.spec
 import tv.jellybeam.ui.launch.LAUNCH_HOLD_MAX_MS
 import tv.jellybeam.ui.launch.LaunchScreen
 import tv.jellybeam.ui.launch.holdLaunchForHome
@@ -156,12 +157,16 @@ import tv.jellybeam.ui.music.rememberHasMusicSession
 import tv.jellybeam.ui.report.ReportScreen
 import tv.jellybeam.ui.watchtogether.WatchTogetherScreen
 import tv.jellybeam.ui.search.SearchScreen
+import tv.jellybeam.ui.server.LockGateScreen
+import tv.jellybeam.ui.server.selectedAccountIndex
 import tv.jellybeam.ui.server.ServerManagementScreen
 import tv.jellybeam.ui.server.indexOfAccount
 import tv.jellybeam.ui.settings.SettingsScreen
 import tv.jellybeam.ui.signin.ReauthorizationTarget
 import tv.jellybeam.ui.signin.SignInScreen
 import tv.jellybeam.data.displayMessage
+import tv.jellybeam.data.identity
+import uniffi.jellybeam_core.LockAttempt
 import tv.jellybeam.data.runCatchingCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -680,7 +685,8 @@ private fun NavBackStack.replaceDetail(card: Card): NavBackStack = replace(Scree
  * navigation and playback in both.
  */
 private fun Screen.viewModelStoreKey(id: Int): String? = when (this) {
-    is Screen.Library, is Screen.Detail, is Screen.Person -> entryKey(id)
+    // docs/32 §2: QuickView keeps its own retained store so leaving the screen clears its feed.
+    is Screen.Library, is Screen.Detail, is Screen.Person, Screen.QuickView -> entryKey(id)
     // docs/14-seerr-discover.md: same per-entry reasoning as Library/Detail above.
     is Screen.DiscoverGrid, is Screen.DiscoverDetail, is Screen.DiscoverPerson -> entryKey(id)
     // docs/28 §1: popping the screen clears its view model, which cancels an entry still in flight.
@@ -802,11 +808,12 @@ private fun JellybeamRoot(
     var launchUnreachable by remember { mutableStateOf(false) }
 
     // Servers section (multi-session support): every locally known account plus which is
-    // active, hoisted here since NavDrawerHost is instantiated from two branches (Home and
-    // Library) that share this one fetch. `null` for "not known yet" (see
+    // active, hoisted here since every drawer layer shares this one fetch. `null` for "not known yet" (see
     // [tv.jellybeam.ui.nav.NavDrawerHost]'s `activeAccountIndex` param doc).
     var accounts by remember { mutableStateOf<List<AccountInfo>>(emptyList()) }
     var activeAccountIndex by remember { mutableStateOf<UInt?>(null) }
+    // docs/33 §1: the installed account as last read, set before its stack lands; its lock flag decides the gate.
+    var active by remember { mutableStateOf<AccountInfo?>(null) }
 
     // docs/14-seerr-discover.md: whether the drawer's "Discover" entry shows at all -- a
     // local-file-only read, re-checked whenever the gateway's `seerrRevision` moves or the session changes.
@@ -872,6 +879,7 @@ private fun JellybeamRoot(
         // Cleared rather than left stale: the epoch bump below re-runs the LaunchedEffect
         // that recomputes both, but not before this recomposition briefly shows the launch screen.
         launchHost = null
+        active = null
         launchUnreachable = false
         // The previous account's Discover answer never shows for the next one (docs/14).
         discoverConfigured = false
@@ -890,9 +898,10 @@ private fun JellybeamRoot(
         accountTree.follow { gateway.awaitAccountRestored() }
     }
 
-    /** docs/18 §2.1: a landed switch moves the core epoch and the follower resets the tree; a failed one changes nothing. */
+    /** docs/18 §2.1: a landed switch moves the core epoch and the follower resets the tree; a failed one changes nothing. A locked account asks first (docs/33 §4). */
     fun switchServer(index: UInt) {
-        composableScope.launch { runCatchingCancellable { gateway.switchSession(index) } }
+        val account = accounts.getOrNull(index.toInt()) ?: return
+        AppGraph.lockGate.pick(account) { composableScope.launch { runCatchingCancellable { gateway.switchSession(index) } } }
     }
 
     var manageServersActive by remember { mutableStateOf(false) }
@@ -975,6 +984,14 @@ private fun JellybeamRoot(
         )
     }
 
+    /** Re-reads the saved accounts after an edit here; the active one's lock flag follows (docs/33 §2). */
+    suspend fun rereadAccounts() {
+        accounts = gateway.listAccounts()
+        activeAccountIndex = gateway.activeAccountIndex()
+        // Matched by identity: the epoch effect alone decides which account is active.
+        active = accounts.find { it.identity == active?.identity } ?: active
+    }
+
     fun removeServer(index: UInt) {
         if (removingServerIndex != null) return
         removingServerIndex = index
@@ -987,13 +1004,25 @@ private fun JellybeamRoot(
                     manageServersActive = false
                     removingServerIndex = null
                 } else {
-                    accounts = gateway.listAccounts()
-                    activeAccountIndex = gateway.activeAccountIndex()
+                    rereadAccounts()
                     removingServerIndex = null
                 }
             } catch (error: CoreException) {
                 serverManagementError = error.displayMessage(AppGraph.strings)
                 removingServerIndex = null
+            }
+        }
+    }
+
+    /** docs/33 §1: a lock edit from Manage Servers, then the list re-read; a failure shows there. */
+    fun editLock(edit: suspend () -> Unit) {
+        serverManagementError = null
+        composableScope.launch {
+            try {
+                edit()
+                rereadAccounts()
+            } catch (error: CoreException) {
+                serverManagementError = error.displayMessage(AppGraph.strings)
             }
         }
     }
@@ -1035,6 +1064,8 @@ private fun JellybeamRoot(
         launchUnreachable = false
         val warm = AppGraph.launchWarmup?.takeSession()
         val restored = if (warm != null) warm.account else gateway.restoreSession()
+        active = restored
+        AppGraph.lockGate.installed(restored)
         // Local-only (no network round trip): known the instant restoreSession resolves, so the
         // launch screen can name the host well before openMirror's sync reaches the server.
         launchHost = serverHostLabel(restored?.serverUrl)
@@ -1105,6 +1136,9 @@ private fun JellybeamRoot(
     }
 
     val stack = backStack
+    // docs/33 §6: derived, so with no lock in play a new visit recomposes nothing.
+    val gateState = remember { derivedStateOf { AppGraph.lockGate.gate(active) } }
+    val gate = gateState.value
 
     // docs/17 §3: the owner gates waiting requests on the stack's root; a cold external launch waits while it resolves.
     val root = rootOf(stack)
@@ -1114,7 +1148,7 @@ private fun JellybeamRoot(
     val trackerState = playbackActivityTracker.state.collectAsState()
     val detailRequest by remember { derivedStateOf { trackerState.value.waitingDetail() } }
     // docs/31 §4.3: a surface over the stack that a remote open must not move under.
-    val stackCovered = { crashPromptVisible || addServerActive || manageServersActive || reauthorizationTarget != null }
+    val stackCovered = { crashPromptVisible || addServerActive || manageServersActive || reauthorizationTarget != null || gateState.value != null }
     LaunchedEffect(detailRequest, stack) {
         val request = detailRequest ?: return@LaunchedEffect
         val readyStack = stack ?: return@LaunchedEffect
@@ -1139,13 +1173,14 @@ private fun JellybeamRoot(
     // straight into playback/detail -- launchedForExternalPlayback is this Activity's own launch
     // intent, checked once so a later external intent (onNewIntent) can't re-arm this.
     // The sign-in surface is modal too: the prompt asks once it closes (keyed on it for that).
-    LaunchedEffect(stack, reauthorizationTarget == null) {
+    LaunchedEffect(stack, reauthorizationTarget == null, gate == null) {
         val readyStack = stack ?: return@LaunchedEffect
         if (crashPromptMayOpen(
                 externalPlayback = launchedForExternalPlayback,
                 homeRooted = readyStack.isHomeRooted,
                 shownThisProcess = MainActivity.crashDialogShownThisProcess,
                 reauthorizing = reauthorizationTarget != null,
+                gated = gate != null,
             ) && AppGraph.crash.shouldPrompt()
         ) {
             MainActivity.crashDialogShownThisProcess = true
@@ -1156,16 +1191,14 @@ private fun JellybeamRoot(
     // At the stack root Back would otherwise finish the Activity immediately; require a
     // deliberate second press. navigate() resets the gate, so returning to root never
     // inherits an old armed press.
+    fun pressBackToExit() {
+        if (exitConfirmationGate.press(SystemClock.elapsedRealtime())) onExitApp() else Toast.makeText(context, exitPrompt, Toast.LENGTH_SHORT).show()
+    }
     BackHandler(
         enabled = stack != null && !stack.canGoBack && !addServerActive &&
             !manageServersActive && reauthorizationTarget == null,
-    ) {
-        if (exitConfirmationGate.press(SystemClock.elapsedRealtime())) {
-            onExitApp()
-        } else {
-            Toast.makeText(context, exitPrompt, Toast.LENGTH_SHORT).show()
-        }
-    }
+        onBack = ::pressBackToExit,
+    )
 
 
     // Side-drawer's Favorites entry and the Servers-section's account list share one fetch/refresh
@@ -1204,7 +1237,10 @@ private fun JellybeamRoot(
         }
     }
 
-    val crashPromptShown = crashPromptVisible && stack != null
+    val crashPromptShown = crashPromptVisible && stack != null && gate == null
+    // docs/33 §4: recent apps never shows a locked account's screen.
+    val hideFromRecents = active?.locked == true
+    LaunchedEffect(hideFromRecents) { if (Build.VERSION.SDK_INT >= 33) (context as? MainActivity)?.setRecentsScreenshotEnabled(!hideFromRecents) }
     // docs/29 §8.4: read only once something built the music owner, so an unused feature costs nothing.
     val musicOwner by AppGraph.musicStarted
     val musicSession = rememberHasMusicSession(musicOwner)
@@ -1243,6 +1279,16 @@ private fun JellybeamRoot(
                 ServerManagementScreen(
                     accounts = accounts,
                     activeAccountIndex = activeAccountIndex,
+                    // docs/33 §1: the lock row only for an account on screen, never from behind its gate.
+                    lockAccount = active?.identity?.takeIf { gate == null },
+                    onSetLock = { account, steps ->
+                        val atVisit = AppForeground.visit.intValue
+                        editLock {
+                            gateway.setAccountLock(account.identity, steps)
+                            AppGraph.lockGate.lockSet(account, atVisit, active)
+                        }
+                    },
+                    onRemoveLock = { account -> editLock { gateway.removeAccountLock(account.identity) } },
                     removingIndex = removingServerIndex,
                     error = serverManagementError,
                     onReauthorize = ::reauthorizeServer,
@@ -1262,6 +1308,31 @@ private fun JellybeamRoot(
                 BackHandler { addServerActive = false }
                 SignInSurface {
                     SignInScreen(onSignedIn = { addServerActive = false })
+                }
+            }
+
+            // docs/33 §4: the lock replaces the stack too; its pad takes Back, a pick's gate leaving with no switch.
+            gate != null -> {
+                val visit = AppForeground.visit.intValue
+                val target = gate.account
+                val switching = gate is Gate.Switch
+                key(visit, target.identity) {
+                    LaunchedEffect(switching) { AppGraph.diag.event("lock.gate") { bool("switch", switching) } }
+                    LockGateScreen(
+                        account = target,
+                        others = accounts.filter { it.identity != target.identity && it.identity != active?.identity },
+                        submit = { steps ->
+                            gateway.tryAccountLock(target.identity, steps).also { result ->
+                                val accepted = result == LockAttempt.Accepted
+                                AppGraph.diag.event(if (accepted) "lock.accepted" else "lock.rejected")
+                                if (accepted) AppGraph.lockGate.accepted(target, visit) { selectedAccountIndex(accounts, target)?.let(::switchServer) }
+                            }
+                        },
+                        onAccepted = { AppGraph.lockGate.open(target, visit) },
+                        onPickOther = { selectedAccountIndex(accounts, it)?.let(::switchServer) },
+                        onManageServers = { AppGraph.lockGate.back(); openServerManagement() },
+                        onBack = { if (switching) AppGraph.lockGate.back() else pressBackToExit() },
+                    )
                 }
             }
 
@@ -1381,47 +1452,55 @@ private fun JellybeamRoot(
                     key(entryKeys[index]) {
                         entryStates.SaveableStateProvider(entryKeys[index]) {
                         RetainedScreenLayer(isTop = isTop, isShown = isShown, rootFocus = rootFocus, musicBarInset = musicBarInset(musicSession, entry)) {
+                            // This layer's drawer: only the screen it marks current and its content differ.
+                            @Composable
+                            fun Drawer(screen: Screen, content: @Composable () -> Unit) = NavDrawerHost(
+                                currentScreen = screen,
+                                libraries = drawerViews,
+                                onNavigate = navigateFromDrawer,
+                                isTop = isTop,
+                                accounts = accounts,
+                                activeAccountIndex = activeAccountIndex,
+                                onSwitchServer = ::switchServer,
+                                onAddServer = { addServerActive = true },
+                                onManageServers = ::openServerManagement,
+                                discoverConfigured = discoverConfigured,
+                                onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
+                                onOpenNowPlaying = openNowPlaying,
+                                content = content,
+                            )
                             when (entry) {
-                                Screen.Home -> NavDrawerHost(
-                                    currentScreen = Screen.Home,
-                                    libraries = drawerViews,
-                                    onNavigate = navigateFromDrawer,
-                                    isTop = isTop,
-                                    accounts = accounts,
-                                    activeAccountIndex = activeAccountIndex,
-                                    onSwitchServer = ::switchServer,
-                                    onAddServer = { addServerActive = true },
-                                    onManageServers = ::openServerManagement,
-                                    discoverConfigured = discoverConfigured,
-                                    onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                    onOpenNowPlaying = openNowPlaying,
-                                ) {
+                                Screen.Home -> Drawer(Screen.Home) {
                                     HomeHost(
                                         layout = homeLayout,
                                         args = HomeHostArgs(
                                             onOpenDetail = openDetail,
                                             isTop = isTop,
+                                            onNavigate = navigateFromDrawer,
                                         ),
                                     )
+                                }
+
+                                // docs/32 §2: the preview's entry; the drawer and Screen name the enum value, never its package.
+                                Screen.QuickView -> CompositionLocalProvider(
+                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
+                                ) {
+                                    Drawer(entry) {
+                                        HomeLayout.QUICK_VIEW.spec.Screen(
+                                            HomeHostArgs(
+                                                onOpenDetail = openDetail,
+                                                isTop = isTop,
+                                                // A push, not the drawer's pick: that would replace QuickView and clear its store.
+                                                onNavigate = remember(go) { { target: Screen -> go { it.push(target) } } },
+                                            ),
+                                        )
+                                    }
                                 }
 
                                 is Screen.Library -> CompositionLocalProvider(
                                     LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
                                 ) {
-                                    NavDrawerHost(
-                                        currentScreen = entry,
-                                        libraries = drawerViews,
-                                        onNavigate = navigateFromDrawer,
-                                        isTop = isTop,
-                                        accounts = accounts,
-                                        activeAccountIndex = activeAccountIndex,
-                                        onSwitchServer = ::switchServer,
-                                        onAddServer = { addServerActive = true },
-                                        onManageServers = ::openServerManagement,
-                                        discoverConfigured = discoverConfigured,
-                                        onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                        onOpenNowPlaying = openNowPlaying,
-                                    ) {
+                                    Drawer(entry) {
                                         LibraryScreen(
                                             view = entry.view,
                                             onOpenDetail = openDetail,
@@ -1444,20 +1523,7 @@ private fun JellybeamRoot(
 
                                 // Settings/Detail get the drawer too, same shape as Home/Library
                                 // above. Search stays drawer-less: its query field owns D-pad Left.
-                                Screen.Settings -> NavDrawerHost(
-                                    currentScreen = Screen.Settings,
-                                    libraries = drawerViews,
-                                    onNavigate = navigateFromDrawer,
-                                    isTop = isTop,
-                                    accounts = accounts,
-                                    activeAccountIndex = activeAccountIndex,
-                                    onSwitchServer = ::switchServer,
-                                    onAddServer = { addServerActive = true },
-                                    onManageServers = ::openServerManagement,
-                                    discoverConfigured = discoverConfigured,
-                                    onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                    onOpenNowPlaying = openNowPlaying,
-                                ) {
+                                Screen.Settings -> Drawer(Screen.Settings) {
                                     SettingsScreen(
                                         isTop = isTop,
                                         onReportProblem = { go { it.push(Screen.Report) } },
@@ -1467,20 +1533,7 @@ private fun JellybeamRoot(
                                 is Screen.Detail -> CompositionLocalProvider(
                                     LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
                                 ) {
-                                    NavDrawerHost(
-                                        currentScreen = entry,
-                                        libraries = drawerViews,
-                                        onNavigate = navigateFromDrawer,
-                                        isTop = isTop,
-                                        accounts = accounts,
-                                        activeAccountIndex = activeAccountIndex,
-                                        onSwitchServer = ::switchServer,
-                                        onAddServer = { addServerActive = true },
-                                        onManageServers = ::openServerManagement,
-                                        discoverConfigured = discoverConfigured,
-                                        onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                        onOpenNowPlaying = openNowPlaying,
-                                    ) {
+                                    Drawer(entry) {
                                         // Captures the id, not [stack], so a push keeps this layer's callback equal.
                                         val entryId = stack.ids[index]
                                         DetailScreen(
@@ -1514,20 +1567,7 @@ private fun JellybeamRoot(
                                 is Screen.Person -> CompositionLocalProvider(
                                     LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
                                 ) {
-                                    NavDrawerHost(
-                                        currentScreen = entry,
-                                        libraries = drawerViews,
-                                        onNavigate = navigateFromDrawer,
-                                        isTop = isTop,
-                                        accounts = accounts,
-                                        activeAccountIndex = activeAccountIndex,
-                                        onSwitchServer = ::switchServer,
-                                        onAddServer = { addServerActive = true },
-                                        onManageServers = ::openServerManagement,
-                                        discoverConfigured = discoverConfigured,
-                                        onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                        onOpenNowPlaying = openNowPlaying,
-                                    ) {
+                                    Drawer(entry) {
                                         PersonScreen(
                                             personId = entry.personId,
                                             personName = entry.name,
@@ -1542,20 +1582,7 @@ private fun JellybeamRoot(
 
                                 // docs/14-seerr-discover.md: Discover home, reached only via the
                                 // drawer entry gated on [discoverConfigured].
-                                Screen.Discover -> NavDrawerHost(
-                                    currentScreen = Screen.Discover,
-                                    libraries = drawerViews,
-                                    onNavigate = navigateFromDrawer,
-                                    isTop = isTop,
-                                    accounts = accounts,
-                                    activeAccountIndex = activeAccountIndex,
-                                    onSwitchServer = ::switchServer,
-                                    onAddServer = { addServerActive = true },
-                                    onManageServers = ::openServerManagement,
-                                    discoverConfigured = discoverConfigured,
-                                    onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                    onOpenNowPlaying = openNowPlaying,
-                                ) {
+                                Screen.Discover -> Drawer(Screen.Discover) {
                                     DiscoverScreen(
                                         isTop = isTop,
                                         onOpenGrid = { kind, title, genreId, genreName ->
@@ -1572,20 +1599,7 @@ private fun JellybeamRoot(
                                 is Screen.DiscoverGrid -> CompositionLocalProvider(
                                     LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
                                 ) {
-                                    NavDrawerHost(
-                                        currentScreen = entry,
-                                        libraries = drawerViews,
-                                        onNavigate = navigateFromDrawer,
-                                        isTop = isTop,
-                                        accounts = accounts,
-                                        activeAccountIndex = activeAccountIndex,
-                                        onSwitchServer = ::switchServer,
-                                        onAddServer = { addServerActive = true },
-                                        onManageServers = ::openServerManagement,
-                                        discoverConfigured = discoverConfigured,
-                                        onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                        onOpenNowPlaying = openNowPlaying,
-                                    ) {
+                                    Drawer(entry) {
                                         DiscoverGridScreen(
                                             kind = entry.kind,
                                             title = entry.title,
@@ -1602,20 +1616,7 @@ private fun JellybeamRoot(
                                 is Screen.DiscoverDetail -> CompositionLocalProvider(
                                     LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
                                 ) {
-                                    NavDrawerHost(
-                                        currentScreen = entry,
-                                        libraries = drawerViews,
-                                        onNavigate = navigateFromDrawer,
-                                        isTop = isTop,
-                                        accounts = accounts,
-                                        activeAccountIndex = activeAccountIndex,
-                                        onSwitchServer = ::switchServer,
-                                        onAddServer = { addServerActive = true },
-                                        onManageServers = ::openServerManagement,
-                                        discoverConfigured = discoverConfigured,
-                                        onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                        onOpenNowPlaying = openNowPlaying,
-                                    ) {
+                                    Drawer(entry) {
                                         DiscoverDetailScreen(
                                             mediaType = entry.mediaType,
                                             tmdbId = entry.tmdbId,
@@ -1632,20 +1633,7 @@ private fun JellybeamRoot(
                                 is Screen.DiscoverPerson -> CompositionLocalProvider(
                                     LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
                                 ) {
-                                    NavDrawerHost(
-                                        currentScreen = entry,
-                                        libraries = drawerViews,
-                                        onNavigate = navigateFromDrawer,
-                                        isTop = isTop,
-                                        accounts = accounts,
-                                        activeAccountIndex = activeAccountIndex,
-                                        onSwitchServer = ::switchServer,
-                                        onAddServer = { addServerActive = true },
-                                        onManageServers = ::openServerManagement,
-                                        discoverConfigured = discoverConfigured,
-                                        onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                        onOpenNowPlaying = openNowPlaying,
-                                    ) {
+                                    Drawer(entry) {
                                         DiscoverPersonScreen(
                                             personId = entry.personId,
                                             isTop = isTop,
@@ -1656,20 +1644,7 @@ private fun JellybeamRoot(
                                     }
                                 }
 
-                                Screen.DiscoverRequests -> NavDrawerHost(
-                                    currentScreen = Screen.DiscoverRequests,
-                                    libraries = drawerViews,
-                                    onNavigate = navigateFromDrawer,
-                                    isTop = isTop,
-                                    accounts = accounts,
-                                    activeAccountIndex = activeAccountIndex,
-                                    onSwitchServer = ::switchServer,
-                                    onAddServer = { addServerActive = true },
-                                    onManageServers = ::openServerManagement,
-                                    discoverConfigured = discoverConfigured,
-                                    onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                    onOpenNowPlaying = openNowPlaying,
-                                ) {
+                                Screen.DiscoverRequests -> Drawer(Screen.DiscoverRequests) {
                                     DiscoverRequestsScreen(
                                         isTop = isTop,
                                         onOpenDetail = { mediaType, tmdbId ->
@@ -1717,20 +1692,7 @@ private fun JellybeamRoot(
                                     ) {
                                         // docs/29 §9 Keys: page and channel keys change track on every music page.
                                         Box(Modifier.musicTrackKeys()) {
-                                            NavDrawerHost(
-                                                currentScreen = entry,
-                                                libraries = drawerViews,
-                                                onNavigate = navigateFromDrawer,
-                                                isTop = isTop,
-                                                accounts = accounts,
-                                                activeAccountIndex = activeAccountIndex,
-                                                onSwitchServer = ::switchServer,
-                                                onAddServer = { addServerActive = true },
-                                                onManageServers = ::openServerManagement,
-                                                discoverConfigured = discoverConfigured,
-                                                onOpenDiscover = { navigateFromDrawer(Screen.Discover) },
-                                                onOpenNowPlaying = openNowPlaying,
-                                            ) {
+                                            Drawer(entry) {
                                                 when (entry) {
                                                     is Screen.MusicLibrary -> MusicLibraryScreen(entry.view, isTop, musicNav)
                                                     is Screen.MusicAlbum -> MusicAlbumScreen(entry.albumId, isTop, musicNav)
@@ -1946,7 +1908,7 @@ internal suspend fun resolveReauthorization(
 }
 
 /** docs/21 §1.3: the post-crash prompt opens once per process, on a launch that lands on Home, and
- * never over the sign-in surface, which is modal too and holds focus.
+ * never over the sign-in surface or a lock (docs/33 §4), which are modal too and hold focus.
  */
-internal fun crashPromptMayOpen(externalPlayback: Boolean, homeRooted: Boolean, shownThisProcess: Boolean, reauthorizing: Boolean): Boolean =
-    !externalPlayback && homeRooted && !shownThisProcess && !reauthorizing
+internal fun crashPromptMayOpen(externalPlayback: Boolean, homeRooted: Boolean, shownThisProcess: Boolean, reauthorizing: Boolean, gated: Boolean): Boolean =
+    !externalPlayback && homeRooted && !shownThisProcess && !reauthorizing && !gated

@@ -185,7 +185,7 @@ entry lands on the named primary.
 | Configuration change | **kept** (memory is `rememberSaveable`) |
 | Process death | **kept** for the top entry if the stack itself is restored; memory is saveable, so whatever survives with the stack restores with it. Nothing is persisted to disk for this. |
 | Remove active server / switch server / `NavBackStack` cleared | **discarded** with the layers. Home re-enters cold (rule 3). |
-| Sign-in, reauthorization or server management opened from the stack | **kept**: these surfaces replace the stack while up; each entry's saveable state (focus memory, list scroll) is held by a `SaveableStateHolder` keyed by its entry key, and its view models stay in their stores. Closing the surface recomposes the stack and is a return (rule 1). The surface seeds its declared control on open (§4.1). |
+| Sign-in, reauthorization, server management or the account lock screen opened from the stack | **kept**: these surfaces replace the stack while up; each entry's saveable state (focus memory, list scroll) is held by a `SaveableStateHolder` keyed by its entry key, and its view models stay in their stores. Closing the surface recomposes the stack and is a return (rule 1). The surface seeds its declared control on open (§4.1); the lock screen's is the pattern pad. |
 | Section switch inside Settings | per-section memory: returning to a section lands on its last focused row (rule 1), first row of the section otherwise. |
 | OSD hide → reveal | **deliberate exception**: rule 3 (Play/Pause). See §4. |
 

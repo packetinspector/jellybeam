@@ -1,5 +1,8 @@
 package tv.jellybeam.ui.library
 
+import java.time.Instant
+import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
 import tv.jellybeam.R
 import tv.jellybeam.i18n.UiStrings
 import tv.jellybeam.i18n.uppercaseUi
@@ -10,6 +13,17 @@ import uniffi.jellybeam_core.GridSort
 import uniffi.jellybeam_core.GridSortField
 import uniffi.jellybeam_core.StatusFilter
 import uniffi.jellybeam_core.WatchedFilter
+
+/**
+ * docs/16 §4.3's Ends by options: [count] half-hour marks (:00/:30 local) starting at the first one at or after
+ * [now] + [leadHours]. Steps run on the instant timeline, so a DST change never skips or doubles a real half hour.
+ */
+internal fun endsByMarks(now: ZonedDateTime, leadHours: Long = 1, count: Int = 6): List<Instant> {
+    val earliest = now.plusHours(leadHours)
+    val floor = earliest.truncatedTo(ChronoUnit.HOURS).plusMinutes(if (earliest.minute >= 30) 30L else 0L)
+    val first = if (floor.isBefore(earliest)) floor.plusMinutes(30) else floor
+    return List(count) { first.plusMinutes(30L * it).toInstant() }
+}
 
 /** What a grid's count segment counts (docs/16 §4.1, §2.7). */
 enum class GridNoun { MOVIES, SHOWS, FAVORITES }
@@ -23,19 +37,22 @@ object GridSummaryFormat {
      * The summary line's segments, in strip order: the count segment (unfiltered `"<total>
      * MOVIES"`/`"<total> SHOWS"`, or filtered `"<filtered> OF <total>"`), the current sort (`"NAME
      * ↑"`
-     * etc.), then any active filters -- watched, genre (verbatim, upper-cased), decade, status. A
+     * etc.), then any active filters -- watched, genre (verbatim, upper-cased), decade, status, type, a live Ends by. A
      * filter
      * segment is present only when it departs from its default (`Any`/`null`).
      */
-    fun segments(strings: UiStrings, counts: GridCounts, sort: GridSort, filters: GridFilters, noun: GridNoun): List<String> {
+    fun segments(
+        strings: UiStrings,
+        counts: GridCounts,
+        sort: GridSort,
+        filters: GridFilters,
+        noun: GridNoun,
+        nowMs: Long,
+        clockLabel: (Long) -> String,
+    ): List<String> {
         val segments = mutableListOf<String>()
 
-        val isFiltered = filters.watched != WatchedFilter.ANY ||
-            filters.genre != null ||
-            filters.decade != null ||
-            filters.status != StatusFilter.ANY ||
-            filters.itemType != null
-        segments += if (isFiltered) {
+        segments += if (filters.isAnyActive(nowMs)) {
             strings.get(R.string.library_summary_filtered, counts.filtered.toLong(), counts.total.toLong())
         } else {
             val total = counts.total
@@ -63,9 +80,14 @@ object GridSummaryFormat {
             StatusFilter.ANY -> Unit
         }
         filters.itemType?.let { segments += itemTypeLabel(strings, it).uppercaseUi() }
+        filters.liveEndsBy(nowMs)?.let { segments += endsByLabel(strings, it, clockLabel).uppercaseUi() }
 
         return segments
     }
+
+    /** docs/16 §4.3: the Ends by chip's label, `Ends by 9:30 PM` once a live deadline ([GridFilters.liveEndsBy]) is set, else plain `Ends by`. */
+    fun endsByLabel(strings: UiStrings, liveEndsBy: Long?, clockLabel: (Long) -> String): String =
+        liveEndsBy?.let { strings.get(R.string.library_ends_by_time, clockLabel(it)) } ?: strings.get(R.string.library_ends_by)
 
     /** docs/16 §2.7: a Type panel chip's label, plural; an unknown type shows verbatim. */
     fun itemTypeLabel(strings: UiStrings, itemType: String): String = when (itemType) {

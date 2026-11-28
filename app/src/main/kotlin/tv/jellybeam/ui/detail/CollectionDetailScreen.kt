@@ -3,7 +3,6 @@ package tv.jellybeam.ui.detail
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -35,13 +34,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -53,7 +50,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
 import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
@@ -75,13 +71,14 @@ import tv.jellybeam.ui.focus.rememberRefreshRestoreOwner
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.LocalFocusSeat
-import tv.jellybeam.ui.focus.refreshGuardEligible
 import tv.jellybeam.ui.focus.restoreNow
+import tv.jellybeam.ui.focus.restoreOnRefresh
 import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
 import tv.jellybeam.ui.theme.BackdropScrim
 import tv.jellybeam.ui.theme.DETAIL_HORIZONTAL_SCRIM_STOPS
 import tv.jellybeam.ui.theme.DETAIL_VERTICAL_SCRIM_STOPS
 import uniffi.jellybeam_core.Card
+import tv.jellybeam.ui.focus.zoneEdge
 
 // docs/11 §Collection: the BoxSet page. Focus wiring is [MovieDetailScreen]'s (docs/15): one
 // [FocusRestorer], the same refresh guard, and the `···` door/panel hoisted in [DetailScreen].
@@ -180,20 +177,14 @@ internal fun CollectionDetailScreen(
     }
     val latestPanelOpen by rememberUpdatedState(panelOpen)
     LaunchedEffect(card, members, play) {
-        refreshOwner.onContentChanged(
+        refreshOwner.restoreOnRefresh(
             scope = guardScope,
-            frame = { withFrameNanos {} },
-            eligible = { ownTokens ->
-                !latestPanelOpen && !drawerOpen &&
-                    refreshGuardEligible(
-                        isTop = latestIsTop,
-                        seeded = memory.seeded,
-                        resumed = lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED,
-                        hasFocus = collectionHasFocus,
-                        focusElsewhere = seat?.focusElsewhere(collectionHasFocus) == true,
-                        frozenByOthers = memory.frozenBesides(ownTokens),
-                    )
-            },
+            memory = memory,
+            lifecycle = lifecycleOwner.lifecycle,
+            seat = seat,
+            isTop = { latestIsTop },
+            screenHasFocus = { collectionHasFocus },
+            blocked = { latestPanelOpen || drawerOpen },
             restore = {
                 memory.restoreNow(focusGate, fallback = collectionFallback, tag = "detail-collection-refresh")
             },
@@ -247,14 +238,9 @@ internal fun CollectionDetailScreen(
                 }
                 Row(
                     modifier = Modifier
-                        .focusProperties {
-                            // Up from the member row lands on Play, not the spatially nearer door; a
-                            // programmatic request (panel/drawer close to the door) arrives as Enter.
-                            onEnter = {
-                                if (play != null && requestedFocusDirection == FocusDirection.Up) initialFocusRequester.requestFocus()
-                            }
-                        }
-                        .focusGroup(),
+                        // Up from the member row lands on Play, not the spatially nearer door; a
+                        // programmatic request (panel/drawer close to the door) arrives as Enter.
+                        .zoneEdge(memory, enterFrom = listOf(FocusDirection.Up), first = { PLAY_KEY }),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

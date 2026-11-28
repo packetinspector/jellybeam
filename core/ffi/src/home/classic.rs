@@ -50,15 +50,10 @@ pub(super) fn build(mirror: &Mirror, settings: &Settings) -> ClassicHome {
     assemble(resume, next_up, favorites, latest_shelves(mirror, settings))
 }
 
-/// One shelf per library in server order, skipping hidden libraries and `Channel` views,
-/// whose content is never mirrored so their query would always come back empty.
+/// One shelf per visible library in server order.
 fn latest_shelves(mirror: &Mirror, settings: &Settings) -> Vec<HomeShelf> {
-    mirror
-        .views()
+    blocks::visible_views(mirror, &settings.hidden_library_ids, &[])
         .into_iter()
-        .filter(|view| {
-            view.item_type != "Channel" && !settings.hidden_library_ids.contains(&view.id)
-        })
         .map(|view| {
             let cards = mirror
                 .latest(

@@ -1,6 +1,10 @@
 package tv.jellybeam.ui.music
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import tv.jellybeam.ui.common.Glyph
+import tv.jellybeam.ui.common.ShuffleGlyph
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.monoStyle
 import tv.jellybeam.ui.focus.ringClearBringIntoViewSpec
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.CompositionLocalProvider
@@ -237,7 +241,7 @@ private fun QueueLeftColumn(view: MusicQueueView, model: QueueScreenModel, owner
 }
 
 @Composable
-private fun ToggleLine(glyph: MusicGlyph, on: Boolean, label: String, badge: String?, modifier: Modifier, onClick: () -> Unit) {
+private fun ToggleLine(glyph: Glyph, on: Boolean, label: String, badge: String?, modifier: Modifier, onClick: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         TransportButton(glyph, onClick, modifier, size = 36.dp, glyphSize = 16.dp, on = on, badge = badge)
         BasicText(label, style = monoStyle(if (on) JellybeamTheme.Panna else JellybeamTheme.Grigio, 10))

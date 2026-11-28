@@ -22,6 +22,31 @@ more for Home's first data, so Home appears finished instead of flashing its
 loading skeleton.
 <!-- verified: app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml; app/src/main/res/drawable-v26/ic_launcher_foreground.xml; tools/launcher-icon/check.py; app/src/main/res/drawable-xhdpi/banner.png; app/src/main/kotlin/tv/jellybeam/ui/theme/JellybeamWordmark.kt; app/src/main/kotlin/tv/jellybeam/ui/theme/JellybeamLockup.kt; app/src/main/kotlin/tv/jellybeam/ui/home/HomeScreen.kt EmptyLibraryState/HomeMasthead; app/src/main/kotlin/tv/jellybeam/ui/common/EmptyStateFormat.kt; app/src/main/kotlin/tv/jellybeam/ui/search/SearchScreen.kt SearchNoResults; app/src/main/kotlin/tv/jellybeam/ui/signin/SignInScreen.kt quick connect column; app/src/main/kotlin/tv/jellybeam/ui/settings/AboutSection.kt; app/src/main/kotlin/tv/jellybeam/ui/launch/LaunchScreen.kt; app/src/main/res/values/themes.xml Theme.Jellybeam.Starting; app/src/main/kotlin/tv/jellybeam/MainActivity.kt installSplashScreen, holdLaunchForHome; app/src/main/kotlin/tv/jellybeam/data/LaunchWarmup.kt awaitHome -->
 
+**QuickView (preview)** — a second Home, opened from the side menu entry
+right under Home (docs/32): one row per show or movie you are in the middle
+of, grouped by show from the server's Next Up and Continue Watching, newest
+first, at most eight; the focused row opens in place with a season map (the share of
+the show watched as a score, beside up to twelve season columns that slide with your
+season, with "Season N" under yours and "◀ N earlier" / "N more ▶" counts), this
+season's episode map (one tick per episode, bins past 40, skipped episodes
+hollow, a caret over what the focused button plays) and up to five buttons --
+Resume, Restart, the next episode, skipped episodes, Random episode (a
+shuffle icon) for a favourite show or one with two or more seasons, All episodes, or Details on a movie, every button with its icon; the open row shows the poster in one fixed frame per kind (a movie's is shorter, with no season map) and scrolls once per move; a fact line says how many of the season are still to watch and, only when
+it can be proven, that the show ends; a caught-up line names shows finished in
+the last month; Recently added shows not-started movies and shows, newest
+first, with "ends at" times, and More opens the All movies or All shows page
+(every one across libraries, with the full sort and filter strip) newest first
+and unwatched; Your libraries shows
+each library's size and how much is watched, with two length chips (Under
+30 min, About an hour) whose lists show one card per show with its fitting
+episode count, newest added first, and a Movie night chip ("ends by 11:00") that
+opens All movies, unwatched and finishing by then, with an Ends by filter; an
+info line says what the focused chip lists; Shuffle plays a
+random episode from favourite shows, a collection or a genre, uniform over
+shows, and remembers the pick per account. No added-on dates or counts are
+shown anywhere, and nothing runs until the screen is opened.
+<!-- verified: core/ffi/src/home/quickview.rs; app/src/main/kotlin/tv/jellybeam/ui/home/quickview/; app/src/main/kotlin/tv/jellybeam/ui/library/LibraryViewKind.kt; app/src/main/kotlin/tv/jellybeam/ui/nav/NavDrawerHost.kt -->
+
 **Browsing & library** — mirror-backed instant browse everywhere (local SQLite
 mirror, no server round-trip for navigation; the library list in the menu follows
 server changes live, and a library's sort and filter choice is saved even if you leave
@@ -145,6 +170,15 @@ add-server, in-place password/Quick Connect reauthorization of expired saved
 accounts (preserving their mirror), automatic reauthorization routing when
 playback discovers an expired token, and confirmation-gated server removal
 (credentials and isolated local cache), with server/account names shown verbatim;
+an optional per-account lock: a D-pad pattern of 4 to 12 presses, set on any account and
+removed on the active one in Manage Servers, that a locked account must pass before it is shown
+after a cold start, a return to the app, a drawer switch or a removal landing (a player or
+picture-in-picture does not relock; the screensaver does), with the jelly mascot and no dots,
+every press from the 4th checked in order (only the 4-press check counts a miss), the entry
+reset after a 2 s pause, 12 presses or OK with a lasting "That's not the pattern", saved
+30 s to 5 min waits after four free misses, Back always leaving, remote Play,
+Watch Together and music unaffected, and Remove server as the way out when it is forgotten
+(docs/33);
 a user renamed on the server shows the new name at the next session check (launch,
 account switch, or a return to the app), with no new sign-in;
 Jellyfin server compatibility 10.11 through 12.x: every request authenticates

@@ -102,7 +102,7 @@
     <string name="drawer_add_server">Ajouter un serveur</string>
     <string name="drawer_manage_servers">Gérer les serveurs</string>
     <string name="server_management_title">Serveurs</string>
-    <string name="server_management_hint">Sélectionnez un compte enregistré pour renouveler son accès ou le supprimer de cet appareil.</string>
+    <string name="server_management_hint">Sélectionnez un compte enregistré pour renouveler son accès, le verrouiller par un schéma ou le supprimer de cet appareil.</string>
     <string name="server_management_active">Actif</string>
     <string name="server_management_done">Terminé</string>
     <string name="server_account_actions_title">Gérer le compte</string>
@@ -639,4 +639,19 @@
     <string name="updates_notes_empty">Les notes de version apparaîtront ici après une vérification réussie.</string>
     <string name="updates_notes_end">Fin des notes de version</string>
     <string name="updates_notes_scroll_hint">↑↓ DÉFILER</string>
+    <string name="server_management_locked">Verrouillé</string>
+    <string name="server_lock_set">Verrouiller par un schéma</string>
+    <string name="server_lock_remove">Retirer le verrou</string>
+    <string name="server_lock_switch_to_remove">Passez à ce compte pour retirer le verrou</string>
+    <string name="lock_gate_other_servers">Autres serveurs</string>
+    <string name="lock_hint_short">Au moins %d appuis</string>
+    <string name="lock_try_again">Réessayez dans %s</string>
+    <string name="lock_set_enter">Choisissez un schéma</string>
+    <string name="lock_set_confirm">Répétez le schéma</string>
+    <string name="error_lock_invalid">Le verrou n\'a pas pu être modifié</string>
+    <string name="lock_mismatch">Les schémas ne correspondent pas</string>
+    <string name="lock_set_steps">Appuyez sur %1$d à %2$d flèches au choix, puis sur OK</string>
+    <string name="lock_set_repeat">Appuyez sur les mêmes flèches dans le même ordre, puis sur OK</string>
+    <string name="lock_gate_prompt">Entrez votre schéma avec les flèches de la télécommande, ou appuyez sur OK pour les autres serveurs</string>
+    <string name="lock_not_it">Ce n\'est pas le schéma</string>
 </resources>

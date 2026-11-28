@@ -15,6 +15,8 @@ import kotlinx.coroutines.withContext
 import uniffi.jellybeam_core.AccountEpochs
 import uniffi.jellybeam_core.ReportFactsFfi
 import uniffi.jellybeam_core.AccountIdentity
+import uniffi.jellybeam_core.LockAttempt
+import uniffi.jellybeam_core.LockStep
 import uniffi.jellybeam_core.AccountInfo
 import uniffi.jellybeam_core.AlbumSummary
 import uniffi.jellybeam_core.ArtistScope
@@ -41,6 +43,7 @@ import uniffi.jellybeam_core.GridGroup
 import uniffi.jellybeam_core.GridSort
 import uniffi.jellybeam_core.GridSortField
 import uniffi.jellybeam_core.HomeLayout
+import uniffi.jellybeam_core.QuickViewSettings
 import uniffi.jellybeam_core.HomeSnapshot
 import uniffi.jellybeam_core.ImageKind
 import uniffi.jellybeam_core.ItemDetail
@@ -87,6 +90,8 @@ import uniffi.jellybeam_core.SegmentAction
 import uniffi.jellybeam_core.ServerDetails
 import uniffi.jellybeam_core.ServerInfoSnapshot
 import uniffi.jellybeam_core.Settings
+import uniffi.jellybeam_core.ShuffleSource
+import uniffi.jellybeam_core.ShuffleSourceRef
 import uniffi.jellybeam_core.SongSource
 import uniffi.jellybeam_core.SortOrder
 import uniffi.jellybeam_core.StatusFilter
@@ -166,6 +171,7 @@ fun defaultTestSettings(): Settings = Settings(
     diagnosticLoggingEnabled = false,
     crashReportsEnabled = true,
     homeLayout = HomeLayout.CLASSIC,
+    quickview = QuickViewSettings(shuffleSources = emptyList()),
 )
 
 /**
@@ -648,6 +654,12 @@ class FakeCoreGateway(
 
     override suspend fun removeSession(index: UInt): Boolean = false
 
+    override suspend fun setAccountLock(account: AccountIdentity, steps: List<LockStep>) = Unit
+
+    override suspend fun tryAccountLock(account: AccountIdentity, steps: List<LockStep>): LockAttempt = LockAttempt.Accepted
+
+    override suspend fun removeAccountLock(account: AccountIdentity) = Unit
+
     override suspend fun openMirror() = Unit
 
     override suspend fun setDeviceCaps(caps: DeviceCaps) {
@@ -656,6 +668,11 @@ class FakeCoreGateway(
 
     override suspend fun homeSnapshot(layout: HomeLayout): HomeSnapshot =
         HomeSnapshot.Classic(ClassicHome(hero = null, shelves = emptyList()))
+
+    override suspend fun quickViewShuffleSources(): List<ShuffleSource> = emptyList()
+
+    override suspend fun quickViewPick(source: ShuffleSourceRef): String? = null
+
 
     override suspend fun isSyncing(): Boolean = false
 

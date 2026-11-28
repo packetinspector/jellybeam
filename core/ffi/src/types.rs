@@ -34,7 +34,7 @@ pub struct ViewSnapshot {
 
 impl From<media_cache::ViewSummary> for ViewSnapshot {
     fn from(summary: media_cache::ViewSummary) -> Self {
-        let kind = if summary.item_type == "Channel" {
+        let kind = if summary.item_type == media_cache::CHANNEL_VIEW_TYPE {
             ViewKind::Channel
         } else {
             ViewKind::Library
@@ -318,7 +318,7 @@ impl TryFrom<&jellyfin_api::models::BaseItemDto> for Card {
             album_normalization_gain: dto.album_normalization_gain.map(f64::from),
             play_count: user_data
                 .and_then(|u| u.play_count)
-                .map_or(0, |n| u32::try_from(n).unwrap_or(0)),
+                .map_or(0, media_cache::count_u32),
             album_artist_id: dto
                 .album_artists
                 .first()
@@ -388,6 +388,32 @@ pub struct AccountInfo {
     /// `None` until this account has been active once.
     #[uniffi(default = None)]
     pub server_name: Option<String>,
+    /// docs/33 §2: whether the account carries a pattern; never the salt or hash.
+    #[uniffi(default = false)]
+    pub locked: bool,
+}
+
+/// docs/33 §1: one D-pad press of an account's pattern.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockStep {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// docs/33 §3: the result of one pattern attempt.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum LockAttempt {
+    Accepted,
+    /// Wrong pattern; `wait_ms` 0 means it may be retried now.
+    Rejected {
+        wait_ms: u64,
+    },
+    /// Still inside a wait; nothing was checked.
+    Waiting {
+        wait_ms: u64,
+    },
 }
 
 impl AccountInfo {
@@ -398,6 +424,7 @@ impl AccountInfo {
             user_id: saved.user_id.clone(),
             user_name: saved.user_name.clone(),
             server_name: saved.server_name.clone(),
+            locked: saved.lock.is_some(),
         }
     }
 }
@@ -1390,34 +1417,26 @@ pub struct GridFilters {
     /// (docs/16 §2.7). `None` = every type.
     #[uniffi(default = None)]
     pub item_type: Option<String>,
+    /// docs/16 §2.2: an absolute epoch-ms deadline; only rows whose runtime left ends by then.
+    #[uniffi(default = None)]
+    pub ends_by_ms: Option<i64>,
 }
 
-impl From<GridFilters> for media_cache::GridFilters {
-    fn from(filters: GridFilters) -> Self {
+impl GridFilters {
+    /// The mirror's filters with `ends_by_ms` read against `now_ms`, the export's one clock read
+    /// (ms to 100 ns ticks); a deadline not after now filters nothing, so a restored grid is
+    /// never empty.
+    pub(crate) fn at(&self, now_ms: i64) -> media_cache::GridFilters {
         media_cache::GridFilters {
-            watched: filters.watched.into(),
-            genre: filters.genre,
-            decade: filters.decade.map(Into::into),
-            status: filters.status.into(),
-            item_type: filters.item_type,
-        }
-    }
-}
-
-impl From<&GridFilters> for media_cache::GridFilters {
-    fn from(filters: &GridFilters) -> Self {
-        media_cache::GridFilters::from(filters.clone())
-    }
-}
-
-impl From<media_cache::GridFilters> for GridFilters {
-    fn from(filters: media_cache::GridFilters) -> Self {
-        GridFilters {
-            watched: filters.watched.into(),
-            genre: filters.genre,
-            decade: filters.decade.map(Into::into),
-            status: filters.status.into(),
-            item_type: filters.item_type,
+            watched: self.watched.into(),
+            genre: self.genre.clone(),
+            decade: self.decade.map(Into::into),
+            status: self.status.into(),
+            item_type: self.item_type.clone(),
+            max_remaining_ticks: self
+                .ends_by_ms
+                .filter(|&ends| ends > now_ms)
+                .map(|ends| ends.saturating_sub(now_ms).saturating_mul(10_000)),
         }
     }
 }
@@ -3628,24 +3647,44 @@ mod tests {
     }
 
     #[test]
-    fn grid_filters_maps_1_to_1_both_directions() {
+    fn grid_filters_map_to_the_mirror_with_the_deadline_read_against_now() {
         let filters = GridFilters {
             watched: WatchedFilter::Unwatched,
             genre: Some("Comedy".to_string()),
             decade: Some(Decade::D1990s),
             status: StatusFilter::Continuing,
-            item_type: None,
+            item_type: Some("Movie".to_string()),
+            ends_by_ms: Some(1_000_000 + 90 * 60_000),
         };
-        let cache: media_cache::GridFilters = filters.clone().into();
-        assert_eq!(cache.watched, media_cache::WatchedFilter::Unwatched);
-        assert_eq!(cache.genre.as_deref(), Some("Comedy"));
-        assert_eq!(cache.decade, Some(media_cache::Decade::D1990s));
-        assert_eq!(cache.status, media_cache::StatusFilter::Continuing);
-        assert_eq!(GridFilters::from(cache.clone()), filters);
-        // `From<&GridFilters>` (used by `object.rs` for a by-reference
-        // call) must agree with the owned `From<GridFilters>` conversion.
-        let cache_from_ref: media_cache::GridFilters = (&filters).into();
-        assert_eq!(cache_from_ref, cache);
+        assert_eq!(
+            filters.at(1_000_000),
+            media_cache::GridFilters {
+                watched: media_cache::WatchedFilter::Unwatched,
+                genre: Some("Comedy".to_string()),
+                decade: Some(media_cache::Decade::D1990s),
+                status: media_cache::StatusFilter::Continuing,
+                item_type: Some("Movie".to_string()),
+                max_remaining_ticks: Some(90 * 60 * 10_000_000),
+            }
+        );
+        for now in [1_000_000 + 90 * 60_000, 1_000_000 + 91 * 60_000] {
+            assert_eq!(
+                filters.at(now).max_remaining_ticks,
+                None,
+                "a deadline at or before now filters nothing"
+            );
+        }
+        assert_eq!(GridFilters::default().at(0).max_remaining_ticks, None);
+    }
+
+    /// docs/16 §5: a prefs file saved before the deadline filter existed still loads.
+    #[test]
+    fn grid_prefs_saved_without_a_deadline_load_with_none() {
+        let old = r#"{"sort":{"field":"DateAdded","descending":true},
+            "filters":{"watched":"Unwatched","genre":"Drama","decade":null,"status":"Any"}}"#;
+        let prefs: LibraryGridPrefs = serde_json::from_str(old).expect("an older file loads");
+        assert_eq!(prefs.filters.ends_by_ms, None);
+        assert_eq!(prefs.filters.genre.as_deref(), Some("Drama"));
     }
 
     #[test]
@@ -3709,6 +3748,7 @@ mod tests {
                 decade: Some(Decade::Older),
                 status: StatusFilter::Ended,
                 item_type: None,
+                ends_by_ms: Some(1_700_000_000_000),
             },
         };
         let json = serde_json::to_vec(&original).expect("serialize");

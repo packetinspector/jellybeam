@@ -16,4 +16,10 @@ object AppForeground {
     /** `true` while [tv.jellybeam.MainActivity] is resumed: a retained screen is top only then (the
      * stack doesn't change when the player covers it), and browsing-only work waits on it. */
     val browsing: MutableState<Boolean> = mutableStateOf(false)
+
+    /** docs/33 §1: bumped each time the app leaves the screen; an unlock lasts one visit. */
+    val visit: MutableIntState = mutableIntStateOf(0)
 }
+
+/** docs/33 §1: the app left the screen when its last started Activity stops, unless it is only being recreated. */
+internal fun leftTheScreen(startedAfter: Int, changingConfigurations: Boolean): Boolean = startedAfter == 0 && !changingConfigurations

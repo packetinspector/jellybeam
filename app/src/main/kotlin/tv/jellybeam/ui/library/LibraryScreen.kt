@@ -35,7 +35,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -55,7 +54,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import java.time.LocalDate
 import kotlinx.coroutines.Job
@@ -82,7 +80,7 @@ import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.placeByKeys
 import tv.jellybeam.ui.focus.LocalFocusSeat
-import tv.jellybeam.ui.focus.refreshGuardEligible
+import tv.jellybeam.ui.focus.restoreOnRefresh
 import tv.jellybeam.ui.focus.restoreNow
 import tv.jellybeam.ui.focus.rememberFocusMemory
 import tv.jellybeam.ui.focus.requestFocusWithRetry
@@ -122,11 +120,14 @@ private val SUMMARY_BOTTOM_PADDING = 16.dp
 /** docs/16 §4.1: the summary line's separator padding. */
 private val SUMMARY_SEPARATOR_HPADDING = 12.dp
 
+/** docs/16 §4.3: the Ends by deadline the core still applies; one at or before [nowMs] is ignored there, so it is no filter here. */
+internal fun GridFilters.liveEndsBy(nowMs: Long): Long? = endsByMs?.takeIf { it > nowMs }
+
 /** Whether any [GridFilters] departs from its default (docs/16 §4.1's "filtered" branch, §4.5's
  * empty-result gate).
  */
-private fun GridFilters.isAnyActive(): Boolean =
-    watched != WatchedFilter.ANY || genre != null || decade != null || status != StatusFilter.ANY || itemType != null
+internal fun GridFilters.isAnyActive(nowMs: Long): Boolean =
+    watched != WatchedFilter.ANY || genre != null || decade != null || status != StatusFilter.ANY || itemType != null || liveEndsBy(nowMs) != null
 
 /**
  * A `ViewKind.LIBRARY` view's full poster grid (docs/07 §3): title shows the server-configured
@@ -257,7 +258,7 @@ fun LibraryScreen(
     var libraryHasFocus by remember { mutableStateOf(false) }
 
     // [RefreshRestoreOwner] (docs/15 §3) owns the refresh guard's `restoreNow` coroutine.
-    // [refreshGuardEligible] is the shared predicate this guard and Home's read.
+    // [restoreOnRefresh] wires the shared [tv.jellybeam.ui.focus.refreshGuardEligible] predicate this guard and Home's read.
     val refreshOwner = rememberRefreshRestoreOwner(isTop)
     // docs/15 §3: focus on the music bar or the drawer is still held; a refresh never takes it back.
     val seat = LocalFocusSeat.current
@@ -330,20 +331,14 @@ fun LibraryScreen(
     // [latestIsTop]/[drawerOpen] are read live (not the captured `isTop` parameter), so a
     // navigation or drawer-open landing mid-`frame` can never be outrun by a stale read.
     LaunchedEffect(state.items, state.counts, state.groups) {
-        refreshOwner.onContentChanged(
+        refreshOwner.restoreOnRefresh(
             scope = scope,
-            frame = { withFrameNanos {} },
-            eligible = { ownTokens ->
-                !drawerOpen &&
-                    refreshGuardEligible(
-                        isTop = latestIsTop,
-                        seeded = memory.seeded,
-                        resumed = lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED,
-                        hasFocus = libraryHasFocus,
-                        focusElsewhere = seat?.focusElsewhere(libraryHasFocus) == true,
-                        frozenByOthers = memory.frozenBesides(ownTokens),
-                    )
-            },
+            memory = memory,
+            lifecycle = lifecycleOwner.lifecycle,
+            seat = seat,
+            isTop = { latestIsTop },
+            screenHasFocus = { libraryHasFocus },
+            blocked = { drawerOpen },
             restore = {
                 memory.restoreNow(focusGate, fallback = libraryFallback, tag = "library-refresh")
             },
@@ -380,7 +375,7 @@ fun LibraryScreen(
     val seed = librarySeed(
         isLoading = state.isLoading,
         count = state.items.size,
-        filtersActive = state.filters.isAnyActive(),
+        filtersActive = state.filters.isAnyActive(System.currentTimeMillis()),
         userOpen = stripOpen,
     )
     LaunchedEffect(seed, isTop) {
@@ -624,7 +619,7 @@ fun LibraryScreen(
                     }
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        if (!state.isLoading && state.items.isEmpty() && state.filters.isAnyActive()) {
+                        if (!state.isLoading && state.items.isEmpty() && state.filters.isAnyActive(System.currentTimeMillis())) {
                             Box(modifier = Modifier.fillMaxWidth().fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
                                 BasicText(
                                     text = stringResource(R.string.library_no_titles_match),
@@ -671,7 +666,8 @@ fun LibraryScreen(
 @Composable
 private fun LibrarySummaryLine(counts: GridCounts, sort: GridSort, filters: GridFilters, noun: GridNoun, modifier: Modifier = Modifier) {
     val strings = rememberUiStrings()
-    val segments = remember(counts, sort, filters, noun, strings) { GridSummaryFormat.segments(strings, counts, sort, filters, noun) }
+    val clockLabel = rememberClockLabel()
+    val segments = GridSummaryFormat.segments(strings, counts, sort, filters, noun, System.currentTimeMillis(), clockLabel)
     Row(modifier = modifier) {
         segments.forEachIndexed { index, segment ->
             if (index > 0) {

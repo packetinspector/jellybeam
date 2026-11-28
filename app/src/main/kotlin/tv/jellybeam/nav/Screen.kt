@@ -22,6 +22,8 @@ internal const val CHANNEL_FOLDER_ITEM_TYPE = "ChannelFolderItem"
 sealed interface Screen {
     data object SignIn : Screen
     data object Home : Screen
+    /** docs/32 §2: the QuickView preview, opened from the drawer; one per stack, like [Home]. */
+    data object QuickView : Screen
     data class Library(val view: ViewSnapshot) : Screen
     data class Detail(val card: Card) : Screen
     /** docs/11 §Person page: a cast/crew member's library page; [name] only titles the loading state. */
@@ -71,6 +73,7 @@ val Screen.hidesMusicBar: Boolean get() = this == Screen.MusicNowPlaying || this
 fun Screen.diagName(): String = when (this) {
     Screen.SignIn -> "SignIn"
     Screen.Home -> "Home"
+    Screen.QuickView -> "QuickView"
     is Screen.Library -> "Library"
     is Screen.Detail -> "Detail"
     is Screen.Person -> "Person"

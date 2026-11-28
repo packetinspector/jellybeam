@@ -93,8 +93,10 @@ pub(crate) struct ViewRow {
     pub item_type: String,
 }
 
-/// One row of [`Mirror::views`] / `query::views` -- a browsable drawer entry. `ffi`'s
-/// `ViewSnapshot` maps `item_type == "Channel"` to `ViewKind::Channel`, else `ViewKind::Library`.
+/// The `/UserViews` `Type` of a channel entry; `ffi` maps it to `ViewKind::Channel`, else `Library`.
+pub const CHANNEL_VIEW_TYPE: &str = "Channel";
+
+/// One row of [`Mirror::views`] / `query::views` -- a browsable drawer entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewSummary {
     pub id: String,
@@ -265,6 +267,26 @@ pub(crate) struct MirrorState {
     /// [`schema::IndexGroup::bit`]s of the deferred index groups that exist; a query needing
     /// an unbuilt group answers empty rather than scan the table (docs/25 §4.8).
     pub(crate) ready_index_groups: std::sync::atomic::AtomicU8,
+    /// docs/25 §4.8: wakes `sync::index_group_builder` to build the groups no open builds;
+    /// `Notify` keeps at most one pending wake, so a burst of snapshots asks once.
+    pub(crate) index_group_requested: WakeOnDrop,
+    /// [`schema::IndexGroup::bit`]s whose build failed this session: their queries run
+    /// unindexed rather than leave a screen waiting forever (docs/32 §3).
+    pub(crate) failed_index_groups: std::sync::atomic::AtomicU8,
+    /// docs/32 §1.2, table v4: the last Next Up write since QuickView opened (QuickView's open
+    /// time before one), in ms since the epoch; 0 while QuickView never opened, so a viewer who
+    /// never opens it pays one load per write. Memory only.
+    pub(crate) next_up_written_ms: std::sync::atomic::AtomicI64,
+}
+
+/// The builder's wake: a plain `Notify` that also wakes once on drop, so
+/// `sync::index_group_builder` (which waits with no timer, zero idle cost) ends with its mirror.
+pub(crate) struct WakeOnDrop(pub(crate) std::sync::Arc<tokio::sync::Notify>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
 }
 
 impl MirrorState {
@@ -308,6 +330,9 @@ impl MirrorState {
             next_up_options: std::sync::Mutex::new(NextUpOptions::default()),
             artist_lists: std::sync::Mutex::default(),
             ready_index_groups: std::sync::atomic::AtomicU8::new(0),
+            index_group_requested: WakeOnDrop(std::sync::Arc::new(tokio::sync::Notify::new())),
+            failed_index_groups: std::sync::atomic::AtomicU8::new(0),
+            next_up_written_ms: std::sync::atomic::AtomicI64::new(0),
         }
     }
 
@@ -344,6 +369,29 @@ impl MirrorState {
             .load(std::sync::atomic::Ordering::Acquire)
             & group.bit()
             != 0
+    }
+
+    /// docs/32 §1.2: moves QuickView's last Next Up write to `now` and returns the previous
+    /// one; `None` while QuickView never opened, which records nothing.
+    pub(crate) fn record_next_up_write(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let ms = now.timestamp_millis();
+        let set = |old: i64| (old != 0).then_some(ms);
+        let previous = self.next_up_written_ms.fetch_update(AcqRel, Acquire, set);
+        previous
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+    }
+
+    /// Whether `group`'s queries may run: built, or its build failed this session.
+    pub(crate) fn index_group_usable(&self, group: schema::IndexGroup) -> bool {
+        let failed = self
+            .failed_index_groups
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.index_group_ready(group) || failed & group.bit() != 0
     }
 }
 
@@ -667,42 +715,23 @@ impl Mirror {
         .ok()
     }
 
-    /// Per-season episode counts under `series_id`: `(season_id, total_episodes,
-    /// non_virtual_episodes)`; see `query::season_episode_counts`. Feeds
-    /// `JellybeamCore::children`'s virtual-season filtering; `None` on a query failure, logged
-    /// here.
-    pub fn season_episode_counts(&self, series_id: &str) -> Option<Vec<(String, i64, i64)>> {
+    /// Per-season episode counts under `series_id`; see `query::season_episode_counts`. Feeds
+    /// `JellybeamCore::children`'s virtual-season filtering and QuickView's seasons strip; `None`
+    /// on a query failure, logged here.
+    pub fn season_episode_counts(&self, series_id: &str) -> Option<Vec<SeasonEpisodeCounts>> {
         query::season_episode_counts(&self.inner.read_pool.acquire(), series_id)
             .map_err(|e| tracing::error!(error = %e, "season_episode_counts query failed"))
             .ok()
     }
 
     /// docs/16-library-sort-filter.md §2.2: the sorted/filtered library grid for `view_id`
-    /// (same population as `children(view_id, ..)`, with the strip's sort/filter state
-    /// applied). Fails open to an empty page.
-    pub fn library_grid(
-        &self,
-        view_id: &str,
-        sort: GridSort,
-        filters: &GridFilters,
-        offset: u32,
-        limit: u32,
-    ) -> Vec<CardRow> {
-        query::library_grid(
-            &self.inner.read_pool.acquire(),
-            view_id,
-            sort,
-            filters,
-            offset,
-            limit,
-        )
-    }
-
-    /// [`Self::library_grid`] with query failure surfaced as `None` instead of an empty list
-    /// (§4.6: keep the last good grid, don't blank it).
+    /// (same population as `children(view_id, ..)`, or a pseudo-view's), `None` on a query
+    /// failure (§4.6: keep the last good grid). Every grid read takes `hidden`, the libraries a
+    /// QuickView list leaves out (docs/32 §1.9); other views ignore it.
     pub fn library_grid_checked(
         &self,
         view_id: &str,
+        hidden: &[String],
         sort: GridSort,
         filters: &GridFilters,
         offset: u32,
@@ -711,6 +740,7 @@ impl Mirror {
         query::library_grid_checked(
             &self.inner.read_pool.acquire(),
             view_id,
+            hidden,
             sort,
             filters,
             offset,
@@ -720,54 +750,48 @@ impl Mirror {
         .ok()
     }
 
-    /// docs/16-library-sort-filter.md §2.3: filtered/total row counts for the summary line.
-    /// Fails open to zeroed counts; use [`Self::library_grid_counts_checked`] to tell a
-    /// failure apart from a genuinely empty view.
-    pub fn library_grid_counts(&self, view_id: &str, filters: &GridFilters) -> GridCounts {
-        query::library_grid_counts(&self.inner.read_pool.acquire(), view_id, filters)
-    }
-
-    /// [`Self::library_grid_counts`] with query failure surfaced as `None` instead of
-    /// zeroed counts (§4.6: keep the last good counts, don't zero them).
+    /// docs/16-library-sort-filter.md §2.3: filtered/total row counts for the summary line,
+    /// `None` on a query failure (§4.6: keep the last good counts).
     pub fn library_grid_counts_checked(
         &self,
         view_id: &str,
+        hidden: &[String],
         filters: &GridFilters,
     ) -> Option<GridCounts> {
-        query::library_grid_counts_checked(&self.inner.read_pool.acquire(), view_id, filters)
-            .map_err(|e| tracing::error!(error = %e, "library_grid_counts query failed"))
-            .ok()
+        query::library_grid_counts_checked(
+            &self.inner.read_pool.acquire(),
+            view_id,
+            hidden,
+            filters,
+        )
+        .map_err(|e| tracing::error!(error = %e, "library_grid_counts query failed"))
+        .ok()
     }
 
     /// docs/16-library-sort-filter.md §2.4: the index rail's group buckets for the current
-    /// sort/filter state. Fails open to an empty list; use
-    /// [`Self::library_grid_groups_checked`] to tell a failure apart from a genuinely empty view.
-    pub fn library_grid_groups(
-        &self,
-        view_id: &str,
-        sort: GridSort,
-        filters: &GridFilters,
-    ) -> Vec<GridGroup> {
-        query::library_grid_groups(&self.inner.read_pool.acquire(), view_id, sort, filters)
-    }
-
-    /// [`Self::library_grid_groups`] with query failure surfaced as `None` instead of an
-    /// empty list (§4.6: keep the last good rail, don't blank it).
+    /// sort/filter state, `None` on a query failure (§4.6: keep the last good rail).
     pub fn library_grid_groups_checked(
         &self,
         view_id: &str,
+        hidden: &[String],
         sort: GridSort,
         filters: &GridFilters,
     ) -> Option<Vec<GridGroup>> {
-        query::library_grid_groups_checked(&self.inner.read_pool.acquire(), view_id, sort, filters)
-            .map_err(|e| tracing::error!(error = %e, "library_grid_groups query failed"))
-            .ok()
+        query::library_grid_groups_checked(
+            &self.inner.read_pool.acquire(),
+            view_id,
+            hidden,
+            sort,
+            filters,
+        )
+        .map_err(|e| tracing::error!(error = %e, "library_grid_groups query failed"))
+        .ok()
     }
 
     /// docs/16-library-sort-filter.md §2.5: the view's distinct genres, `COLLATE NOCASE`
     /// order, for the Genre panel.
-    pub fn library_genres(&self, view_id: &str) -> Vec<String> {
-        query::library_genres(&self.inner.read_pool.acquire(), view_id)
+    pub fn library_genres(&self, view_id: &str, hidden: &[String]) -> Vec<String> {
+        query::library_genres(&self.inner.read_pool.acquire(), view_id, hidden)
     }
 
     /// docs/07 §5: see `query::has_favorites`.
@@ -937,6 +961,130 @@ impl Mirror {
     pub fn collection_ids_containing(&self, item_id: &str) -> Vec<String> {
         query::collection_ids_containing(&self.inner.read_pool.acquire(), item_id)
     }
+
+    // ---- QuickView (docs/32 §3) -------------------------------------------
+
+    /// docs/32 §3: whether every index group QuickView reads is usable; when not, asks for the
+    /// missing builds without waiting, and the writer's `Refresh` follows them. The first call
+    /// marks QuickView open at `now`, which stands in for the last Next Up write until one lands.
+    pub fn request_quickview_indexes(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        use std::sync::atomic::Ordering;
+        let _ = self.inner.next_up_written_ms.compare_exchange(
+            0,
+            now.timestamp_millis(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let usable = [
+            schema::IndexGroup::Favorites,
+            schema::IndexGroup::LatestWatched,
+            schema::IndexGroup::QuickView,
+        ]
+        .into_iter()
+        .all(|group| self.inner.index_group_usable(group));
+        if !usable {
+            self.inner.index_group_requested.0.notify_one();
+        }
+        usable
+    }
+
+    /// One season's [`EpisodeState`]s in episode order, virtual ones included; see
+    /// `query::season_states`.
+    pub fn season_states(&self, series_id: &str, season_index: i32) -> Vec<EpisodeState> {
+        query::season_states(&self.inner.read_pool.acquire(), series_id, season_index)
+    }
+
+    /// [`SeriesFacts`] for each known series id; see `query::series_facts`.
+    pub fn series_facts(&self, ids: &[String]) -> std::collections::HashMap<String, SeriesFacts> {
+        query::series_facts(&self.inner.read_pool.acquire(), ids)
+    }
+
+    /// The series of every id in `meta.next_up_ids`; see `query::next_up_series_ids`.
+    pub fn next_up_series_ids(&self) -> std::collections::HashSet<String> {
+        query::next_up_series_ids(&self.inner.read_pool.acquire())
+    }
+
+    /// docs/32 §1.2: series with an episode watched at or after `cutoff` that `keep` accepts and
+    /// nothing in progress, newest first, at most `limit`; empty until
+    /// [`Self::request_quickview_indexes`] holds.
+    pub fn caught_up_series(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        keep: impl FnMut(&PlayedSeries) -> bool,
+        limit: usize,
+    ) -> Vec<PlayedSeries> {
+        if !self.inner.index_group_usable(schema::IndexGroup::QuickView) {
+            return Vec::new();
+        }
+        query::caught_up_series(&self.inner.read_pool.acquire(), cutoff, keep, limit)
+    }
+
+    /// docs/32 §1.2, table v4: each series' newest episode watched since the last Next Up write
+    /// (or QuickView's open time), newest first, at most `limit`; empty before QuickView opens.
+    pub fn watched_since_next_up_write(&self, limit: usize) -> Vec<CardRow> {
+        let ms = self
+            .inner
+            .next_up_written_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let Some(since) = chrono::DateTime::from_timestamp_millis(ms).filter(|_| ms != 0) else {
+            return Vec::new();
+        };
+        if !self.inner.index_group_usable(schema::IndexGroup::QuickView) {
+            return Vec::new();
+        }
+        query::watched_since(&self.inner.read_pool.acquire(), since, limit)
+    }
+
+    /// docs/32 §1.6: the first `limit` not-started movies or shows outside `hidden`, newest
+    /// first; see `query::new_items`.
+    pub fn new_items(&self, kind: NewKind, hidden: &[String], limit: u32) -> Vec<CardRow> {
+        query::new_items(&self.inner.read_pool.acquire(), kind, hidden, limit)
+    }
+
+    /// docs/32 §1.7: how many cards `list`'s grid holds outside `hidden`.
+    pub fn quick_list_count(&self, list: QuickList, hidden: &[String]) -> u32 {
+        query::quick_list_count(&self.inner.read_pool.acquire(), list, hidden)
+    }
+
+    /// docs/32 §1.7: whether `list` holds anything outside `hidden`.
+    pub fn has_quick_list(&self, list: QuickList, hidden: &[String]) -> bool {
+        query::has_quick_list(&self.inner.read_pool.acquire(), list, hidden)
+    }
+
+    /// docs/32 §1.7: one library's ledger counts; see `query::library_counts`.
+    pub fn library_counts(&self, view_id: &str, collection_type: &str) -> LibraryCounts {
+        query::library_counts(&self.inner.read_pool.acquire(), view_id, collection_type)
+    }
+
+    /// docs/32 §1.7: a collections library's first `limit` BoxSet names, by name.
+    pub fn collection_names(&self, view_id: &str, limit: u32) -> Vec<String> {
+        query::collection_names(&self.inner.read_pool.acquire(), view_id, limit)
+    }
+
+    /// docs/32 §1.8: every source with a pickable series: favourites, collections, genres.
+    pub fn series_sets(&self, hidden: &[String]) -> Vec<ShuffleSource> {
+        query::series_sets(&self.inner.read_pool.acquire(), hidden)
+    }
+
+    /// Whether [`Self::series_sets`] would list anything, without listing.
+    pub fn has_series_sets(&self, hidden: &[String]) -> bool {
+        query::has_series_sets(&self.inner.read_pool.acquire(), hidden)
+    }
+
+    /// `source`'s name while [`Self::series_sets`] would list it; see `query::listed_set_name`.
+    pub fn listed_set_name(&self, source: &ShuffleSourceRef, hidden: &[String]) -> Option<String> {
+        query::listed_set_name(&self.inner.read_pool.acquire(), source, hidden)
+    }
+
+    /// The pickable series ids of `source`, in id order.
+    pub fn series_in_set(&self, source: &ShuffleSourceRef, hidden: &[String]) -> Vec<String> {
+        query::series_in_set(&self.inner.read_pool.acquire(), source, hidden)
+    }
+
+    /// The non-virtual episode ids of `series_id`, in season and episode order.
+    pub fn playable_episode_ids(&self, series_id: &str) -> Vec<String> {
+        query::playable_episode_ids(&self.inner.read_pool.acquire(), series_id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1018,6 +1166,8 @@ pub struct GridFilters {
     pub status: StatusFilter,
     /// Exact `item_type` match; the Favorites grid's type chips (§2.7).
     pub item_type: Option<String>,
+    /// §2.2: rows whose known runtime left (100 ns ticks) is at most this; `None` = no limit.
+    pub max_remaining_ticks: Option<i64>,
 }
 
 /// [`Mirror::library_grid_counts`]'s result (§2.3): `filtered` matches the current
@@ -1036,6 +1186,168 @@ pub struct GridCounts {
 pub struct GridGroup {
     pub key: String,
     pub count: u64,
+}
+
+/// One season's episode counts under a series; see [`Mirror::season_episode_counts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonEpisodeCounts {
+    pub season_id: String,
+    /// The season's number; 0 is Specials, `None` when the server sent none.
+    pub index_number: Option<i32>,
+    pub total: i64,
+    pub non_virtual: i64,
+    /// Non-virtual episodes shown as watched (`watch_grace::watched_sql!`).
+    pub watched: i64,
+}
+
+/// docs/32 §1.4: one episode as a QuickView season map reads it; `played` and `position_ticks`
+/// are its card's displayed state (docs/07 §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeState {
+    pub id: String,
+    pub is_virtual: bool,
+    pub played: bool,
+    pub position_ticks: i64,
+    pub runtime_ticks: Option<i64>,
+}
+
+/// What QuickView's board reads of a series row (docs/32 §1.2, §1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SeriesFacts {
+    /// `BaseItemDto.Status` verbatim ("Ended", "Continuing"); `None` when unknown.
+    pub status: Option<String>,
+    /// The newest `last_played_date` among the series' episodes (RFC 3339 as stored).
+    pub last_played_date: Option<String>,
+}
+
+/// A series with an episode watched inside a window; see [`Mirror::caught_up_series`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayedSeries {
+    pub series_id: String,
+    /// The episode row's `SeriesName`, verbatim.
+    pub series_name: Option<String>,
+    pub library_id: Option<String>,
+}
+
+/// docs/32 §1.6: which "New on your server" group a query lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewKind {
+    Movies,
+    Shows,
+}
+
+/// docs/32 §1.7: a ledger chip's runtime band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeBand {
+    /// Episodes and movies under 30 min.
+    Under30,
+    /// Episodes and movies of 45 to 75 min.
+    AboutAnHour,
+}
+
+impl RuntimeBand {
+    /// The chips in screen order.
+    pub const ALL: [Self; 2] = [Self::Under30, Self::AboutAnHour];
+}
+
+/// docs/32 §1.9: a list a QuickView section opens, served by the library grid as a pseudo-view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickList {
+    /// Every non-virtual movie or show of the visible libraries of `kind`, any state.
+    All {
+        kind: NewKind,
+    },
+    Band {
+        band: RuntimeBand,
+    },
+}
+
+impl QuickList {
+    /// The grid `view_id` naming this list; like [`FAVORITES_VIEW_ID`] it never collides with a
+    /// server id.
+    pub const fn view_id(self) -> &'static str {
+        match self {
+            Self::All { kind } => match kind {
+                NewKind::Movies => "quickview:movies",
+                NewKind::Shows => "quickview:shows",
+            },
+            Self::Band { band } => match band {
+                RuntimeBand::Under30 => "quickview:band:under30",
+                RuntimeBand::AboutAnHour => "quickview:band:hour",
+            },
+        }
+    }
+
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        [NewKind::Movies, NewKind::Shows]
+            .map(|kind| Self::All { kind })
+            .into_iter()
+            .chain(RuntimeBand::ALL.map(|band| Self::Band { band }))
+    }
+
+    pub fn of_view_id(view_id: &str) -> Option<Self> {
+        Self::all().find(|list| list.view_id() == view_id)
+    }
+
+    /// docs/32 §1.9: a band's one fixed order (grouped by series, newest added first); `None` for
+    /// All movies / All shows, which keep saved sort and filters like a library (docs/16 §5).
+    pub const fn grid_sort(self) -> Option<GridSort> {
+        match self {
+            Self::All { .. } => None,
+            Self::Band { .. } => Some(GridSort {
+                field: GridSortField::DateAdded,
+                descending: true,
+            }),
+        }
+    }
+}
+
+/// docs/32 §1.7: one ledger row's counts; Shows count series, then their episodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LibraryCounts {
+    pub total: u32,
+    pub watchable: u32,
+    pub watched: u32,
+    pub in_progress: u32,
+}
+
+/// docs/32 §1.8: what a Shuffle source picks series from; the names are stored in settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShuffleKind {
+    Favorites,
+    Collection,
+    Genre,
+    /// One series (a board row's Random episode); never listed, so never a saved label.
+    Series,
+}
+
+/// docs/32 §1.8: one Shuffle source; `id` is a BoxSet id, a genre name verbatim, a series id, or
+/// unused for favourites.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShuffleSourceRef {
+    pub kind: ShuffleKind,
+    pub id: String,
+}
+
+/// docs/32 §1.8: one listed source: its verbatim name (empty for favourites) and pickable series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShuffleSource {
+    pub source: ShuffleSourceRef,
+    pub name: String,
+    pub series_count: u32,
+}
+
+/// An RFC 3339 instant as stored in the mirror; `None` when it doesn't parse.
+pub fn parse_rfc3339(stored: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(stored)
+        .ok()
+        .map(|d| d.with_timezone(&chrono::Utc))
+}
+
+/// A count as `u32`: a negative one is 0, one past `u32::MAX` saturates.
+pub fn count_u32<T: TryInto<u32> + Default + Ord>(n: T) -> u32 {
+    n.max(T::default()).try_into().unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, thiserror::Error)]

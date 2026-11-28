@@ -46,12 +46,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -65,6 +63,14 @@ import tv.jellybeam.player.music.EnqueueMode
 import tv.jellybeam.player.music.MusicSource
 import tv.jellybeam.ui.cards.FOCUS_RING_EXTENT
 import tv.jellybeam.ui.cards.focusRing
+import tv.jellybeam.ui.common.Glyph
+import tv.jellybeam.ui.common.PILL_SHAPE
+import tv.jellybeam.ui.common.Pill
+import tv.jellybeam.ui.common.PillMetrics
+import tv.jellybeam.ui.common.PlayGlyph
+import tv.jellybeam.ui.common.ShuffleGlyph
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.monoStyle
 import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.MixSeedFfi
 import uniffi.jellybeam_core.SongSource
@@ -105,10 +111,6 @@ internal fun PlayingTrack?.markFor(itemId: String): CurrentMark = when {
     else -> CurrentMark.Paused
 }
 
-/** Archivo at [size], for the page headers; [weight] defaults to bold. */
-internal fun archivo(color: Color, size: TextUnit, weight: FontWeight = FontWeight.Bold) =
-    TextStyle(fontFamily = JellybeamTheme.Archivo, fontWeight = weight, color = color, fontSize = size, letterSpacing = (-0.01).em)
-
 /** One mono line, cased up; names never pass through here. */
 @Composable
 internal fun MonoLine(text: String, color: Color, sizeSp: Int = 11, modifier: Modifier = Modifier) {
@@ -134,7 +136,6 @@ private val COMPACT_PILL_HEIGHT = 32.dp
 
 /** docs/15 §0.3: a scrolling list's top padding, so its first row's focus ring draws inside the list's clip. */
 internal val RING_CLEAR_TOP = FOCUS_RING_EXTENT + 2.dp
-private val PILL_SHAPE = RoundedCornerShape(50)
 
 /**
  * docs/29 §9 B/C action pills: [primary] is an accent fill (Play, Play all), the rest a hairline
@@ -144,7 +145,7 @@ private val PILL_SHAPE = RoundedCornerShape(50)
 @Composable
 internal fun MusicPill(
     label: String,
-    glyph: MusicGlyph?,
+    glyph: Glyph?,
     primary: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -154,33 +155,27 @@ internal fun MusicPill(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val accent = LocalAccent.current
-    val filled = focused || primary
-    val ink = if (filled) accent.onAccent else JellybeamTheme.Panna
-    val height = if (compact) COMPACT_PILL_HEIGHT else PILL_HEIGHT
-    val base = modifier
-        .height(height)
-        .focusRing(focused, cornerRadius = height / 2, color = accent.accentSheen)
-    val look = when {
-        filled -> base.background(accent.accent, PILL_SHAPE)
-        selected -> base.background(JellybeamTheme.SurfacePanel, PILL_SHAPE).border(1.dp, JellybeamTheme.Hairline, PILL_SHAPE)
-        else -> base.border(1.dp, JellybeamTheme.Hairline, PILL_SHAPE)
-    }
-    val mark = if (selected) CheckGlyph else glyph
-    Row(
-        modifier = look
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = if (primary) 22.dp else if (compact) 14.dp else 18.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
-    ) {
-        if (loading) {
-            Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) { LoadingDots(color = ink) }
-        } else if (mark != null) {
-            Canvas(Modifier.size(14.dp)) { mark(ink) }
-        }
-        BasicText(label, maxLines = 1, style = archivo(ink, if (compact) 13.sp else 15.sp, if (primary) FontWeight.Bold else FontWeight.SemiBold))
-    }
+    val metrics = PillMetrics(
+        height = if (compact) COMPACT_PILL_HEIGHT else PILL_HEIGHT,
+        padding = if (primary) 22.dp else if (compact) 14.dp else 18.dp,
+        gap = 7.dp,
+        glyph = 14.dp,
+        text = if (compact) 13.sp else 15.sp,
+        tracking = (-0.01).em,
+    )
+    val spinner: (@Composable (Color) -> Unit)? = if (loading) { { ink -> LoadingDots(color = ink) } } else null
+    Pill(
+        label = label,
+        focused = focused,
+        metrics = metrics,
+        modifier = modifier,
+        action = Modifier.clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        primary = primary,
+        selected = selected,
+        glyph = if (selected) CheckGlyph else glyph,
+        leading = spinner,
+        weight = if (primary) FontWeight.Bold else FontWeight.SemiBold,
+    )
 }
 
 /** docs/29 §9 B/C round action: ♥ (ghost, the glyph accentInk when on) and ··· (accent fill, as drawn). */
@@ -252,27 +247,8 @@ internal fun MixLine(mix: MixShown, buildingLine: Boolean, modifier: Modifier = 
     }
 }
 
-/** docs/29 §8.1 extras: a shuffle mark (two crossing arrows). */
-internal val ShuffleGlyph: MusicGlyph = { tint ->
-    val w = size.width
-    val h = size.height
-    val stroke = Stroke(width = w * 0.11f, cap = StrokeCap.Round)
-    val down = Path().apply {
-        moveTo(w * 0.08f, h * 0.25f)
-        cubicTo(w * 0.45f, h * 0.25f, w * 0.5f, h * 0.75f, w * 0.88f, h * 0.75f)
-    }
-    val up = Path().apply {
-        moveTo(w * 0.08f, h * 0.75f)
-        cubicTo(w * 0.45f, h * 0.75f, w * 0.5f, h * 0.25f, w * 0.88f, h * 0.25f)
-    }
-    drawPath(down, tint, style = stroke)
-    drawPath(up, tint, style = stroke)
-    drawLine(tint, Offset(w * 0.75f, h * 0.12f), Offset(w * 0.9f, h * 0.25f), w * 0.11f, StrokeCap.Round)
-    drawLine(tint, Offset(w * 0.75f, h * 0.88f), Offset(w * 0.9f, h * 0.75f), w * 0.11f, StrokeCap.Round)
-}
-
 /** An Instant Mix mark: three bars of a level meter. */
-internal val MixGlyph: MusicGlyph = { tint ->
+internal val MixGlyph: Glyph = { tint ->
     val w = size.width
     val h = size.height
     val bar = w * 0.16f
@@ -282,7 +258,7 @@ internal val MixGlyph: MusicGlyph = { tint ->
 }
 
 /** The ♥ outline, for an item that isn't a favorite. */
-internal val HeartOutlineGlyph: MusicGlyph = { tint ->
+internal val HeartOutlineGlyph: Glyph = { tint ->
     val w = size.width
     val h = size.height
     val heart = Path().apply {
@@ -348,7 +324,7 @@ internal fun MusicUnreachable(host: String?, detail: String, onRetry: () -> Unit
 }
 
 /** A Wi-Fi fan with a slash through it. */
-private val WifiOffGlyph: MusicGlyph = { tint ->
+private val WifiOffGlyph: Glyph = { tint ->
     val w = size.width
     val h = size.height
     val stroke = Stroke(width = w * 0.07f, cap = StrokeCap.Round)
@@ -409,11 +385,7 @@ internal fun MusicIndexRail(
     val current = if (focused) cursor else shown
     val latestJump by androidx.compose.runtime.rememberUpdatedState(onJump)
     // docs/16 §4.4: Left from the rail jumps into the list, so the drawer's Left gesture stands down while it holds focus.
-    val leftSuppressed = tv.jellybeam.ui.nav.LocalDrawerLeftEdgeSuppressed.current
-    androidx.compose.runtime.DisposableEffect(leftSuppressed, focused) {
-        leftSuppressed?.value = focused
-        onDispose { leftSuppressed?.value = false }
-    }
+    tv.jellybeam.ui.nav.OwnDrawerLeft(focused)
     androidx.compose.runtime.LaunchedEffect(focused) { if (focused) cursor = shown }
     Column(
         modifier

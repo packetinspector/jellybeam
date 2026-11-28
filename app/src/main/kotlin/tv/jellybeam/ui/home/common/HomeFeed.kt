@@ -71,9 +71,11 @@ data class HomeChrome(
  */
 data class HomeFeedState<U>(val chrome: HomeChrome, val content: U)
 
-/** No hero and no card: a first sync's still-empty mirror keeps the skeleton rather than the empty-library state. */
+/** Nothing to draw: a first sync's still-empty mirror keeps the skeleton rather than the empty-library state. */
 internal fun HomeSnapshot.isEmpty(): Boolean = when (this) {
     is HomeSnapshot.Classic -> home.hero == null && home.shelves.all { it.cards.isEmpty() }
+    is HomeSnapshot.QuickView -> !home.ready || home.board.isEmpty() && home.newMovies.cards.isEmpty() && home.newShows.cards.isEmpty() &&
+        home.libraries.isEmpty()
 }
 
 /** [HomeChrome.loadingStatusText]'s pure mapping. Library names pass through verbatim, never
@@ -184,6 +186,9 @@ class HomeFeed<T : Any, U>(
         active = active.asStateFlow(),
         refresh = ::refreshSnapshot,
     )
+
+    /** docs/32 §1.8: a local write no change event carries (a saved Shuffle source) owes one refresh. */
+    fun markDirty() = changeRefreshScheduler.markDirty()
 
     init {
         scope.launch { gateway.viewsState.collect(::publishViews) }

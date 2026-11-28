@@ -118,6 +118,7 @@ WHERE clauses, ANDed:
 | `genre = Some(g)` | `EXISTS (SELECT 1 FROM item_genres g WHERE g.item_id = items.id AND g.genre = ?)` |
 | `decade` | `production_year BETWEEN 2020 AND 2029` etc.; `Older` = `production_year < 1980`. A NULL year never matches a decade. |
 | `status` | `series_status = 'Continuing'` / `'Ended'` |
+| `ends_by_ms` (offered only on All movies, docs/32 §1.9) | `runtime_ticks > 0 AND runtime_ticks - playback_position_ticks <= ?`, bound to the deadline minus now at query time; a deadline at or before now is no filter. Not offered elsewhere. |
 
 `is_virtual` is not filtered here (library-level rows are Movies/Series).
 
@@ -198,6 +199,12 @@ which is how Kotlin recognises it.
 a **Type** chip whose panel lists `favorite_item_types()` (the types present, fixed order) plus
 Any; the summary line counts `FAVORITES` and adds the type's plural (`SHOWS`, `EPISODES`, ...).
 
+QuickView's **All movies** and **All shows** pages (`quickview:movies`, `quickview:shows`,
+collection types `"movies"` / `"tvshows"`) are the same kind of cross-library page over every
+movie or series of the visible libraries of that type, with saved prefs; All movies (also
+opened as Movie night) adds one filter chip, **Ends by**: Any plus the next six :00/:30 marks from an hour
+out, read when its panel opens.
+
 Favorites are per user on the server. The mirror's `is_favorite` flag follows the app's own
 toggle, live `UserDataChanged` events, and `sync_favorites`: an id-only `isFavorite=true` walk
 that runs last in the warm startup pass, after each reconnect and on the reconcile timer, and
@@ -260,7 +267,8 @@ Under the title, one Martian Mono 13sp line, always present:
 - Filter segments, in strip order, only when active: `UNWATCHED` /
   `HAS UNWATCHED` / `WATCHED` (`HAS UNWATCHED` comes from that Watched-chip
   state, TV Shows only); the genre upper-cased verbatim; `2010s` / `OLDER`;
-  `CONTINUING` / `ENDED`.
+  `CONTINUING` / `ENDED`; `ENDS BY 9:30 PM` (All movies, while the
+  deadline is still ahead — a passed one reads as no filter everywhere).
 
 Pure formatter: `GridSummaryFormat.line(...)` (unit-tested).
 

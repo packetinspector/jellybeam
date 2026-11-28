@@ -151,7 +151,7 @@
     <string name="drawer_add_server">Add server</string>
     <string name="drawer_manage_servers">Manage servers</string>
     <string name="server_management_title">Servers</string>
-    <string name="server_management_hint">Select a saved account to refresh its access or remove it from this device.</string>
+    <string name="server_management_hint">Select a saved account to refresh its access, lock it with a pattern or remove it from this device.</string>
     <string name="server_management_active">Active</string>
     <string name="server_management_done">Done</string>
     <string name="server_account_actions_title">Manage account</string>
@@ -162,6 +162,21 @@
     <string name="server_remove_active_warning">This is the active server. Jellybeam will switch to another saved server, or return to sign in.</string>
     <string name="server_remove_cancel">Cancel</string>
     <string name="server_remove_confirm">Remove</string>
+    <string name="server_management_locked">Locked</string>
+    <string name="server_lock_set">Lock with a pattern</string>
+    <string name="server_lock_remove">Remove lock</string>
+    <string name="server_lock_switch_to_remove">Switch to it to remove the lock</string>
+    <string name="lock_gate_other_servers">Other servers</string>
+    <string name="lock_hint_short">At least %d presses</string>
+    <string name="lock_try_again">Try again in %s</string>
+    <string name="lock_set_enter">Choose a pattern</string>
+    <string name="lock_set_confirm">Repeat the pattern</string>
+    <string name="error_lock_invalid">The lock could not be changed</string>
+    <string name="lock_mismatch">Patterns didn\'t match</string>
+    <string name="lock_set_steps">Press any %1$d to %2$d arrows, then press OK</string>
+    <string name="lock_set_repeat">Press the same arrows in the same order, then press OK</string>
+    <string name="lock_gate_prompt">Enter your pattern with the arrows on your remote, or press OK for other servers</string>
+    <string name="lock_not_it">That\'s not the pattern</string>
     <string name="server_removing">Removing…</string>
 
     <!-- Side-drawer entry point into mirror-backed Search. -->
@@ -677,6 +692,8 @@
     <string name="library_genre">Genre</string>
     <string name="library_years">Years</string>
     <string name="library_type">Type</string>
+    <string name="library_ends_by">Ends by</string>
+    <string name="library_ends_by_time">Ends by %1$s</string>
     <string name="library_status_any">Status: any</string>
     <string name="library_status_continuing">Continuing</string>
     <string name="library_status_ended">Ended</string>

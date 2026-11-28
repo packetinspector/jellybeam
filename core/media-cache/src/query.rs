@@ -8,8 +8,9 @@ use std::borrow::Cow;
 use rusqlite::{params, Connection, Row};
 
 use crate::{
-    CardRow, Decade, GridCounts, GridFilters, GridGroup, GridSort, GridSortField, Sort,
-    StatusFilter, WatchedFilter, FAVORITES_VIEW_ID,
+    CardRow, Decade, GridCounts, GridFilters, GridGroup, GridSort, GridSortField, LibraryCounts,
+    NewKind, PlayedSeries, QuickList, RuntimeBand, SeasonEpisodeCounts, SeriesFacts, ShuffleKind,
+    ShuffleSource, ShuffleSourceRef, Sort, StatusFilter, WatchedFilter, FAVORITES_VIEW_ID,
 };
 
 /// The item types a favorite can be shown as (people, music and playlists are left out).
@@ -84,7 +85,7 @@ pub(crate) fn row_to_card(row: &Row<'_>) -> rusqlite::Result<CardRow> {
         album_primary_tag: row.get(33)?,
         normalization_gain: row.get(34)?,
         album_normalization_gain: row.get(35)?,
-        play_count: u32::try_from(row.get::<_, i64>(36)?.max(0)).unwrap_or(u32::MAX),
+        play_count: crate::count_u32(row.get::<_, i64>(36)?),
         album_artist_id: row.get(37)?,
         media_type: row.get(38)?,
     })
@@ -169,22 +170,28 @@ pub(crate) fn grid_sort_order(sort: GridSort) -> String {
     format!("{key} {dir} NULLS LAST, sort_name COLLATE NOCASE {dir}, id {dir}")
 }
 
-/// §2.2's filter table. Appends `AND ...` clauses for every active filter; Genre and item
-/// type add `?` placeholders, bound in that order by [`grid_filter_params`].
+/// docs/07 §1: never started by the card's displayed state, and a series by its episodes' too, so
+/// filter and card agree; a Movie has no Episode rows, so the subquery is vacuously true for it.
+macro_rules! unstarted_sql {
+    () => {
+        concat!(
+            crate::watch_grace::not_started_sql!(""),
+            " AND NOT EXISTS (SELECT 1 FROM items e WHERE e.series_id = items.id \
+             AND e.item_type = 'Episode' AND NOT ",
+            crate::watch_grace::not_started_sql!("e."),
+            ")"
+        )
+    };
+}
+
+/// §2.2's filter table. Appends `AND ...` clauses for every active filter; Genre, item type and
+/// runtime left add `?` placeholders, bound in that order by [`grid_filter_params`].
 fn append_grid_filters(sql: &mut String, filters: &GridFilters) {
     match filters.watched {
         WatchedFilter::Any => {}
         // docs/07 §1: judged by the card's displayed state, so filter and card agree; a Movie
         // has no Episode rows, so the subquery is vacuously true for it.
-        WatchedFilter::Unwatched => sql.push_str(concat!(
-            " AND ",
-            crate::watch_grace::not_started_sql!(""),
-            " AND NOT EXISTS (\
-             SELECT 1 FROM items e WHERE e.series_id = items.id AND e.item_type = 'Episode' \
-             AND NOT ",
-            crate::watch_grace::not_started_sql!("e."),
-            ")"
-        )),
+        WatchedFilter::Unwatched => sql.push_str(concat!(" AND ", unstarted_sql!())),
         WatchedFilter::HasUnwatched => sql.push_str(" AND COALESCE(unplayed_item_count, 0) > 0"),
         // A Series is `played` only when every episode is (server-computed).
         WatchedFilter::Watched => {
@@ -218,6 +225,9 @@ fn append_grid_filters(sql: &mut String, filters: &GridFilters) {
     if filters.item_type.is_some() {
         sql.push_str(" AND item_type = ?");
     }
+    if filters.max_remaining_ticks.is_some() {
+        sql.push_str(" AND runtime_ticks > 0 AND runtime_ticks - playback_position_ticks <= ?");
+    }
 }
 
 /// The bound parameters `append_grid_filters` needs, in the same order its `?` placeholders
@@ -230,9 +240,13 @@ fn grid_filter_params(filters: &GridFilters) -> Vec<&dyn rusqlite::ToSql> {
     if let Some(item_type) = &filters.item_type {
         params.push(item_type as &dyn rusqlite::ToSql);
     }
+    if let Some(ticks) = &filters.max_remaining_ticks {
+        params.push(ticks as &dyn rusqlite::ToSql);
+    }
     params
 }
 
+#[cfg(test)]
 pub(crate) fn library_grid(
     conn: &Connection,
     view_id: &str,
@@ -241,53 +255,76 @@ pub(crate) fn library_grid(
     offset: u32,
     limit: u32,
 ) -> Vec<CardRow> {
-    library_grid_checked(conn, view_id, sort, filters, offset, limit).unwrap_or_else(|e| {
-        tracing::error!(error = %e, "library_grid query failed");
-        Vec::new()
-    })
+    library_grid_checked(conn, view_id, &[], sort, filters, offset, limit).unwrap_or_default()
 }
 
-/// The `SELECT <select_expr> FROM items INDEXED BY <index> WHERE parent_id = ? [filters]
-/// ORDER BY <order>` scaffold [`library_grid_checked`] and [`library_grid_groups_checked`]
-/// both build, plus the filter half of the parameter vector; callers still prepend `view_id`
-/// and append any paging params themselves, since those borrow the caller's own locals.
+/// `SELECT <select_expr> <grid_scope> [filters] ORDER BY <order>` and every bound value but
+/// paging, shared by [`library_grid_checked`] and [`library_grid_groups_checked`].
 fn grid_query_sql<'a>(
     select_expr: &str,
-    view_id: &str,
+    view_id: &'a &str,
+    hidden: &'a [String],
     sort: GridSort,
     filters: &'a GridFilters,
 ) -> (String, Vec<&'a dyn rusqlite::ToSql>) {
-    let mut sql = format!(
-        "SELECT {select_expr} {}",
-        grid_scope(view_id, Some(sort.field))
-    );
+    let (scope, mut params) = grid_scope(view_id, hidden, Some(sort.field));
+    let grouped = QuickList::of_view_id(view_id).is_some_and(groups_series);
+    let mut sql = if grouped {
+        // A series card counts its episodes in the band; CARD_COLUMNS names the count once.
+        let count =
+            "CASE items.item_type WHEN 'Series' THEN band.fits ELSE unplayed_item_count END";
+        format!(
+            "SELECT {} {scope}",
+            select_expr.replacen("unplayed_item_count", count, 1)
+        )
+    } else {
+        format!("SELECT {select_expr} {scope}")
+    };
     append_grid_filters(&mut sql, filters);
-    sql.push_str(&format!(" ORDER BY {}", grid_sort_order(sort)));
-    (sql, grid_filter_params(filters))
+    let order = if grouped {
+        "band.newest DESC, items.id".into()
+    } else {
+        grid_sort_order(sort)
+    };
+    sql.push_str(&format!(" ORDER BY {order}"));
+    params.extend(grid_filter_params(filters));
+    (sql, params)
 }
 
-/// docs/16 §2.7: the grid's `FROM ... WHERE` population. A library view is `parent_id = ?`
-/// pinned to its sort's index; [`FAVORITES_VIEW_ID`] is every favorite across libraries (a
-/// small set off `idx_items_favorite`, so no pinned index) and binds no parameter.
-fn grid_scope(view_id: &str, sort_field: Option<GridSortField>) -> Cow<'static, str> {
-    if view_id == FAVORITES_VIEW_ID {
-        return Cow::Borrowed(FAVORITES_FROM_SQL);
+/// docs/16 §2.7, docs/32 §1.9: the grid's `FROM ... WHERE` population and its leading binds. A
+/// library view is `parent_id = ?` pinned to its sort's index; [`FAVORITES_VIEW_ID`] (every
+/// favorite) and a [`QuickList`] (its population outside `hidden`) are small cross-library sets
+/// whose own predicate picks the index.
+fn grid_scope<'a>(
+    view_id: &'a &str,
+    hidden: &'a [String],
+    sort_field: Option<GridSortField>,
+) -> (Cow<'static, str>, Vec<&'a dyn rusqlite::ToSql>) {
+    if *view_id == FAVORITES_VIEW_ID {
+        return (Cow::Borrowed(FAVORITES_FROM_SQL), Vec::new());
     }
-    sort_field.map_or(Cow::Borrowed("FROM items WHERE parent_id = ?"), |field| {
+    if let Some(list) = QuickList::of_view_id(view_id) {
+        let rows = quick_list_where(list, hidden.len());
+        // docs/32 §1.9: one card per series (its Series row, so a missing one drops out) or movie,
+        // with its newest fitting row's date; CROSS JOIN keeps the band seek the outer loop.
+        let from = if groups_series(list) {
+            format!(
+                "FROM (SELECT CASE item_type WHEN 'Movie' THEN id ELSE series_id END AS card_id, \
+                 MAX(date_created) AS newest, COUNT(*) AS fits FROM items WHERE {rows} \
+                 GROUP BY card_id) AS band CROSS JOIN items WHERE items.id = band.card_id"
+            )
+        } else {
+            format!("FROM items WHERE {rows}")
+        };
+        return (Cow::Owned(from), binds(hidden));
+    }
+    let from = sort_field.map_or(Cow::Borrowed("FROM items WHERE parent_id = ?"), |field| {
         Cow::Owned(format!(
             "FROM items INDEXED BY {} WHERE parent_id = ?",
             grid_sort_index(field)
         ))
-    })
-}
-
-/// The leading `view_id` bind [`grid_scope`] needs, if any.
-fn scope_params<'a>(view_id: &'a &str) -> Vec<&'a dyn rusqlite::ToSql> {
-    if *view_id == FAVORITES_VIEW_ID {
-        Vec::new()
-    } else {
-        vec![view_id as &dyn rusqlite::ToSql]
-    }
+    });
+    (from, vec![view_id as &dyn rusqlite::ToSql])
 }
 
 /// [`library_grid`] with the error surfaced instead of an empty list (§4.6: keep the last
@@ -295,38 +332,32 @@ fn scope_params<'a>(view_id: &'a &str) -> Vec<&'a dyn rusqlite::ToSql> {
 pub(crate) fn library_grid_checked(
     conn: &Connection,
     view_id: &str,
+    hidden: &[String],
     sort: GridSort,
     filters: &GridFilters,
     offset: u32,
     limit: u32,
 ) -> rusqlite::Result<Vec<CardRow>> {
-    let (mut sql, filter_params) = grid_query_sql(CARD_COLUMNS, view_id, sort, filters);
+    let (mut sql, mut params) = grid_query_sql(CARD_COLUMNS, &view_id, hidden, sort, filters);
     sql.push_str(" LIMIT ? OFFSET ?");
-
-    let mut params = scope_params(&view_id);
-    params.extend(filter_params);
     params.push(&limit);
     params.push(&offset);
-
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params.as_slice(), row_to_card)?;
     rows.collect()
 }
 
 /// §2.3: `filtered` matches [`append_grid_filters`]'s WHERE; `total` is every row under
-/// `view_id`. Fails open to zeroed counts; use [`library_grid_counts_checked`] (§4.6) to
-/// tell a failure apart from a genuinely empty view.
+/// `view_id`.
+#[cfg(test)]
 pub(crate) fn library_grid_counts(
     conn: &Connection,
     view_id: &str,
     filters: &GridFilters,
 ) -> GridCounts {
-    library_grid_counts_checked(conn, view_id, filters).unwrap_or_else(|e| {
-        tracing::error!(error = %e, "library_grid_counts query failed");
-        GridCounts {
-            filtered: 0,
-            total: 0,
-        }
+    library_grid_counts_checked(conn, view_id, &[], filters).unwrap_or(GridCounts {
+        filtered: 0,
+        total: 0,
     })
 }
 
@@ -334,22 +365,21 @@ pub(crate) fn library_grid_counts(
 pub(crate) fn library_grid_counts_checked(
     conn: &Connection,
     view_id: &str,
+    hidden: &[String],
     filters: &GridFilters,
 ) -> rusqlite::Result<GridCounts> {
-    let scope = grid_scope(view_id, None);
+    let (scope, scope_params) = grid_scope(&view_id, hidden, None);
     let mut filtered_sql = format!("SELECT COUNT(*) {scope}");
     append_grid_filters(&mut filtered_sql, filters);
-    let mut filtered_params = scope_params(&view_id);
+    let mut filtered_params = scope_params.clone();
     filtered_params.extend(grid_filter_params(filters));
     let filtered: i64 =
         conn.query_row(&filtered_sql, filtered_params.as_slice(), |row| row.get(0))?;
-
     let total: i64 = conn.query_row(
         &format!("SELECT COUNT(*) {scope}"),
-        scope_params(&view_id).as_slice(),
+        scope_params.as_slice(),
         |row| row.get(0),
     )?;
-
     Ok(GridCounts {
         filtered: filtered.max(0) as u64,
         total: total.max(0) as u64,
@@ -390,16 +420,14 @@ pub(crate) fn grid_group_key_expr(field: GridSortField) -> &'static str {
 /// visual block. Not a `GROUP BY` (schema v13): that collapses all rows sharing a key into
 /// one, mis-grouping a key with two non-contiguous runs (e.g. `#` under Name: digit-led
 /// titles before `A`, non-ASCII after `Z`) into one wrongly-positioned bucket.
+#[cfg(test)]
 pub(crate) fn library_grid_groups(
     conn: &Connection,
     view_id: &str,
     sort: GridSort,
     filters: &GridFilters,
 ) -> Vec<GridGroup> {
-    library_grid_groups_checked(conn, view_id, sort, filters).unwrap_or_else(|e| {
-        tracing::error!(error = %e, "library_grid_groups query failed");
-        Vec::new()
-    })
+    library_grid_groups_checked(conn, view_id, &[], sort, filters).unwrap_or_default()
 }
 
 /// [`library_grid_groups`] with the error surfaced instead of an empty list (§4.6: keep the
@@ -407,15 +435,12 @@ pub(crate) fn library_grid_groups(
 pub(crate) fn library_grid_groups_checked(
     conn: &Connection,
     view_id: &str,
+    hidden: &[String],
     sort: GridSort,
     filters: &GridFilters,
 ) -> rusqlite::Result<Vec<GridGroup>> {
     let key_expr = grid_group_key_expr(sort.field);
-    let (sql, filter_params) = grid_query_sql(key_expr, view_id, sort, filters);
-
-    let mut params = scope_params(&view_id);
-    params.extend(filter_params);
-
+    let (sql, params) = grid_query_sql(key_expr, &view_id, hidden, sort, filters);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
     run_length_groups(rows)
@@ -439,22 +464,14 @@ pub(crate) fn run_length_groups(
 /// §2.5: distinct genres over the view's grid rows, `COLLATE NOCASE` order. Joins from
 /// `items` (indexed `parent_id`) into `item_genres`, same direction as the Genre filter's
 /// `EXISTS`.
-pub(crate) fn library_genres(conn: &Connection, view_id: &str) -> Vec<String> {
+pub(crate) fn library_genres(conn: &Connection, view_id: &str, hidden: &[String]) -> Vec<String> {
+    let (scope, params) = grid_scope(&view_id, hidden, None);
     let sql = format!(
-        "SELECT DISTINCT g.genre FROM item_genres g WHERE g.item_id IN (SELECT id {}) \
-         ORDER BY g.genre COLLATE NOCASE ASC",
-        grid_scope(view_id, None)
+        "SELECT DISTINCT g.genre FROM item_genres g WHERE g.item_id IN (SELECT id {scope}) \
+         ORDER BY g.genre COLLATE NOCASE ASC"
     );
-    let result = (|| -> rusqlite::Result<Vec<String>> {
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(scope_params(&view_id).as_slice(), |row| {
-            row.get::<_, String>(0)
-        })?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "library_genres query failed");
-        Vec::new()
+    read_rows(conn, &sql, params.as_slice(), "library_genres", |row| {
+        row.get(0)
     })
 }
 
@@ -642,53 +659,64 @@ const SERIES_SEASONS_SQL: &str = "SELECT id, index_number FROM items WHERE item_
      AND (series_id = ?1 OR (series_id IS NULL AND parent_id = ?1))";
 
 /// [`season_episode_counts`]' episode totals per season key: (parent_index_number, parent_id
-/// only when the index is NULL) -> (total, non-virtual).
-const SERIES_EPISODE_GROUPS_SQL: &str = "SELECT parent_index_number, \
+/// only when the index is NULL) -> (total, non-virtual, non-virtual watched).
+const SERIES_EPISODE_GROUPS_SQL: &str = concat!(
+    "SELECT parent_index_number, \
      CASE WHEN parent_index_number IS NULL THEN parent_id END, \
-     COUNT(*), COALESCE(SUM(is_virtual = 0), 0) \
-     FROM items WHERE item_type = 'Episode' AND series_id = ?1 GROUP BY 1, 2";
+     COUNT(*), COALESCE(SUM(is_virtual = 0), 0), COALESCE(SUM(is_virtual = 0 AND ",
+    crate::watch_grace::watched_sql!(""),
+    "), 0) FROM items WHERE item_type = 'Episode' AND series_id = ?1 GROUP BY 1, 2"
+);
+
+/// One [`SERIES_EPISODE_GROUPS_SQL`] row: season key, then total, non-virtual and watched.
+type EpisodeGroup = (Option<i32>, Option<String>, i64, i64, i64);
 
 /// Per-season episode counts under `series_id`, for `JellybeamCore::children`'s Series ->
-/// Seasons virtual-season filtering: a fully-unaired season still needs to select an empty
-/// grid, which needs per-season totals [`seasons_of_series_checked`] alone can't supply.
+/// Seasons virtual-season filtering (a fully-unaired season still needs to select an empty
+/// grid) and QuickView's seasons strip (docs/32 §1.4).
 ///
-/// Returns `(season_id, total_episodes, non_virtual_episodes)`, reusing
-/// [`episodes_of_season_checked`]'s exact per-season match so counts agree with that grid.
-/// A season with no episodes synced yet comes back `(id, 0, 0)`; the caller treats
-/// `total_episodes == 0` as "fail open, don't hide" (never "the server says this is empty").
+/// Reuses [`episodes_of_season_checked`]'s exact per-season match so counts agree with that
+/// grid. A season with no episodes synced yet comes back with `total == 0`; the caller treats
+/// that as "fail open, don't hide" (never "the server says this is empty").
 pub(crate) fn season_episode_counts(
     conn: &Connection,
     series_id: &str,
-) -> rusqlite::Result<Vec<(String, i64, i64)>> {
+) -> rusqlite::Result<Vec<SeasonEpisodeCounts>> {
     // One grouped pass over the series' episodes, mapped onto the seasons in Rust, so the
-    // episodes are read once rather than once per season. A season with no episodes still yields
-    // (id, 0, 0); matching mirrors `episodes_of_season_checked`.
+    // episodes are read once rather than once per season.
     let seasons: Vec<(String, Option<i32>)> = conn
         .prepare_cached(SERIES_SEASONS_SQL)?
         .query_map(params![series_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let groups: Vec<(Option<i32>, Option<String>, i64, i64)> = conn
+    let groups: Vec<EpisodeGroup> = conn
         .prepare_cached(SERIES_EPISODE_GROUPS_SQL)?
         .query_map(params![series_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<Result<_, _>>()?;
     Ok(seasons
         .into_iter()
         .map(|(id, index)| {
-            let (mut total, mut real) = (0, 0);
-            for (pin, pid, count, non_virtual) in &groups {
+            let mut counts = SeasonEpisodeCounts {
+                season_id: id,
+                index_number: index,
+                total: 0,
+                non_virtual: 0,
+                watched: 0,
+            };
+            for (pin, pid, total, non_virtual, watched) in &groups {
                 let hit = match (pin, index) {
                     (Some(p), Some(i)) => *p == i,
-                    (None, _) => pid.as_deref() == Some(id.as_str()),
+                    (None, _) => pid.as_deref() == Some(counts.season_id.as_str()),
                     _ => false,
                 };
                 if hit {
-                    total += count;
-                    real += non_virtual;
+                    counts.total += total;
+                    counts.non_virtual += non_virtual;
+                    counts.watched += watched;
                 }
             }
-            (id, total, real)
+            counts
         })
         .collect())
 }
@@ -844,12 +872,15 @@ pub(crate) fn any_episode(conn: &Connection, ids: &[String]) -> bool {
 /// `/Shows/NextUp`'s ordered id list into `meta.next_up_ids`, and this resolves those ids
 /// back to rows (primary-key lookup, not a scan), preserving server order.
 pub(crate) fn next_up(conn: &Connection, limit: u32) -> Vec<CardRow> {
-    let ids = match crate::schema::read_meta(conn, "next_up_ids") {
-        Some(json) => serde_json::from_str::<Vec<String>>(&json).unwrap_or_default(),
-        None => return Vec::new(),
-    };
-    let ids: Vec<String> = ids.into_iter().take(limit as usize).collect();
+    let ids: Vec<String> = next_up_ids(conn).into_iter().take(limit as usize).collect();
     cards_by_ids(conn, &ids)
+}
+
+/// `meta.next_up_ids` in server order; empty when unset or unreadable.
+fn next_up_ids(conn: &Connection) -> Vec<String> {
+    crate::schema::read_meta(conn, "next_up_ids")
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
 }
 
 /// The cards for `ids` in one primary-key lookup, in the order asked (`IN (...)` gives no
@@ -1163,6 +1194,678 @@ pub(crate) fn items(
     result
 }
 
+// ---- QuickView (docs/32 §3) ---------------------------------------------
+
+/// Logs a failed QuickView read and answers its empty value: a section draws empty rather than
+/// fail the whole snapshot.
+fn or_logged<T: Default>(result: rusqlite::Result<T>, what: &str) -> T {
+    result.unwrap_or_else(|e| {
+        tracing::error!(error = %e, what, "mirror query failed");
+        T::default()
+    })
+}
+
+/// One read of every row `sql` yields, each through `map`, [`or_logged`] as `what`.
+fn read_rows<T, C: FromIterator<T> + Default>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    what: &str,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> C {
+    let read = || {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, map)?;
+        rows.collect()
+    };
+    or_logged(read(), what)
+}
+
+/// One read of the first column of `sql`'s one row, [`or_logged`] as `what`.
+fn read_value<T: rusqlite::types::FromSql + Default>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    what: &str,
+) -> T {
+    or_logged(
+        conn.prepare_cached(sql)
+            .and_then(|mut stmt| stmt.query_row(params, |row| row.get(0))),
+        what,
+    )
+}
+
+/// `values` as bound parameters, in order.
+fn binds(values: &[String]) -> Vec<&dyn rusqlite::ToSql> {
+    values.iter().map(|v| v as &dyn rusqlite::ToSql).collect()
+}
+
+/// `?, ?, ...` for `count` bound values.
+fn marks(count: usize) -> String {
+    vec!["?"; count].join(",")
+}
+
+/// ` AND (column IS NULL OR column NOT IN (...))` for `count` hidden libraries; empty for none.
+fn not_hidden_sql(column: &str, count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    format!(
+        " AND ({column} IS NULL OR {column} NOT IN ({}))",
+        marks(count)
+    )
+}
+
+/// [`season_states`]' statement: a seek on `idx_items_series`, already in its order.
+const SEASON_STATES_SQL: &str = "SELECT id, is_virtual, played, playback_position_ticks, \
+     runtime_ticks FROM items WHERE item_type = 'Episode' AND series_id = ?1 \
+     AND parent_index_number = ?2 ORDER BY index_number";
+
+/// docs/32 §1.4: one season by (series, season number) in episode order, virtual episodes
+/// included, read as watch state only so a long season builds no cards.
+pub(crate) fn season_states(
+    conn: &Connection,
+    series_id: &str,
+    season_index: i32,
+) -> Vec<crate::EpisodeState> {
+    read_rows(
+        conn,
+        SEASON_STATES_SQL,
+        params![series_id, season_index],
+        "season_states",
+        |row| {
+            let runtime_ticks = row.get(4)?;
+            let (position_ticks, played) = crate::watch_grace::displayed_watch_state(
+                "Episode",
+                row.get(3)?,
+                runtime_ticks,
+                row.get(2)?,
+            );
+            Ok(crate::EpisodeState {
+                id: row.get(0)?,
+                is_virtual: row.get(1)?,
+                played,
+                position_ticks,
+                runtime_ticks,
+            })
+        },
+    )
+}
+
+/// [`series_facts`]' statement for `count` ids: one primary-key read and one seek on the
+/// played-rows index per series.
+fn series_facts_sql(count: usize) -> String {
+    format!(
+        "SELECT s.id, s.series_status, (SELECT MAX(e.last_played_date) FROM items e \
+             WHERE e.series_id = s.id AND e.last_played_date IS NOT NULL) \
+         FROM items s WHERE s.id IN ({})",
+        marks(count)
+    )
+}
+
+/// docs/32 §1.2/§1.5: each known series' status and newest episode play.
+pub(crate) fn series_facts(
+    conn: &Connection,
+    ids: &[String],
+) -> std::collections::HashMap<String, SeriesFacts> {
+    if ids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    read_rows(
+        conn,
+        &series_facts_sql(ids.len()),
+        rusqlite::params_from_iter(ids),
+        "series_facts",
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                SeriesFacts {
+                    status: row.get(1)?,
+                    last_played_date: row.get(2)?,
+                },
+            ))
+        },
+    )
+}
+
+/// docs/32 §1.2: the series of every id in `meta.next_up_ids`, by primary-key reads over the
+/// ids at snapshot time, so a Next Up write stores nothing more (zero idle cost).
+pub(crate) fn next_up_series_ids(conn: &Connection) -> std::collections::HashSet<String> {
+    let ids = next_up_ids(conn);
+    if ids.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let sql = format!(
+        "SELECT DISTINCT series_id FROM items WHERE series_id IS NOT NULL AND id IN ({})",
+        marks(ids.len())
+    );
+    read_rows(
+        conn,
+        &sql,
+        rusqlite::params_from_iter(&ids),
+        "next_up_series_ids",
+        |row| row.get(0),
+    )
+}
+
+/// The watched-episode walk reading `columns`, newest play first off `idx_items_recent_watched`.
+fn watched_episodes_sql(columns: &str) -> String {
+    format!(
+        "SELECT {columns} FROM items WHERE item_type = 'Episode' \
+         AND last_played_date IS NOT NULL AND {} ORDER BY last_played_date DESC",
+        crate::watch_grace::watched_sql!("")
+    )
+}
+
+/// docs/32 §1.2: each series' newest watched episode played at or after `since`, newest first,
+/// read as `columns` (naming `series_id` and `last_played_date`) and kept when `take` returns
+/// `Some`, until `limit` are kept or the first older play; a failure logs as `what`.
+fn newest_watched_per_series<T>(
+    conn: &Connection,
+    since: chrono::DateTime<chrono::Utc>,
+    columns: &str,
+    limit: usize,
+    what: &str,
+    mut take: impl FnMut(&Row<'_>) -> rusqlite::Result<Option<T>>,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    let walked = (|| -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare_cached(&watched_episodes_sql(columns))?;
+        let mut rows = stmt.query([])?;
+        let mut seen = std::collections::HashSet::new();
+        while out.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let played: Option<String> = row.get("last_played_date")?;
+            match played.as_deref().and_then(crate::parse_rfc3339) {
+                Some(at) if at < since => break,
+                None => continue,
+                Some(_) => {}
+            }
+            let Some(series_id) = row.get::<_, Option<String>>("series_id")? else {
+                continue;
+            };
+            if seen.insert(series_id) {
+                out.extend(take(row)?);
+            }
+        }
+        Ok(())
+    })();
+    or_logged(walked, what);
+    out
+}
+
+/// docs/32 §1.2: series with an episode watched at or after `cutoff` that `keep` accepts and
+/// with nothing in progress, newest first, at most `limit`; the walk ends at the limit.
+pub(crate) fn caught_up_series(
+    conn: &Connection,
+    cutoff: chrono::DateTime<chrono::Utc>,
+    mut keep: impl FnMut(&PlayedSeries) -> bool,
+    limit: usize,
+) -> Vec<PlayedSeries> {
+    let columns = "series_id, series_name, library_id, last_played_date";
+    newest_watched_per_series(conn, cutoff, columns, limit, "caught_up_series", |row| {
+        let series = PlayedSeries {
+            series_id: row.get(0)?,
+            series_name: row.get(1)?,
+            library_id: row.get(2)?,
+        };
+        Ok((keep(&series) && !series_in_progress(conn, &series.series_id)).then_some(series))
+    })
+}
+
+/// docs/32 §1.2, table v4: each series' newest episode watched at or after `since`, newest
+/// first, at most `limit`.
+pub(crate) fn watched_since(
+    conn: &Connection,
+    since: chrono::DateTime<chrono::Utc>,
+    limit: usize,
+) -> Vec<CardRow> {
+    newest_watched_per_series(conn, since, CARD_COLUMNS, limit, "watched_since", |row| {
+        row_to_card(row).map(Some)
+    })
+}
+
+/// [`series_in_progress`]' probe: a seek on the series' episodes.
+const SERIES_IN_PROGRESS_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM items WHERE series_id = ?1 AND item_type = 'Episode' AND ",
+    crate::watch_grace::in_progress_sql!(),
+    ")"
+);
+
+pub(crate) fn series_in_progress(conn: &Connection, series_id: &str) -> bool {
+    read_value(
+        conn,
+        SERIES_IN_PROGRESS_SQL,
+        [series_id],
+        "series_in_progress",
+    )
+}
+
+/// docs/32 §1.6: a not-started movie, or a show none of whose episodes is played or started.
+fn new_where(kind: NewKind) -> &'static str {
+    match kind {
+        NewKind::Movies => concat!(
+            "item_type = 'Movie' AND is_virtual = 0 AND ",
+            crate::watch_grace::not_started_sql!("")
+        ),
+        NewKind::Shows => concat!(
+            "item_type = 'Series' AND is_virtual = 0 AND ",
+            unstarted_sql!()
+        ),
+    }
+}
+
+/// docs/32 §1.6: the libraries New lists `kind` from: those of its collection type outside
+/// `hidden` (binds it once).
+fn new_libraries_sql(kind: NewKind, hidden: usize) -> String {
+    let collection_type = match kind {
+        NewKind::Movies => "movies",
+        NewKind::Shows => "tvshows",
+    };
+    format!(
+        "SELECT id FROM views WHERE collection_type = '{collection_type}'{}",
+        not_hidden_sql("id", hidden)
+    )
+}
+
+/// docs/32 §1.7: a band's runtime range in ticks; an unknown runtime counts nowhere.
+fn band_rule(band: RuntimeBand) -> std::ops::RangeInclusive<i64> {
+    const MIN: i64 = crate::watch_grace::TICKS_PER_MINUTE;
+    match band {
+        RuntimeBand::Under30 => 1..=30 * MIN - 1,
+        RuntimeBand::AboutAnHour => 45 * MIN..=75 * MIN,
+    }
+}
+
+/// docs/32 §1.9: Under 30 min and About an hour list one card per series.
+fn groups_series(list: QuickList) -> bool {
+    matches!(list, QuickList::Band { .. })
+}
+
+/// docs/32 §1.9: `list`'s rows, binding `hidden` once; the one definition behind its grid
+/// pseudo-view and its count. A band repeats `idx_items_unwatched_band`'s predicate so the
+/// planner may use that partial index; All is every movie or show of the visible libraries, any
+/// state (the grid's filters narrow it).
+fn quick_list_where(list: QuickList, hidden: usize) -> String {
+    let band = match list {
+        QuickList::All { kind } => {
+            let item_type = match kind {
+                NewKind::Movies => "Movie",
+                NewKind::Shows => "Series",
+            };
+            return format!(
+                "item_type = '{item_type}' AND is_virtual = 0 AND library_id IN ({})",
+                new_libraries_sql(kind, hidden)
+            );
+        }
+        QuickList::Band { band } => band,
+    };
+    let ticks = band_rule(band);
+    format!(
+        "played = 0 AND (is_virtual = 0 AND item_type IN ('Episode', 'Movie')) \
+         AND runtime_ticks BETWEEN {} AND {}{} AND {}",
+        ticks.start(),
+        ticks.end(),
+        not_hidden_sql("library_id", hidden),
+        crate::watch_grace::not_started_sql!("")
+    )
+}
+
+/// docs/32 §1.7: cards in `list`'s grid, so a chip and its page agree.
+pub(crate) fn quick_list_count(conn: &Connection, list: QuickList, hidden: &[String]) -> u32 {
+    let view_id = list.view_id();
+    let (scope, params) = grid_scope(&view_id, hidden, None);
+    let sql = format!("SELECT COUNT(*) {scope}");
+    crate::count_u32(read_value::<i64>(
+        conn,
+        &sql,
+        params.as_slice(),
+        "quick_list_count",
+    ))
+}
+
+/// docs/32 §1.7: whether `list` holds anything, stopping at the first row.
+pub(crate) fn has_quick_list(conn: &Connection, list: QuickList, hidden: &[String]) -> bool {
+    let view_id = list.view_id();
+    let (scope, params) = grid_scope(&view_id, hidden, None);
+    let sql = format!("SELECT EXISTS(SELECT 1 {scope})");
+    read_value(conn, &sql, params.as_slice(), "has_quick_list")
+}
+
+/// [`new_items`]' statement for one library, newest first in `idx_items_latest_virtual`'s own
+/// order (no sort); equal dates come in rowid order, the index's implicit last column, which the
+/// merge repeats.
+fn new_items_sql(kind: NewKind) -> String {
+    format!(
+        "SELECT {CARD_COLUMNS}, rowid FROM items WHERE library_id = ?1 AND {} \
+         ORDER BY date_created DESC, is_virtual LIMIT ?2",
+        new_where(kind)
+    )
+}
+
+/// docs/32 §1.6: the first `limit` of New's `kind` outside `hidden` in the Latest order
+/// (`date_created` descending, then rowid), merged from each library's first `limit`.
+pub(crate) fn new_items(
+    conn: &Connection,
+    kind: NewKind,
+    hidden: &[String],
+    limit: u32,
+) -> Vec<CardRow> {
+    let libraries: Vec<String> = read_rows(
+        conn,
+        &new_libraries_sql(kind, hidden.len()),
+        binds(hidden).as_slice(),
+        "new_libraries",
+        |row| row.get(0),
+    );
+    let mut rows: Vec<(CardRow, i64)> = or_logged(
+        (|| {
+            let mut stmt = conn.prepare_cached(&new_items_sql(kind))?;
+            let mut rows = Vec::new();
+            for library in &libraries {
+                let page = stmt.query_map(params![library, limit], |r| {
+                    Ok((row_to_card(r)?, r.get::<_, i64>("rowid")?))
+                })?;
+                for row in page {
+                    rows.push(row?);
+                }
+            }
+            Ok(rows)
+        })(),
+        "new_items",
+    );
+    rows.sort_by(|(a, a_rowid), (b, b_rowid)| {
+        b.date_created
+            .cmp(&a.date_created)
+            .then_with(|| a_rowid.cmp(b_rowid))
+    });
+    rows.into_iter()
+        .take(limit as usize)
+        .map(|(row, _)| row)
+        .collect()
+}
+
+/// `(count, watched, in progress)` over non-virtual rows of one library; the Episode form
+/// matches `idx_items_latest_series_watched`'s partial predicate so it reads that index alone.
+fn library_stats_sql(item_types: usize, episodes: bool) -> String {
+    let scope = if episodes {
+        "item_type = 'Episode' AND series_id IS NOT NULL".to_string()
+    } else {
+        format!("item_type IN ({})", marks(item_types))
+    };
+    format!(
+        "SELECT COUNT(*), COALESCE(SUM({}), 0), COALESCE(SUM({}), 0) FROM items \
+         WHERE library_id = ? AND {scope} AND is_virtual = 0",
+        crate::watch_grace::watched_sql!(""),
+        crate::watch_grace::in_progress_sql!()
+    )
+}
+
+/// docs/32 §1.7: a shows library totals its series and measures its episodes; every other
+/// library measures the item types its Latest shelf lists.
+pub(crate) fn library_counts(
+    conn: &Connection,
+    view_id: &str,
+    collection_type: &str,
+) -> LibraryCounts {
+    let episodes = collection_type == "tvshows";
+    let item_types: &[&str] = if episodes {
+        &["Episode"]
+    } else {
+        crate::item_types_for_collection(collection_type)
+    };
+    if item_types.is_empty() {
+        return LibraryCounts::default();
+    }
+    or_logged(
+        (|| {
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&view_id];
+            if !episodes {
+                params.extend(item_types.iter().map(|t| t as &dyn rusqlite::ToSql));
+            }
+            let (count, watched, in_progress): (i64, i64, i64) = conn
+                .prepare_cached(&library_stats_sql(item_types.len(), episodes))?
+                .query_row(params.as_slice(), |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+            let total = if episodes {
+                conn.prepare_cached(
+                    "SELECT COUNT(*) FROM items WHERE library_id = ?1 \
+                     AND item_type = 'Series' AND is_virtual = 0",
+                )?
+                .query_row([view_id], |row| row.get(0))?
+            } else {
+                count
+            };
+            Ok(LibraryCounts {
+                total: crate::count_u32(total),
+                watchable: crate::count_u32(count),
+                watched: crate::count_u32(watched),
+                in_progress: crate::count_u32(in_progress),
+            })
+        })(),
+        "library_counts",
+    )
+}
+
+const COLLECTION_NAMES_SQL: &str = "SELECT COALESCE(name, '') FROM items \
+     WHERE library_id = ?1 AND item_type = 'BoxSet' ORDER BY sort_name COLLATE NOCASE, id LIMIT ?2";
+
+pub(crate) fn collection_names(conn: &Connection, view_id: &str, limit: u32) -> Vec<String> {
+    read_rows(
+        conn,
+        COLLECTION_NAMES_SQL,
+        params![view_id, limit],
+        "collection_names",
+        |row| row.get(0),
+    )
+}
+
+/// docs/32 §1.8: the one predicate for a series Shuffle may pick (alias `s`): outside every
+/// hidden library, with at least one non-virtual episode.
+fn pickable_series_sql(hidden: usize) -> String {
+    format!(
+        "s.item_type = 'Series'{} AND EXISTS (SELECT 1 FROM items e WHERE e.series_id = s.id \
+         AND e.item_type = 'Episode' AND e.is_virtual = 0)",
+        not_hidden_sql("s.library_id", hidden)
+    )
+}
+
+/// `FROM ... WHERE` over the pickable series of every `kind` source; `CROSS JOIN` keeps the
+/// membership table outer, so `items` is only read by primary key, and a BoxSet `c` in a hidden
+/// library holds none. Binds [`sets_params`].
+fn sets_from(kind: ShuffleKind, hidden: usize) -> String {
+    let (tables, narrow) = match kind {
+        ShuffleKind::Favorites => ("items s", " AND s.is_favorite = 1".to_string()),
+        ShuffleKind::Collection => (
+            "collection_members cm CROSS JOIN items c ON c.id = cm.collection_id \
+             CROSS JOIN items s ON s.id = cm.item_id",
+            not_hidden_sql("c.library_id", hidden),
+        ),
+        ShuffleKind::Genre => (
+            "item_genres g CROSS JOIN items s ON s.id = g.item_id",
+            String::new(),
+        ),
+        ShuffleKind::Series => ("items s", String::new()),
+    };
+    format!(
+        "FROM {tables} WHERE {}{narrow}",
+        pickable_series_sql(hidden)
+    )
+}
+
+/// [`sets_from`]'s bound values: the hidden libraries, again for a collection's BoxSet.
+fn sets_params(kind: ShuffleKind, hidden: &[String]) -> Vec<&dyn rusqlite::ToSql> {
+    let mut params = binds(hidden);
+    if kind == ShuffleKind::Collection {
+        params.extend(binds(hidden));
+    }
+    params
+}
+
+/// A kind's `(id, name)` columns in [`sets_from`]; `None` for favourites, which is one source.
+fn set_columns(kind: ShuffleKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        ShuffleKind::Favorites => None,
+        ShuffleKind::Collection => Some(("cm.collection_id", "c.name")),
+        ShuffleKind::Genre => Some(("g.genre", "g.genre")),
+        ShuffleKind::Series => Some(("s.id", "s.name")),
+    }
+}
+
+/// [`sets_from`] narrowed to `source`, with its bound values.
+fn one_set<'a>(
+    source: &'a ShuffleSourceRef,
+    hidden: &'a [String],
+) -> (String, Vec<&'a dyn rusqlite::ToSql>) {
+    let mut from = sets_from(source.kind, hidden.len());
+    let mut params = sets_params(source.kind, hidden);
+    if let Some((id, _)) = set_columns(source.kind) {
+        from.push_str(&format!(" AND {id} = ?"));
+        params.push(&source.id);
+    }
+    (from, params)
+}
+
+/// [`series_sets`]' listing of every `kind` source by name, with its pickable series count;
+/// `None` for favourites.
+fn sets_sql(kind: ShuffleKind, hidden: usize) -> Option<String> {
+    let (id, name) = set_columns(kind)?;
+    Some(format!(
+        "SELECT {id}, COALESCE({name}, ''), COUNT(*) {} GROUP BY {id}, {name} \
+         ORDER BY {name} COLLATE NOCASE, {id}",
+        sets_from(kind, hidden)
+    ))
+}
+
+pub(crate) fn series_in_set(
+    conn: &Connection,
+    source: &ShuffleSourceRef,
+    hidden: &[String],
+) -> Vec<String> {
+    let (from, params) = one_set(source, hidden);
+    read_rows(
+        conn,
+        &format!("SELECT s.id {from} ORDER BY s.id"),
+        params.as_slice(),
+        "series_in_set",
+        |row| row.get(0),
+    )
+}
+
+/// `source`'s verbatim name: empty for favourites, the genre itself, or the BoxSet's name;
+/// `None` when the BoxSet is not in the mirror, and for one series, which is never listed.
+fn set_name(conn: &Connection, source: &ShuffleSourceRef) -> Option<String> {
+    match source.kind {
+        ShuffleKind::Favorites => Some(String::new()),
+        ShuffleKind::Genre => Some(source.id.clone()),
+        ShuffleKind::Series => None,
+        ShuffleKind::Collection => conn
+            .query_row(
+                "SELECT COALESCE(name, '') FROM items WHERE id = ?1",
+                [&source.id],
+                |row| row.get(0),
+            )
+            .ok(),
+    }
+}
+
+/// `source` as [`series_sets`] would list it; `None` when it would not.
+pub(crate) fn series_set(
+    conn: &Connection,
+    source: &ShuffleSourceRef,
+    hidden: &[String],
+) -> Option<ShuffleSource> {
+    let name = set_name(conn, source)?;
+    let (from, params) = one_set(source, hidden);
+    let count: i64 = read_value(
+        conn,
+        &format!("SELECT COUNT(*) {from}"),
+        params.as_slice(),
+        "series_set",
+    );
+    (count > 0).then(|| ShuffleSource {
+        source: source.clone(),
+        name,
+        series_count: crate::count_u32(count),
+    })
+}
+
+/// docs/32 §1.8: `source`'s name while [`series_sets`] would list it, from one existence probe
+/// rather than [`series_set`]'s count, since the saved source shows only its name.
+pub(crate) fn listed_set_name(
+    conn: &Connection,
+    source: &ShuffleSourceRef,
+    hidden: &[String],
+) -> Option<String> {
+    let name = set_name(conn, source)?;
+    let (from, params) = one_set(source, hidden);
+    let sql = format!("SELECT EXISTS(SELECT 1 {from})");
+    read_value::<bool>(conn, &sql, params.as_slice(), "listed_set_name").then_some(name)
+}
+
+/// docs/32 §1.8: the chooser's kinds, in listing order.
+const SET_KINDS: [ShuffleKind; 3] = [
+    ShuffleKind::Favorites,
+    ShuffleKind::Collection,
+    ShuffleKind::Genre,
+];
+
+pub(crate) fn series_sets(conn: &Connection, hidden: &[String]) -> Vec<ShuffleSource> {
+    let favorites = ShuffleSourceRef {
+        kind: ShuffleKind::Favorites,
+        id: String::new(),
+    };
+    let mut sets: Vec<ShuffleSource> = series_set(conn, &favorites, hidden).into_iter().collect();
+    for kind in [ShuffleKind::Collection, ShuffleKind::Genre] {
+        let Some(sql) = sets_sql(kind, hidden.len()) else {
+            continue;
+        };
+        sets.extend(read_rows::<_, Vec<_>>(
+            conn,
+            &sql,
+            sets_params(kind, hidden).as_slice(),
+            "series_sets",
+            |row| {
+                Ok(ShuffleSource {
+                    source: ShuffleSourceRef {
+                        kind,
+                        id: row.get(0)?,
+                    },
+                    name: row.get(1)?,
+                    series_count: crate::count_u32(row.get::<_, i64>(2)?),
+                })
+            },
+        ));
+    }
+    sets
+}
+
+/// Whether [`series_sets`] would list anything; stops at the first kind that finds one.
+pub(crate) fn has_series_sets(conn: &Connection, hidden: &[String]) -> bool {
+    SET_KINDS.into_iter().any(|kind| {
+        read_value(
+            conn,
+            &format!("SELECT EXISTS(SELECT 1 {})", sets_from(kind, hidden.len())),
+            sets_params(kind, hidden).as_slice(),
+            "has_series_sets",
+        )
+    })
+}
+
+const PLAYABLE_EPISODES_SQL: &str = "SELECT id FROM items WHERE series_id = ?1 \
+     AND item_type = 'Episode' AND is_virtual = 0 ORDER BY parent_index_number, index_number, id";
+
+pub(crate) fn playable_episode_ids(conn: &Connection, series_id: &str) -> Vec<String> {
+    read_rows(
+        conn,
+        PLAYABLE_EPISODES_SQL,
+        [series_id],
+        "playable_episode_ids",
+        |row| row.get(0),
+    )
+}
+
 /// Overlays the mirror's authoritative watch-state columns onto the parsed blob's
 /// `user_data`, creating one if the blob had none. `key` has no local equivalent and is left
 /// empty; nothing reads it.
@@ -1175,11 +1878,7 @@ fn overlay_local_user_data(
     unplayed_count: Option<i32>,
     last_played_date: Option<String>,
 ) {
-    let last_played_date = last_played_date.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|d| d.with_timezone(&chrono::Utc))
-    });
+    let last_played_date = last_played_date.as_deref().and_then(crate::parse_rfc3339);
     let user_data = dto.user_data.get_or_insert_default();
     user_data.played = Some(played);
     user_data.playback_position_ticks = Some(position_ticks);
@@ -1892,13 +2591,12 @@ mod tests {
         e
     }
 
-    fn find_counts<'a>(
-        counts: &'a [(String, i64, i64)],
-        season_id: &str,
-    ) -> &'a (String, i64, i64) {
+    /// `(total, non_virtual)` of `season_id`'s counts row.
+    fn find_counts(counts: &[SeasonEpisodeCounts], season_id: &str) -> (i64, i64) {
         counts
             .iter()
-            .find(|(id, _, _)| id == season_id)
+            .find(|c| c.season_id == season_id)
+            .map(|c| (c.total, c.non_virtual))
             .unwrap_or_else(|| panic!("no counts row for season {season_id}, got {counts:?}"))
     }
 
@@ -1919,7 +2617,7 @@ mod tests {
         .expect("insert episode");
 
         let counts = season_episode_counts(&conn, &series).expect("query");
-        assert_eq!(find_counts(&counts, &season), &(season.clone(), 1, 1));
+        assert_eq!(find_counts(&counts, &season), (1, 1));
     }
 
     /// A fully-unaired season (every episode virtual) must report `non_virtual_episodes ==
@@ -1943,7 +2641,7 @@ mod tests {
         .expect("insert episodes");
 
         let counts = season_episode_counts(&conn, &series).expect("query");
-        assert_eq!(find_counts(&counts, &season), &(season.clone(), 2, 0));
+        assert_eq!(find_counts(&counts, &season), (2, 0));
     }
 
     /// A season with no episode rows synced yet must report `(0, 0)`, the caller's fail-open
@@ -1959,7 +2657,7 @@ mod tests {
         apply_upsert_items(&mut conn, &[season_dto]).expect("insert season");
 
         let counts = season_episode_counts(&conn, &series).expect("query");
-        assert_eq!(find_counts(&counts, &season), &(season.clone(), 0, 0));
+        assert_eq!(find_counts(&counts, &season), (0, 0));
     }
 
     /// Two seasons of the same series must have fully disjoint counts.
@@ -1986,8 +2684,8 @@ mod tests {
         .expect("insert episodes");
 
         let counts = season_episode_counts(&conn, &series).expect("query");
-        assert_eq!(find_counts(&counts, &season1), &(season1.clone(), 1, 1));
-        assert_eq!(find_counts(&counts, &season2), &(season2.clone(), 1, 0));
+        assert_eq!(find_counts(&counts, &season1), (1, 1));
+        assert_eq!(find_counts(&counts, &season2), (1, 0));
     }
 
     /// Neither of the season-count statements degrades to a full `items` scan.
@@ -3113,6 +3811,7 @@ mod tests {
             decade: None,
             status: StatusFilter::Any,
             item_type: None,
+            max_remaining_ticks: None,
         }
     }
 
@@ -3240,8 +3939,16 @@ mod tests {
         let (_dir, conn) = open_test_db();
         favorites_fixture(&conn);
 
-        let all = library_grid_checked(&conn, FAVORITES_VIEW_ID, name_sort(), &no_filters(), 0, 10)
-            .expect("grid");
+        let all = library_grid_checked(
+            &conn,
+            FAVORITES_VIEW_ID,
+            &[],
+            name_sort(),
+            &no_filters(),
+            0,
+            10,
+        )
+        .expect("grid");
         assert_eq!(names(&all), vec!["Alpha", "Beta", "Delta", "Gamma"]);
 
         let movies = GridFilters {
@@ -3249,11 +3956,11 @@ mod tests {
             ..no_filters()
         };
         let only_movies =
-            library_grid_checked(&conn, FAVORITES_VIEW_ID, name_sort(), &movies, 0, 10)
+            library_grid_checked(&conn, FAVORITES_VIEW_ID, &[], name_sort(), &movies, 0, 10)
                 .expect("grid");
         assert_eq!(names(&only_movies), vec!["Alpha"]);
         assert_eq!(
-            library_grid_counts_checked(&conn, FAVORITES_VIEW_ID, &movies).expect("counts"),
+            library_grid_counts_checked(&conn, FAVORITES_VIEW_ID, &[], &movies).expect("counts"),
             GridCounts {
                 filtered: 1,
                 total: 4
@@ -3264,7 +3971,7 @@ mod tests {
             vec!["Movie", "Series", "Episode", "BoxSet"]
         );
         let groups =
-            library_grid_groups_checked(&conn, FAVORITES_VIEW_ID, name_sort(), &no_filters())
+            library_grid_groups_checked(&conn, FAVORITES_VIEW_ID, &[], name_sort(), &no_filters())
                 .expect("groups");
         assert_eq!(groups.iter().map(|g| g.count).sum::<u64>(), 4);
     }
@@ -3292,7 +3999,7 @@ mod tests {
         let (_dir, conn) = open_test_db();
         let plan = explain(
             &conn,
-            &format!("SELECT id {}", grid_scope(FAVORITES_VIEW_ID, None)),
+            &format!("SELECT id {}", grid_scope(&FAVORITES_VIEW_ID, &[], None).0),
             &[],
         );
         assert_no_items_scan(&plan);
@@ -3923,18 +4630,18 @@ mod tests {
         let no_such_view = uuid_n(9);
 
         assert_eq!(
-            library_grid_checked(&conn, &no_such_view, name_sort(), &no_filters(), 0, 20),
+            library_grid_checked(&conn, &no_such_view, &[], name_sort(), &no_filters(), 0, 20),
             Ok(Vec::new())
         );
         assert_eq!(
-            library_grid_counts_checked(&conn, &no_such_view, &no_filters()),
+            library_grid_counts_checked(&conn, &no_such_view, &[], &no_filters()),
             Ok(GridCounts {
                 filtered: 0,
                 total: 0
             })
         );
         assert_eq!(
-            library_grid_groups_checked(&conn, &no_such_view, name_sort(), &no_filters()),
+            library_grid_groups_checked(&conn, &no_such_view, &[], name_sort(), &no_filters()),
             Ok(Vec::new())
         );
     }
@@ -4183,7 +4890,7 @@ mod tests {
         c.genres = vec!["Drama".to_string()]; // same genre string, another item
         apply_upsert_items(&mut conn, &[a, b, c]).expect("insert");
 
-        let genres = library_genres(&conn, &parent);
+        let genres = library_genres(&conn, &parent, &[]);
         assert_eq!(
             genres,
             vec![
@@ -4197,6 +4904,1528 @@ mod tests {
     #[test]
     fn library_genres_is_empty_for_a_library_with_no_genres_synced() {
         let (_dir, conn) = open_test_db();
-        assert!(library_genres(&conn, &uuid_n(1)).is_empty());
+        assert!(library_genres(&conn, &uuid_n(1), &[]).is_empty());
+    }
+
+    // ---- QuickView (docs/32 §3) ----------------------------------------
+
+    /// One synthetic `items` row; unset columns take the schema's defaults.
+    #[derive(Default)]
+    struct Seed<'a> {
+        id: &'a str,
+        item_type: &'a str,
+        series_id: Option<&'a str>,
+        library_id: Option<&'a str>,
+        season: Option<i32>,
+        index: Option<i32>,
+        runtime_min: Option<i64>,
+        position_min: i64,
+        played: bool,
+        last_played: Option<&'a str>,
+        is_virtual: bool,
+        is_favorite: bool,
+        date_created: Option<&'a str>,
+        play_count: i64,
+    }
+
+    fn seed(conn: &Connection, rows: &[Seed<'_>]) {
+        for r in rows {
+            conn.execute(
+                "INSERT INTO items (id, item_type, name, sort_name, series_id, series_name, \
+                 library_id, parent_index_number, index_number, runtime_ticks, \
+                 playback_position_ticks, played, last_played_date, is_virtual, is_favorite, \
+                 date_created, play_count, dto, updated_at) \
+                 VALUES (?1, ?2, ?1, ?1, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+                 '{}', 0)",
+                params![
+                    r.id,
+                    r.item_type,
+                    r.series_id,
+                    r.library_id,
+                    r.season,
+                    r.index,
+                    r.runtime_min.map(|m| m * MIN),
+                    r.position_min * MIN,
+                    r.played,
+                    r.last_played,
+                    r.is_virtual,
+                    r.is_favorite,
+                    r.date_created,
+                    r.play_count,
+                ],
+            )
+            .expect("insert");
+        }
+    }
+
+    fn quickview_db() -> (tempfile::TempDir, Connection) {
+        let (dir, conn) = open_test_db();
+        crate::schema::IndexGroup::QuickView
+            .build(&conn)
+            .expect("build");
+        (dir, conn)
+    }
+
+    /// Fails on a full scan of `items` under any alias the QuickView statements give it.
+    fn assert_items_never_scanned(what: &str, plan: &[String]) {
+        for line in plan {
+            let mut words = line.split_whitespace();
+            let scanned = words.next() == Some("SCAN")
+                && matches!(words.next(), Some("items" | "s" | "e" | "c"));
+            assert!(!scanned, "{what}: full scan of items: {line:?} in {plan:?}");
+        }
+    }
+
+    /// Whether a plan sorts its rows (a temp B-tree for the ORDER BY, not the card columns'
+    /// artist `group_concat`).
+    fn sorts_rows(plan: &[String]) -> bool {
+        plan.iter()
+            .any(|l| l.contains("TEMP B-TREE FOR") && !l.contains("group_concat"))
+    }
+
+    /// One `views` row per `(id, collection_type)`.
+    fn seed_views(conn: &Connection, views: &[(&str, &str)]) {
+        for (id, collection_type) in views {
+            conn.execute(
+                "INSERT INTO views (id, name, collection_type, sort_index) VALUES (?1, ?1, ?2, 0)",
+                [id, collection_type],
+            )
+            .expect("seeds a view");
+        }
+    }
+
+    fn set_of(kind: ShuffleKind, id: &str) -> ShuffleSourceRef {
+        ShuffleSourceRef {
+            kind,
+            id: id.to_string(),
+        }
+    }
+
+    #[test]
+    fn quickview_statements_never_scan_items() {
+        let (_dir, conn) = quickview_db();
+        let id = String::from("x");
+        let n = 10u32;
+        let hidden = String::from("hidden");
+        let cases: Vec<(&str, String, Vec<&dyn rusqlite::ToSql>)> = vec![
+            ("series_facts", series_facts_sql(2), vec![&id, &id]),
+            (
+                "watched_episodes",
+                watched_episodes_sql(CARD_COLUMNS),
+                vec![],
+            ),
+            (
+                "season_states",
+                SEASON_STATES_SQL.to_string(),
+                vec![&id, &n],
+            ),
+            (
+                "series_in_progress",
+                SERIES_IN_PROGRESS_SQL.to_string(),
+                vec![&id],
+            ),
+            ("new_movies", new_items_sql(NewKind::Movies), vec![&id, &n]),
+            ("new_shows", new_items_sql(NewKind::Shows), vec![&id, &n]),
+            (
+                "new_libraries",
+                new_libraries_sql(NewKind::Shows, 1),
+                vec![&hidden],
+            ),
+            ("library_episodes", library_stats_sql(1, true), vec![&id]),
+            (
+                "library_movies",
+                library_stats_sql(1, false),
+                vec![&id, &id],
+            ),
+            (
+                "collection_names",
+                COLLECTION_NAMES_SQL.to_string(),
+                vec![&id, &n],
+            ),
+            (
+                "playable_episodes",
+                PLAYABLE_EPISODES_SQL.to_string(),
+                vec![&id],
+            ),
+        ];
+        for (what, sql, params) in &cases {
+            assert_items_never_scanned(what, &explain(&conn, sql, params));
+        }
+        let hidden = [hidden];
+        for list in QuickList::all() {
+            let view = list.view_id();
+            let (scope, params) = grid_scope(&view, &hidden, None);
+            for sql in [
+                format!("SELECT COUNT(*) {scope}"),
+                format!(
+                    "SELECT {CARD_COLUMNS} {scope} ORDER BY {} LIMIT 10",
+                    grid_sort_order(GridSort {
+                        field: GridSortField::DateAdded,
+                        descending: true
+                    })
+                ),
+            ] {
+                assert_items_never_scanned(list.view_id(), &explain(&conn, &sql, &params));
+            }
+        }
+        for kind in SET_KINDS {
+            let params = sets_params(kind, &hidden);
+            let probe = format!("SELECT EXISTS(SELECT 1 {})", sets_from(kind, 1));
+            assert_items_never_scanned("has_series_sets", &explain(&conn, &probe, &params));
+            if let Some(listing) = sets_sql(kind, 1) {
+                assert_items_never_scanned("series_sets", &explain(&conn, &listing, &params));
+            }
+        }
+        for set in [
+            set_of(ShuffleKind::Favorites, ""),
+            set_of(ShuffleKind::Collection, &id),
+            set_of(ShuffleKind::Genre, &id),
+            set_of(ShuffleKind::Series, &id),
+        ] {
+            let (from, params) = one_set(&set, &hidden);
+            let sql = format!("SELECT s.id {from} ORDER BY s.id");
+            assert_items_never_scanned("series_in_set", &explain(&conn, &sql, &params));
+            let probe = format!("SELECT EXISTS(SELECT 1 {from})");
+            assert_items_never_scanned("listed_set_name", &explain(&conn, &probe, &params));
+        }
+    }
+
+    /// The two QuickView indexes do the work they exist for: the caught-up walk needs no sort
+    /// and a band count reads the index alone.
+    #[test]
+    fn quickview_indexes_serve_the_walk_and_the_band_counts() {
+        let (_dir, conn) = quickview_db();
+        let walk = explain(&conn, &watched_episodes_sql(CARD_COLUMNS), &[]);
+        assert!(
+            walk.iter().any(|l| l.contains("idx_items_recent_watched")),
+            "{walk:?}"
+        );
+        assert!(!sorts_rows(&walk), "{walk:?}");
+        let band = explain(
+            &conn,
+            &format!(
+                "SELECT COUNT(*) FROM items WHERE {}",
+                quick_list_where(
+                    QuickList::Band {
+                        band: RuntimeBand::Under30
+                    },
+                    0
+                )
+            ),
+            &[],
+        );
+        assert!(
+            band.iter()
+                .any(|l| l.contains("COVERING INDEX idx_items_unwatched_band")),
+            "{band:?}"
+        );
+        let id = String::from("v");
+        let shows = explain(&conn, &library_stats_sql(1, true), &[&id]);
+        assert!(
+            shows
+                .iter()
+                .any(|l| l.contains("COVERING INDEX idx_items_latest_series_watched")),
+            "{shows:?}"
+        );
+    }
+
+    #[test]
+    fn season_episode_counts_count_watched_episodes_by_the_grace_rules() {
+        let (_dir, conn) = open_test_db();
+        conn.execute(
+            "INSERT INTO items (id, item_type, series_id, index_number, dto, updated_at) \
+             VALUES ('season', 'Season', 'show', 1, '{}', 0)",
+            [],
+        )
+        .expect("season");
+        let ep = |id, played, position_min, is_virtual| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some("show"),
+            season: Some(1),
+            runtime_min: Some(40),
+            played,
+            position_min,
+            is_virtual,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                ep("played", true, 0, false),
+                ep("in-the-credits", false, 39, false),
+                ep("halfway", false, 20, false),
+                ep("fresh", false, 0, false),
+                ep("virtual-played", true, 0, true),
+            ],
+        );
+        let counts = season_episode_counts(&conn, "show").expect("counts");
+        assert_eq!(
+            counts,
+            vec![SeasonEpisodeCounts {
+                season_id: "season".to_string(),
+                index_number: Some(1),
+                total: 5,
+                non_virtual: 4,
+                watched: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn series_facts_read_status_and_the_newest_episode_play() {
+        let (_dir, conn) = open_test_db();
+        seed(
+            &conn,
+            &[
+                Seed {
+                    id: "show",
+                    item_type: "Series",
+                    ..Seed::default()
+                },
+                Seed {
+                    id: "old",
+                    item_type: "Episode",
+                    series_id: Some("show"),
+                    last_played: Some("2026-01-01T00:00:00Z"),
+                    ..Seed::default()
+                },
+                Seed {
+                    id: "new",
+                    item_type: "Episode",
+                    series_id: Some("show"),
+                    last_played: Some("2026-03-01T00:00:00Z"),
+                    ..Seed::default()
+                },
+            ],
+        );
+        conn.execute(
+            "UPDATE items SET series_status = 'Ended' WHERE id = 'show'",
+            [],
+        )
+        .expect("status");
+        let facts = series_facts(&conn, &["show".to_string(), "unknown".to_string()]);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(
+            facts["show"],
+            SeriesFacts {
+                status: Some("Ended".to_string()),
+                last_played_date: Some("2026-03-01T00:00:00Z".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn caught_up_series_lists_each_series_once_newest_first_inside_the_window() {
+        let (_dir, conn) = quickview_db();
+        let ep = |id, series, last_played| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series),
+            played: true,
+            last_played: Some(last_played),
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                ep("a1", "show-a", "2026-11-20T10:00:00Z"),
+                ep("b1", "show-b", "2026-11-22T10:00:00Z"),
+                Seed {
+                    library_id: Some("shows"),
+                    ..ep("a2", "show-a", "2026-11-23T10:00:00Z")
+                },
+                ep("c1", "show-c", "2026-10-01T10:00:00Z"),
+                ep("bad", "show-d", "not a date"),
+            ],
+        );
+        let cutoff = crate::parse_rfc3339("2026-11-01T00:00:00Z").expect("date");
+        let ids: Vec<String> = caught_up_series(&conn, cutoff, |_| true, usize::MAX)
+            .into_iter()
+            .map(|s| s.series_id)
+            .collect();
+        assert_eq!(ids, ["show-a", "show-b"]);
+        assert_eq!(
+            caught_up_series(&conn, cutoff, |_| true, 1),
+            [PlayedSeries {
+                series_id: "show-a".to_string(),
+                series_name: Some("show-a".to_string()),
+                library_id: Some("shows".to_string()),
+            }],
+            "a series as its newest watched episode names it"
+        );
+    }
+
+    /// docs/32 §1.2: the walk skips what `keep` rejects and series with an episode in progress,
+    /// and ends once `limit` series qualify.
+    #[test]
+    fn caught_up_series_skip_rejected_and_in_progress_series_and_stop_at_the_limit() {
+        let (_dir, conn) = quickview_db();
+        let ep = |id, series, day: &'static str| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series),
+            runtime_min: Some(40),
+            played: true,
+            last_played: Some(day),
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                ep("a1", "a", "2026-11-23T10:00:00Z"),
+                ep("n1", "next", "2026-11-22T10:00:00Z"),
+                ep("b1", "busy", "2026-11-21T10:00:00Z"),
+                Seed {
+                    position_min: 20,
+                    played: false,
+                    last_played: None,
+                    ..ep("b2", "busy", "2026-11-21T10:00:00Z")
+                },
+                ep("c1", "c", "2026-11-20T10:00:00Z"),
+                ep("d1", "d", "2026-11-19T10:00:00Z"),
+                ep("e1", "e", "2026-11-18T10:00:00Z"),
+            ],
+        );
+        let cutoff = crate::parse_rfc3339("2026-11-01T00:00:00Z").expect("date");
+        let mut kept = Vec::new();
+        let ids: Vec<String> = caught_up_series(
+            &conn,
+            cutoff,
+            |s| {
+                kept.push(s.series_id.clone());
+                s.series_id != "next"
+            },
+            3,
+        )
+        .into_iter()
+        .map(|s| s.series_id)
+        .collect();
+        assert_eq!(ids, ["a", "c", "d"]);
+        assert!(
+            !kept.contains(&"e".to_string()),
+            "walked past the limit: {kept:?}"
+        );
+    }
+
+    /// docs/32 §1.2: caught up needs a watched episode; a start stopped inside the start grace
+    /// stamps `last_played_date` but watches nothing.
+    #[test]
+    fn a_start_stopped_inside_the_start_grace_is_not_a_caught_up_watch() {
+        let (_dir, conn) = quickview_db();
+        let ep = |id, series, position_min, played| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series),
+            runtime_min: Some(40),
+            position_min,
+            played,
+            last_played: Some("2026-11-20T10:00:00Z"),
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                ep("barely", "show-barely", 1, false),
+                ep("credits", "show-credits", 39, false),
+                ep("marked", "show-marked", 0, true),
+            ],
+        );
+        let cutoff = crate::parse_rfc3339("2026-11-01T00:00:00Z").expect("date");
+        let mut ids: Vec<String> = caught_up_series(&conn, cutoff, |_| true, usize::MAX)
+            .into_iter()
+            .map(|s| s.series_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["show-credits", "show-marked"]);
+    }
+
+    #[test]
+    fn series_in_progress_follows_the_grace_windows() {
+        let (_dir, conn) = open_test_db();
+        let ep = |id, series, position_min| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series),
+            runtime_min: Some(40),
+            position_min,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                ep("a", "barely", 1),
+                ep("b", "halfway", 20),
+                ep("c", "credits", 39),
+            ],
+        );
+        assert!(!series_in_progress(&conn, "barely"));
+        assert!(series_in_progress(&conn, "halfway"));
+        assert!(!series_in_progress(&conn, "credits"));
+    }
+
+    #[test]
+    fn new_items_list_not_started_movies_and_untouched_shows_newest_first() {
+        let (_dir, conn) = open_test_db();
+        let movie = |id, date, position_min, played, is_virtual, library| Seed {
+            id,
+            item_type: "Movie",
+            library_id: Some(library),
+            runtime_min: Some(100),
+            date_created: Some(date),
+            position_min,
+            played,
+            is_virtual,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                movie("m-old", "2026-01-01T00:00:00Z", 0, false, false, "movies"),
+                movie("m-new", "2026-03-01T00:00:00Z", 0, false, false, "movies"),
+                movie(
+                    "m-barely",
+                    "2026-02-01T00:00:00Z",
+                    1,
+                    false,
+                    false,
+                    "movies",
+                ),
+                movie(
+                    "m-started",
+                    "2026-04-01T00:00:00Z",
+                    30,
+                    false,
+                    false,
+                    "movies",
+                ),
+                movie("m-played", "2026-05-01T00:00:00Z", 0, true, false, "movies"),
+                movie(
+                    "m-virtual",
+                    "2026-06-01T00:00:00Z",
+                    0,
+                    false,
+                    true,
+                    "movies",
+                ),
+                movie("m-other", "2026-07-01T00:00:00Z", 0, false, false, "other"),
+            ],
+        );
+        seed_views(
+            &conn,
+            &[
+                ("movies", "movies"),
+                ("other", "homevideos"),
+                ("shows", "tvshows"),
+            ],
+        );
+        let ids = |rows: Vec<CardRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(new_items(&conn, NewKind::Movies, &[], 10)),
+            ["m-new", "m-barely", "m-old"]
+        );
+        assert_eq!(ids(new_items(&conn, NewKind::Movies, &[], 1)), ["m-new"]);
+
+        let show = |id, date| Seed {
+            id,
+            item_type: "Series",
+            library_id: Some("shows"),
+            date_created: Some(date),
+            ..Seed::default()
+        };
+        let ep = |id, series, position_min, played| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series),
+            library_id: Some("shows"),
+            runtime_min: Some(40),
+            position_min,
+            played,
+            last_played: (played || position_min > 0).then_some("2026-11-01T00:00:00Z"),
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                show("s-untouched", "2026-01-01T00:00:00Z"),
+                show("s-part-played", "2026-02-01T00:00:00Z"),
+                show("s-played", "2026-03-01T00:00:00Z"),
+                show("s-barely", "2026-04-01T00:00:00Z"),
+                ep("e1", "s-untouched", 0, false),
+                ep("e2", "s-part-played", 20, false),
+                ep("e3", "s-part-played", 0, false),
+                ep("e4", "s-played", 0, true),
+                ep("e5", "s-barely", 1, false),
+            ],
+        );
+        assert_eq!(
+            ids(new_items(&conn, NewKind::Shows, &[], 10)),
+            ["s-barely", "s-untouched"]
+        );
+        assert!(new_items(&conn, NewKind::Shows, &["shows".to_string()], 10).is_empty());
+    }
+
+    /// docs/32 §1.6: a played or part-played episode makes its show not new even when the
+    /// server sent no `LastPlayedDate` for it.
+    #[test]
+    fn a_show_with_a_played_or_started_episode_without_a_play_date_is_not_new() {
+        let (_dir, conn) = open_test_db();
+        let show = |id, date| Seed {
+            id,
+            item_type: "Series",
+            library_id: Some("shows"),
+            date_created: Some(date),
+            ..Seed::default()
+        };
+        let ep = |id, series, position_min, played| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series),
+            library_id: Some("shows"),
+            runtime_min: Some(40),
+            position_min,
+            played,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                show("s-untouched", "2026-01-01T00:00:00Z"),
+                show("s-played", "2026-02-01T00:00:00Z"),
+                show("s-started", "2026-03-01T00:00:00Z"),
+                ep("e1", "s-untouched", 0, false),
+                ep("e2", "s-played", 0, true),
+                ep("e3", "s-started", 20, false),
+            ],
+        );
+        seed_views(&conn, &[("shows", "tvshows")]);
+        let ids: Vec<String> = new_items(&conn, NewKind::Shows, &[], 10)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, ["s-untouched"]);
+    }
+
+    /// docs/32 §1.6/§1.9: each library's newest-first walk is index-ordered (no sort), and the
+    /// merged pages keep `date_created DESC, id` across libraries.
+    #[test]
+    fn new_items_walk_each_library_in_index_order_and_merge_newest_first() {
+        let (_dir, conn) = open_test_db();
+        let id = String::from("x");
+        let n = 10u32;
+        for kind in [NewKind::Movies, NewKind::Shows] {
+            let plan = explain(&conn, &new_items_sql(kind), &[&id, &n]);
+            assert!(!sorts_rows(&plan), "{kind:?}: {plan:?}");
+        }
+        let movie = |id, library, date| Seed {
+            id,
+            item_type: "Movie",
+            library_id: Some(library),
+            date_created: Some(date),
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                movie("a-1", "a", "2026-01-01T00:00:00Z"),
+                movie("b-2", "b", "2026-02-01T00:00:00Z"),
+                movie("a-3", "a", "2026-03-01T00:00:00Z"),
+                movie("b-4", "b", "2026-04-01T00:00:00Z"),
+                movie("b-4-twin", "a", "2026-04-01T00:00:00Z"),
+            ],
+        );
+        seed_views(&conn, &[("a", "movies"), ("b", "movies")]);
+        let page = |limit| -> Vec<String> {
+            new_items(&conn, NewKind::Movies, &[], limit)
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(page(10), ["b-4", "b-4-twin", "a-3", "b-2", "a-1"]);
+        assert_eq!(page(2), ["b-4", "b-4-twin"]);
+    }
+
+    /// docs/32 §1.9: the All movies pseudo-view pages through equal dates in the grid's total
+    /// order, so a tie at the page edge is neither repeated nor skipped.
+    #[test]
+    fn the_all_movies_list_pages_through_equal_dates_without_a_repeat_or_a_gap() {
+        let (_dir, conn) = open_test_db();
+        let ids: Vec<String> = (1..=65).rev().map(|i| format!("item-{i:03}")).collect();
+        let rows: Vec<Seed> = ids
+            .iter()
+            .map(|id| Seed {
+                id,
+                item_type: "Movie",
+                library_id: Some("a"),
+                date_created: Some("2026-05-01T00:00:00Z"),
+                ..Seed::default()
+            })
+            .collect();
+        seed(&conn, &rows);
+        seed_views(&conn, &[("a", "movies")]);
+        let view = QuickList::All {
+            kind: NewKind::Movies,
+        }
+        .view_id();
+        let sort = GridSort {
+            field: GridSortField::DateAdded,
+            descending: true,
+        };
+        let page = |offset| {
+            library_grid_checked(&conn, view, &[], sort, &no_filters(), offset, 64).expect("page")
+        };
+        let mut seen: Vec<String> = page(0).into_iter().chain(page(64)).map(|r| r.id).collect();
+        assert_eq!(seen.len(), 65);
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 65);
+    }
+
+    /// docs/32 §1.9: All movies / All shows hold every non-virtual movie or series (any watch
+    /// state, never episodes) of the visible libraries of their collection type; a hidden
+    /// library is left out of the list and of its counts.
+    #[test]
+    fn the_all_lists_hold_their_population_outside_hidden_libraries() {
+        let (_dir, conn) = quickview_db();
+        let item = |id, item_type, library, date, position_min| Seed {
+            id,
+            item_type,
+            library_id: Some(library),
+            runtime_min: Some(100),
+            date_created: Some(date),
+            position_min,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                item("m-a", "Movie", "films", "2026-01-01T00:00:00Z", 0),
+                item("m-kids", "Movie", "kids", "2026-02-01T00:00:00Z", 0),
+                item("m-started", "Movie", "films", "2026-03-01T00:00:00Z", 30),
+                item("m-home", "Movie", "home", "2026-04-01T00:00:00Z", 0),
+                Seed {
+                    played: true,
+                    ..item("m-played", "Movie", "films", "2026-05-01T00:00:00Z", 0)
+                },
+                Seed {
+                    is_virtual: true,
+                    ..item("m-virtual", "Movie", "films", "2026-06-01T00:00:00Z", 0)
+                },
+                item("s-new", "Series", "shows", "2026-01-01T00:00:00Z", 0),
+                item("s-part", "Series", "shows", "2026-02-01T00:00:00Z", 0),
+                Seed {
+                    played: true,
+                    ..item("s-done", "Series", "shows", "2026-03-01T00:00:00Z", 0)
+                },
+                Seed {
+                    is_virtual: true,
+                    ..item("s-virtual", "Series", "shows", "2026-04-01T00:00:00Z", 0)
+                },
+                Seed {
+                    series_id: Some("s-new"),
+                    ..item("s-new-e1", "Episode", "shows", "2026-01-01T00:00:00Z", 0)
+                },
+                Seed {
+                    series_id: Some("s-part"),
+                    ..item("s-part-e1", "Episode", "shows", "2026-02-01T00:00:00Z", 30)
+                },
+                Seed {
+                    series_id: Some("s-done"),
+                    played: true,
+                    ..item("s-done-e1", "Episode", "shows", "2026-03-01T00:00:00Z", 0)
+                },
+            ],
+        );
+        seed_views(
+            &conn,
+            &[
+                ("films", "movies"),
+                ("kids", "movies"),
+                ("home", "homevideos"),
+                ("shows", "tvshows"),
+            ],
+        );
+        let hidden = ["kids".to_string()];
+        let newest = GridSort {
+            field: GridSortField::DateAdded,
+            descending: true,
+        };
+        let list = |kind, hidden: &[String]| -> Vec<String> {
+            let view = QuickList::All { kind }.view_id();
+            library_grid_checked(&conn, view, hidden, newest, &no_filters(), 0, 10)
+                .expect("list")
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(
+            list(NewKind::Movies, &hidden),
+            ["m-played", "m-started", "m-a"]
+        );
+        assert_eq!(
+            list(NewKind::Movies, &[]),
+            ["m-played", "m-started", "m-kids", "m-a"]
+        );
+        assert_eq!(
+            list(NewKind::Shows, &hidden),
+            ["s-done", "s-part", "s-new"],
+            "a played series is listed, episodes and virtual series are not"
+        );
+        let all_movies = QuickList::All {
+            kind: NewKind::Movies,
+        };
+        let counts =
+            library_grid_counts_checked(&conn, all_movies.view_id(), &hidden, &no_filters());
+        assert_eq!(
+            counts.expect("counts"),
+            GridCounts {
+                filtered: 3,
+                total: 3
+            }
+        );
+        assert_eq!(quick_list_count(&conn, all_movies, &hidden), 3);
+    }
+
+    /// docs/32 §1.9: All shows keeps a saved sort and the Unwatched filter like a library grid.
+    #[test]
+    fn all_shows_honours_a_saved_sort_and_the_unwatched_filter() {
+        let (_dir, conn) = quickview_db();
+        let series = |id| Seed {
+            id,
+            item_type: "Series",
+            library_id: Some("shows"),
+            ..Seed::default()
+        };
+        let episode = |id, series_id, position_min| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series_id),
+            library_id: Some("shows"),
+            runtime_min: Some(40),
+            position_min,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                series("s-b"),
+                series("s-a"),
+                series("s-c"),
+                episode("s-b-e1", "s-b", 0),
+                episode("s-a-e1", "s-a", 0),
+                episode("s-c-e1", "s-c", 20),
+            ],
+        );
+        seed_views(&conn, &[("shows", "tvshows")]);
+        let view = QuickList::All {
+            kind: NewKind::Shows,
+        }
+        .view_id();
+        let ids = |sort, filters: &GridFilters| -> Vec<String> {
+            library_grid_checked(&conn, view, &[], sort, filters, 0, 10)
+                .expect("grid")
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(ids(name_sort(), &no_filters()), ["s-a", "s-b", "s-c"]);
+        let name_down = GridSort {
+            field: GridSortField::Name,
+            descending: true,
+        };
+        assert_eq!(ids(name_down, &no_filters()), ["s-c", "s-b", "s-a"]);
+        let unwatched = GridFilters {
+            watched: WatchedFilter::Unwatched,
+            ..no_filters()
+        };
+        assert_eq!(ids(name_sort(), &unwatched), ["s-a", "s-b"]);
+    }
+
+    /// docs/32 §1.9: every list's view id names it and nothing else, and no other view parses.
+    #[test]
+    fn quick_list_view_ids_round_trip() {
+        let ids: Vec<&str> = QuickList::all().map(QuickList::view_id).collect();
+        assert_eq!(ids.len(), 4);
+        for list in QuickList::all() {
+            assert_eq!(QuickList::of_view_id(list.view_id()), Some(list));
+        }
+        assert_eq!(QuickList::of_view_id(FAVORITES_VIEW_ID), None);
+        assert_eq!(QuickList::of_view_id(&uuid_n(1)), None);
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+    }
+
+    #[test]
+    fn runtime_bands_hold_their_boundaries() {
+        let holds = |band, minutes: i64| band_rule(band).contains(&(minutes * MIN));
+        assert!(holds(RuntimeBand::Under30, 29));
+        assert!(!holds(RuntimeBand::Under30, 30));
+        assert!(
+            !holds(RuntimeBand::Under30, 0),
+            "an unknown runtime counts nowhere"
+        );
+        assert!(!holds(RuntimeBand::AboutAnHour, 44));
+        assert!(holds(RuntimeBand::AboutAnHour, 45));
+        assert!(holds(RuntimeBand::AboutAnHour, 75));
+        assert!(!holds(RuntimeBand::AboutAnHour, 76));
+    }
+
+    /// docs/32 §1.9 (docs/32 §1.7 change): Under 30 min lists one card per series, counting its
+    /// fitting episodes, and movies as themselves, newest added first; it pages, the chip counts
+    /// cards, and hidden, started, played, out-of-band and orphaned episodes count nowhere.
+    #[test]
+    fn a_runtime_band_lists_one_card_per_series_newest_added_first() {
+        let (_dir, conn) = quickview_db();
+        let episode = |id, series, date| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series),
+            library_id: Some("shows"),
+            runtime_min: Some(22),
+            date_created: Some(date),
+            ..Seed::default()
+        };
+        let series = |id| Seed {
+            id,
+            item_type: "Series",
+            library_id: Some("shows"),
+            ..Seed::default()
+        };
+        let late = "2026-06-01T00:00:00Z";
+        seed(
+            &conn,
+            &[
+                series("show-a"),
+                series("show-b"),
+                episode("a1", "show-a", "2026-01-01T00:00:00Z"),
+                episode("a2", "show-a", "2026-03-01T00:00:00Z"),
+                episode("b1", "show-b", "2026-02-01T00:00:00Z"),
+                Seed {
+                    item_type: "Movie",
+                    series_id: None,
+                    ..episode("film", "-", "2026-02-15T00:00:00Z")
+                },
+                Seed {
+                    library_id: Some("kids"),
+                    ..episode("b-hidden", "show-b", late)
+                },
+                Seed {
+                    position_min: 10,
+                    ..episode("b-started", "show-b", late)
+                },
+                Seed {
+                    played: true,
+                    ..episode("b-played", "show-b", late)
+                },
+                Seed {
+                    runtime_min: Some(30),
+                    ..episode("b-long", "show-b", late)
+                },
+                Seed {
+                    runtime_min: None,
+                    ..episode("b-unknown", "show-b", late)
+                },
+                episode("orphan", "show-gone", late),
+            ],
+        );
+        let under30 = QuickList::Band {
+            band: RuntimeBand::Under30,
+        };
+        let hidden = ["kids".to_string()];
+        let page = |offset, limit| -> Vec<(String, Option<i64>)> {
+            library_grid_checked(
+                &conn,
+                under30.view_id(),
+                &hidden,
+                name_sort(),
+                &no_filters(),
+                offset,
+                limit,
+            )
+            .expect("page")
+            .into_iter()
+            .map(|r| (r.id, r.unplayed_count))
+            .collect()
+        };
+        let card = |id: &str, count| (id.to_string(), count);
+        assert_eq!(
+            page(0, 10),
+            [
+                card("show-a", Some(2)),
+                card("film", None),
+                card("show-b", Some(1))
+            ]
+        );
+        assert_eq!(page(1, 1), [card("film", None)]);
+        assert_eq!(quick_list_count(&conn, under30, &hidden), 3, "one per card");
+        assert_eq!(
+            library_grid_counts_checked(&conn, under30.view_id(), &hidden, &no_filters())
+                .expect("counts"),
+            GridCounts {
+                filtered: 3,
+                total: 3
+            },
+            "Library's counts agree with the chip"
+        );
+    }
+
+    /// docs/32 §1.7/§1.9: a band's count and its grouped grid seek the band index and look each
+    /// card up by id, with or without hidden libraries; neither scans `items`.
+    #[test]
+    fn band_counts_and_grids_seek_the_band_index() {
+        let (_dir, conn) = quickview_db();
+        let filters = no_filters();
+        for hidden in [Vec::new(), vec!["kids".to_string()]] {
+            for band in [RuntimeBand::Under30, RuntimeBand::AboutAnHour] {
+                let view = QuickList::Band { band }.view_id();
+                let (scope, params) = grid_scope(&view, &hidden, None);
+                let count = explain(&conn, &format!("SELECT COUNT(*) {scope}"), &params);
+                let (mut grid, params) =
+                    grid_query_sql(CARD_COLUMNS, &view, &hidden, name_sort(), &filters);
+                grid.push_str(" LIMIT 10");
+                let grid = explain(&conn, &grid, &params);
+                for (what, plan) in [("count", count), ("grid", grid)] {
+                    let what = format!("{band:?} {what}, {} hidden", hidden.len());
+                    assert!(
+                        plan.iter().any(|l| l.contains("idx_items_unwatched_band")),
+                        "{what}: {plan:?}"
+                    );
+                    assert_items_never_scanned(&what, &plan);
+                }
+            }
+        }
+    }
+
+    /// docs/16 §2.2/§2.7, docs/32 §1.9: All movies is every non-virtual movie in the visible
+    /// movies libraries, any runtime or watch state, and honours the sort and every filter.
+    #[test]
+    fn all_movies_lists_every_movie_of_the_visible_movie_libraries() {
+        let (_dir, conn) = quickview_db();
+        let item = |id, item_type, library| Seed {
+            id,
+            item_type,
+            library_id: Some(library),
+            runtime_min: Some(20),
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                item("a-short", "Movie", "films"),
+                Seed {
+                    played: true,
+                    ..item("b-watched", "Movie", "more")
+                },
+                Seed {
+                    runtime_min: Some(100),
+                    position_min: 30,
+                    ..item("c-started", "Movie", "films")
+                },
+                Seed {
+                    is_virtual: true,
+                    ..item("d-virtual", "Movie", "films")
+                },
+                item("e-hidden", "Movie", "kids"),
+                item("f-home", "Movie", "home"),
+                item("g-episode", "Episode", "shows"),
+                item("h-series", "Series", "films"),
+            ],
+        );
+        seed_views(
+            &conn,
+            &[
+                ("films", "movies"),
+                ("more", "movies"),
+                ("kids", "movies"),
+                ("home", "homevideos"),
+                ("shows", "tvshows"),
+            ],
+        );
+        conn.execute_batch(
+            "INSERT INTO item_genres (item_id, genre) VALUES ('a-short', 'Drama'), \
+             ('b-watched', 'Drama'), ('e-hidden', 'Kids');",
+        )
+        .expect("genres");
+        let hidden = ["kids".to_string()];
+        let night = QuickList::All {
+            kind: NewKind::Movies,
+        }
+        .view_id();
+        let ids = |sort, filters: &GridFilters| -> Vec<String> {
+            library_grid_checked(&conn, night, &hidden, sort, filters, 0, 10)
+                .expect("grid")
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(name_sort(), &no_filters()),
+            ["a-short", "b-watched", "c-started"]
+        );
+        let name_down = GridSort {
+            field: GridSortField::Name,
+            descending: true,
+        };
+        assert_eq!(
+            ids(name_down, &no_filters()),
+            ["c-started", "b-watched", "a-short"]
+        );
+        let unwatched_drama = GridFilters {
+            watched: WatchedFilter::Unwatched,
+            genre: Some("Drama".to_string()),
+            ..no_filters()
+        };
+        assert_eq!(ids(name_sort(), &unwatched_drama), ["a-short"]);
+        assert_eq!(
+            library_grid_counts_checked(&conn, night, &hidden, &unwatched_drama).expect("counts"),
+            GridCounts {
+                filtered: 1,
+                total: 3
+            }
+        );
+        assert_eq!(library_genres(&conn, night, &hidden), ["Drama"]);
+        let list = QuickList::All {
+            kind: NewKind::Movies,
+        };
+        assert!(has_quick_list(&conn, list, &hidden));
+        let every_movie_library = ["films", "more", "kids"].map(String::from);
+        assert!(!has_quick_list(&conn, list, &every_movie_library));
+    }
+
+    /// docs/16 §2.2: the deadline keeps rows whose known runtime left fits, part-watched ones by
+    /// what is left; an unknown or zero runtime never fits, and a past deadline keeps nothing.
+    #[test]
+    fn the_deadline_filter_keeps_rows_whose_runtime_left_fits() {
+        let (_dir, conn) = quickview_db();
+        let movie = |id, runtime_min, position_min| Seed {
+            id,
+            item_type: "Movie",
+            library_id: Some("films"),
+            runtime_min,
+            position_min,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                movie("exactly", Some(45), 0),
+                movie("long", Some(100), 0),
+                movie("part-watched", Some(100), 70),
+                movie("short", Some(40), 0),
+                movie("unknown", None, 0),
+                movie("zero", Some(0), 0),
+            ],
+        );
+        seed_views(&conn, &[("films", "movies")]);
+        conn.execute_batch(
+            "UPDATE items SET parent_id = 'films'; \
+             INSERT INTO item_genres (item_id, genre) VALUES ('short', 'Drama'), \
+             ('long', 'Drama');",
+        )
+        .expect("a library and genres");
+        let within = |minutes: i64| GridFilters {
+            max_remaining_ticks: Some(minutes * MIN),
+            ..no_filters()
+        };
+        let night = QuickList::All {
+            kind: NewKind::Movies,
+        }
+        .view_id();
+        for view in ["films", night] {
+            let ids = |filters: &GridFilters| -> Vec<String> {
+                library_grid_checked(&conn, view, &[], name_sort(), filters, 0, 10)
+                    .expect("grid")
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect()
+            };
+            assert_eq!(
+                ids(&within(45)),
+                ["exactly", "part-watched", "short"],
+                "{view}"
+            );
+            assert!(ids(&within(0)).is_empty(), "{view}: a past deadline");
+            let drama = GridFilters {
+                genre: Some("Drama".to_string()),
+                ..within(45)
+            };
+            assert_eq!(ids(&drama), ["short"], "{view}: bound after the genre");
+            assert_eq!(
+                library_grid_counts_checked(&conn, view, &[], &within(45))
+                    .expect("counts")
+                    .filtered,
+                3,
+                "{view}"
+            );
+        }
+    }
+
+    /// docs/32 §1.4: one season's watch states in episode order, virtual episodes included, as
+    /// their cards show them (grace rules applied), from a seek on `idx_items_series`, no sort.
+    #[test]
+    fn season_states_read_one_season_in_episode_order_with_virtual_episodes() {
+        let (_dir, conn) = open_test_db();
+        let episode = |id, season, index| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some("show"),
+            season: Some(season),
+            index: Some(index),
+            runtime_min: Some(40),
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                Seed {
+                    position_min: 10,
+                    ..episode("e3", 1, 3)
+                },
+                Seed {
+                    is_virtual: true,
+                    ..episode("e4", 1, 4)
+                },
+                Seed {
+                    position_min: 1,
+                    ..episode("e1", 1, 1)
+                },
+                Seed {
+                    position_min: 39,
+                    ..episode("e2", 1, 2)
+                },
+                episode("s2e1", 2, 1),
+                Seed {
+                    series_id: Some("other"),
+                    ..episode("o1", 1, 1)
+                },
+            ],
+        );
+        let state = |id: &str, is_virtual, played, position_min: i64| crate::EpisodeState {
+            id: id.to_string(),
+            is_virtual,
+            played,
+            position_ticks: position_min * MIN,
+            runtime_ticks: Some(40 * MIN),
+        };
+        assert_eq!(
+            season_states(&conn, "show", 1),
+            [
+                state("e1", false, false, 0),
+                state("e2", false, true, 0),
+                state("e3", false, false, 10),
+                state("e4", true, false, 0),
+            ]
+        );
+        let season = 1;
+        let plan = explain(&conn, SEASON_STATES_SQL, &[&"show", &season]);
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("USING INDEX idx_items_series (")),
+            "{plan:?}"
+        );
+        assert!(!sorts_rows(&plan), "{plan:?}");
+    }
+
+    #[test]
+    fn library_counts_total_series_and_measure_episodes_in_a_shows_library() {
+        let (_dir, conn) = open_test_db();
+        conn.execute_batch(
+            "INSERT INTO views (id, name, collection_type, sort_index, item_type) VALUES \
+             ('shows', 'Shows', 'tvshows', 0, 'CollectionFolder'), \
+             ('movies', 'Movies', 'movies', 1, 'CollectionFolder');",
+        )
+        .expect("views");
+        let ep = |id, position_min, played, is_virtual| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some("show"),
+            library_id: Some("shows"),
+            runtime_min: Some(40),
+            position_min,
+            played,
+            is_virtual,
+            ..Seed::default()
+        };
+        let movie = |id, position_min, played| Seed {
+            id,
+            item_type: "Movie",
+            library_id: Some("movies"),
+            runtime_min: Some(100),
+            position_min,
+            played,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                Seed {
+                    id: "show",
+                    item_type: "Series",
+                    library_id: Some("shows"),
+                    ..Seed::default()
+                },
+                ep("e1", 0, true, false),
+                ep("e2", 20, false, false),
+                ep("e3", 0, false, false),
+                ep("e4", 0, false, true),
+                movie("m1", 0, true),
+                movie("m2", 50, false),
+                movie("m3", 0, false),
+            ],
+        );
+        assert_eq!(
+            library_counts(&conn, "shows", "tvshows"),
+            LibraryCounts {
+                total: 1,
+                watchable: 3,
+                watched: 1,
+                in_progress: 1
+            }
+        );
+        assert_eq!(
+            library_counts(&conn, "movies", "movies"),
+            LibraryCounts {
+                total: 3,
+                watchable: 3,
+                watched: 1,
+                in_progress: 1
+            }
+        );
+        assert_eq!(
+            library_counts(&conn, "movies", "mixed"),
+            LibraryCounts::default()
+        );
+    }
+
+    #[test]
+    fn collection_names_are_the_first_boxsets_by_name() {
+        let (_dir, conn) = open_test_db();
+        let boxset = |id| Seed {
+            id,
+            item_type: "BoxSet",
+            library_id: Some("sets"),
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                boxset("Gamma"),
+                boxset("alpha"),
+                boxset("Beta"),
+                boxset("Delta"),
+            ],
+        );
+        assert_eq!(
+            collection_names(&conn, "sets", 3),
+            ["alpha", "Beta", "Delta"]
+        );
+    }
+
+    /// docs/32 §1.8: favourites, collections and genres each list only pickable series (one
+    /// non-virtual episode, outside hidden libraries), and the existence probe agrees.
+    #[test]
+    fn series_sets_count_pickable_series_and_the_probe_agrees_with_the_listing() {
+        let (_dir, conn) = open_test_db();
+        let show = |id, library, is_favorite| Seed {
+            id,
+            item_type: "Series",
+            library_id: Some(library),
+            is_favorite,
+            ..Seed::default()
+        };
+        let ep = |id, series, is_virtual| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some(series),
+            is_virtual,
+            ..Seed::default()
+        };
+        let hidden = ["kids".to_string()];
+        let probe_agrees = |conn: &Connection, hidden: &[String]| {
+            assert_eq!(
+                has_series_sets(conn, hidden),
+                !series_sets(conn, hidden).is_empty(),
+                "hidden {hidden:?}"
+            );
+        };
+        probe_agrees(&conn, &[]);
+        seed(
+            &conn,
+            &[
+                show("fav", "shows", true),
+                show("plain", "shows", false),
+                show("unaired", "shows", true),
+                show("kids-show", "kids", true),
+                ep("fav-e1", "fav", false),
+                ep("plain-e1", "plain", false),
+                ep("unaired-e1", "unaired", true),
+                ep("kids-e1", "kids-show", false),
+                Seed {
+                    id: "set-b",
+                    item_type: "BoxSet",
+                    ..Seed::default()
+                },
+                Seed {
+                    id: "set-a",
+                    item_type: "BoxSet",
+                    ..Seed::default()
+                },
+                Seed {
+                    id: "movie",
+                    item_type: "Movie",
+                    ..Seed::default()
+                },
+            ],
+        );
+        conn.execute_batch(
+            "UPDATE items SET name = 'Zebra' WHERE id = 'set-b'; \
+             UPDATE items SET name = 'Apple' WHERE id = 'set-a'; \
+             INSERT INTO collection_members (collection_id, item_id, sort_index) VALUES \
+             ('set-b', 'plain', 0), ('set-b', 'fav', 1), ('set-a', 'unaired', 0), \
+             ('set-a', 'movie', 1), ('set-a', 'kids-show', 2); \
+             INSERT INTO item_genres (item_id, genre) VALUES ('fav', 'drama'), \
+             ('plain', 'Comedy'), ('unaired', 'Comedy'), ('movie', 'Action'), \
+             ('kids-show', 'Kids');",
+        )
+        .expect("membership");
+        let summary = |source, name: &str, series_count| ShuffleSource {
+            source,
+            name: name.to_string(),
+            series_count,
+        };
+        assert_eq!(
+            series_sets(&conn, &hidden),
+            [
+                summary(set_of(ShuffleKind::Favorites, ""), "", 1),
+                summary(set_of(ShuffleKind::Collection, "set-b"), "Zebra", 2),
+                summary(set_of(ShuffleKind::Genre, "Comedy"), "Comedy", 1),
+                summary(set_of(ShuffleKind::Genre, "drama"), "drama", 1),
+            ]
+        );
+        assert_eq!(
+            series_sets(&conn, &[]).len(),
+            6,
+            "unhidden, the kids show adds Apple and Kids"
+        );
+        assert_eq!(
+            series_in_set(&conn, &set_of(ShuffleKind::Collection, "set-b"), &hidden),
+            ["fav", "plain"]
+        );
+        assert_eq!(
+            series_set(&conn, &set_of(ShuffleKind::Collection, "set-a"), &hidden),
+            None
+        );
+        let one = |id| set_of(ShuffleKind::Series, id);
+        assert_eq!(series_in_set(&conn, &one("fav"), &hidden), ["fav"]);
+        assert!(series_in_set(&conn, &one("unaired"), &hidden).is_empty());
+        assert!(series_in_set(&conn, &one("kids-show"), &hidden).is_empty());
+        assert_eq!(
+            series_set(&conn, &one("fav"), &[]),
+            None,
+            "one series is never a listed source"
+        );
+        assert_eq!(listed_set_name(&conn, &one("fav"), &[]), None);
+        assert_eq!(
+            series_set(&conn, &set_of(ShuffleKind::Genre, "drama"), &hidden),
+            Some(summary(set_of(ShuffleKind::Genre, "drama"), "drama", 1))
+        );
+        probe_agrees(&conn, &hidden);
+        probe_agrees(&conn, &[]);
+        for set in [
+            set_of(ShuffleKind::Favorites, ""),
+            set_of(ShuffleKind::Collection, "set-a"),
+            set_of(ShuffleKind::Collection, "set-b"),
+            set_of(ShuffleKind::Genre, "Comedy"),
+            set_of(ShuffleKind::Genre, "Kids"),
+        ] {
+            assert_eq!(
+                series_set(&conn, &set, &hidden),
+                series_sets(&conn, &hidden)
+                    .into_iter()
+                    .find(|s| s.source == set),
+                "{set:?}"
+            );
+            assert_eq!(
+                listed_set_name(&conn, &set, &hidden),
+                series_set(&conn, &set, &hidden).map(|s| s.name),
+                "{set:?}"
+            );
+        }
+        conn.execute_batch("DELETE FROM items WHERE item_type = 'Episode';")
+            .expect("clear");
+        probe_agrees(&conn, &hidden);
+        assert!(!has_series_sets(&conn, &hidden));
+    }
+
+    /// docs/32 §1.8: a collection whose BoxSet sits in a hidden library is no source, even
+    /// when its series are visible.
+    #[test]
+    fn a_collection_in_a_hidden_library_is_no_shuffle_source() {
+        let (_dir, conn) = open_test_db();
+        seed(
+            &conn,
+            &[
+                Seed {
+                    id: "show",
+                    item_type: "Series",
+                    library_id: Some("shows"),
+                    ..Seed::default()
+                },
+                Seed {
+                    id: "show-e1",
+                    item_type: "Episode",
+                    series_id: Some("show"),
+                    ..Seed::default()
+                },
+                Seed {
+                    id: "set",
+                    item_type: "BoxSet",
+                    library_id: Some("kids-sets"),
+                    ..Seed::default()
+                },
+            ],
+        );
+        conn.execute_batch(
+            "INSERT INTO collection_members (collection_id, item_id, sort_index) \
+             VALUES ('set', 'show', 0);",
+        )
+        .expect("membership");
+        let set = set_of(ShuffleKind::Collection, "set");
+        let hidden = ["kids-sets".to_string()];
+        assert_eq!(series_sets(&conn, &[]).len(), 1, "visible, the set lists");
+        assert!(series_sets(&conn, &hidden).is_empty());
+        assert!(!has_series_sets(&conn, &hidden));
+        assert_eq!(series_set(&conn, &set, &hidden), None);
+        assert_eq!(listed_set_name(&conn, &set, &hidden), None);
+        assert_eq!(
+            series_set(&conn, &set, &[]).map(|s| s.name).as_deref(),
+            Some("set")
+        );
+        assert!(series_in_set(&conn, &set, &hidden).is_empty());
+    }
+
+    #[test]
+    fn playable_episode_ids_skip_virtual_episodes_in_season_order() {
+        let (_dir, conn) = open_test_db();
+        let ep = |id, season, index, is_virtual| Seed {
+            id,
+            item_type: "Episode",
+            series_id: Some("show"),
+            season: Some(season),
+            index: Some(index),
+            is_virtual,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                ep("s2e1", 2, 1, false),
+                ep("s1e2", 1, 2, true),
+                ep("s1e1", 1, 1, false),
+            ],
+        );
+        assert_eq!(playable_episode_ids(&conn, "show"), ["s1e1", "s2e1"]);
     }
 }

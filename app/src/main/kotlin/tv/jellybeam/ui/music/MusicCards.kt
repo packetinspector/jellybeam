@@ -24,7 +24,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
@@ -34,7 +33,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
@@ -43,6 +41,7 @@ import tv.jellybeam.ui.cards.ArtBox
 import tv.jellybeam.ui.cards.ArtSource
 import tv.jellybeam.ui.cards.CardArtImage
 import tv.jellybeam.ui.cards.focusRing
+import tv.jellybeam.ui.common.monoStyle
 import uniffi.jellybeam_core.ImageKind
 
 /** docs/29 §8.2: square art 128 dp. */
@@ -214,7 +213,3 @@ private fun InitialCircle(initial: String, diameter: Dp) {
         )
     }
 }
-
-/** Martian Mono at [sizeSp], the house -0.02em tracking. */
-internal fun monoStyle(color: Color, sizeSp: Int, weight: FontWeight = FontWeight.Normal) =
-    TextStyle(fontFamily = JellybeamTheme.MartianMono, fontWeight = weight, color = color, fontSize = sizeSp.sp, letterSpacing = (-0.02).em)

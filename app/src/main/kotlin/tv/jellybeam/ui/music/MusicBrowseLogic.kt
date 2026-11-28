@@ -1,11 +1,9 @@
 package tv.jellybeam.ui.music
 
-import java.text.NumberFormat
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.Locale
 import tv.jellybeam.R
 import tv.jellybeam.i18n.AppLocale
 import tv.jellybeam.i18n.UiStrings
@@ -13,6 +11,7 @@ import tv.jellybeam.i18n.mediumDateFormatter
 import tv.jellybeam.i18n.uppercaseUi
 import tv.jellybeam.player.music.MusicFlow
 import tv.jellybeam.player.music.MusicSource
+import tv.jellybeam.ui.common.groupedCount
 import uniffi.jellybeam_core.AlbumSummary
 import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.MusicArtistRow
@@ -165,9 +164,6 @@ internal fun musicLength(ticks: Long?, strings: UiStrings): String? {
     val minutes = ((ticks / TICKS_PER_MS + 30_000L) / 60_000L).toInt()
     return if (minutes < 60) strings.get(R.string.music_minutes, minutes) else strings.get(R.string.music_hours_minutes, minutes / 60, minutes % 60)
 }
-
-/** A count with the locale's grouping, "1,186". */
-internal fun groupedCount(n: Long, locale: Locale = AppLocale.format): String = NumberFormat.getIntegerInstance(locale).format(n)
 
 /**
  * docs/29 §9 A sort strip: `{n} {TYPE} │ {SORT}`, the order omitted while the tab is empty; cased up.

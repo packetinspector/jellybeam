@@ -381,7 +381,9 @@ fn find_episode(
 /// Depth-first search over Home's rails, then each view's children, for
 /// the first "Movie" card -- good enough for a small dev library.
 fn find_a_movie_id(core: &JellybeamCore) -> Option<String> {
-    let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic);
+    let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+        panic!("asked for Classic");
+    };
     for card in home.shelves.into_iter().flat_map(|shelf| shelf.cards) {
         if card.item_type == "Movie" {
             return Some(card.id);
@@ -402,7 +404,9 @@ fn find_a_movie_id(core: &JellybeamCore) -> Option<String> {
 
 /// Classic's non-empty "Latest" shelves as `(view_id, view_name)`.
 fn latest_shelves(core: &JellybeamCore) -> Vec<(String, String)> {
-    let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic);
+    let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+        panic!("asked for Classic");
+    };
     home.shelves
         .into_iter()
         .filter_map(|shelf| match shelf.source {

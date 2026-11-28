@@ -1,6 +1,6 @@
 //! docs/25 §4.5: content rules at least two Home layouts use, written once.
 
-use media_cache::Mirror;
+use media_cache::{Mirror, ViewSummary};
 
 use crate::types::Card;
 
@@ -13,10 +13,30 @@ pub(super) fn resume(mirror: &Mirror, size: u32) -> Vec<Card> {
         .collect()
 }
 
+/// Library views in server order without hidden libraries, `excluded` collection types and
+/// `Channel` views, whose content is never mirrored so their queries would always be empty.
+pub(super) fn visible_views(
+    mirror: &Mirror,
+    hidden: &[String],
+    excluded: &[&str],
+) -> Vec<ViewSummary> {
+    mirror
+        .views()
+        .into_iter()
+        .filter(|view| shows_view(view, hidden, excluded))
+        .collect()
+}
+
+fn shows_view(view: &ViewSummary, hidden: &[String], excluded: &[&str]) -> bool {
+    view.item_type != media_cache::CHANNEL_VIEW_TYPE
+        && !excluded.contains(&view.collection_type.as_str())
+        && !hidden.contains(&view.id)
+}
+
 /// Next Up without anything already in `resume` (docs/07 §1), in server order, capped at
 /// `size`; over-fetches by `resume.len()` so the drops still leave a full shelf.
 pub(super) fn next_up(mirror: &Mirror, resume: &[Card], size: u32) -> Vec<Card> {
-    let fetch = size.saturating_add(u32::try_from(resume.len()).unwrap_or(u32::MAX));
+    let fetch = size.saturating_add(media_cache::count_u32(resume.len()));
     next_up_beside_resume(
         mirror
             .next_up(fetch)
@@ -47,6 +67,41 @@ mod tests {
 
     fn ids(cards: Vec<Card>) -> Vec<String> {
         cards.into_iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn channel_hidden_and_excluded_views_stay_out() {
+        let view = |id: &str, item_type: &str, collection_type: &str| ViewSummary {
+            id: id.to_string(),
+            name: id.to_string(),
+            item_type: item_type.to_string(),
+            collection_type: collection_type.to_string(),
+        };
+        let hidden = ["kids".to_string()];
+        let excluded = ["music", "playlists"];
+        assert!(shows_view(
+            &view("m", "CollectionFolder", "movies"),
+            &hidden,
+            &excluded
+        ));
+        assert!(shows_view(
+            &view("b", "CollectionFolder", "boxsets"),
+            &hidden,
+            &excluded
+        ));
+        assert!(shows_view(
+            &view("a", "CollectionFolder", "music"),
+            &hidden,
+            &[]
+        ));
+        for (what, v) in [
+            ("channel", view("c", "Channel", "movies")),
+            ("hidden", view("kids", "CollectionFolder", "tvshows")),
+            ("music", view("a", "CollectionFolder", "music")),
+            ("playlists", view("p", "CollectionFolder", "playlists")),
+        ] {
+            assert!(!shows_view(&v, &hidden, &excluded), "{what}");
+        }
     }
 
     #[test]

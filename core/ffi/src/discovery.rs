@@ -268,6 +268,7 @@ mod tests {
             mirror_dir: "mirror".to_string(),
             server_version: None,
             server_name: None,
+            lock: None,
         };
         crate::session::add_or_update(dir.path(), saved).expect("seed a session file");
 

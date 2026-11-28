@@ -89,6 +89,7 @@ val NavBackStack.isHomeVisible: Boolean get() = current == Screen.Home
 fun Screen.entryIdentity(): String = when (this) {
     Screen.SignIn -> "signin"
     Screen.Home -> "home"
+    Screen.QuickView -> "quickview"
     is Screen.Library -> "library-${view.id}"
     is Screen.Detail -> "detail-${card.id}"
     is Screen.Person -> "person-$personId"

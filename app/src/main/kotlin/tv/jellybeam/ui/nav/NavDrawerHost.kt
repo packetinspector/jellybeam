@@ -165,6 +165,16 @@ internal val LocalDrawerFocusCoordinator = staticCompositionLocalOf<DrawerFocusC
  */
 internal val LocalDrawerLeftEdgeSuppressed = staticCompositionLocalOf<MutableState<Boolean>?> { null }
 
+/** While composed with [owns], the content owns Left and the drawer's open-on-Left stands down; a non-owner never writes, so it can't clear another owner's flag. */
+@Composable
+internal fun OwnDrawerLeft(owns: Boolean = true) {
+    val suppressed = LocalDrawerLeftEdgeSuppressed.current
+    DisposableEffect(suppressed, owns) {
+        if (owns) suppressed?.value = true
+        onDispose { if (owns) suppressed?.value = false }
+    }
+}
+
 /**
  * docs/29 §9 G3: whether the top layer's drawer is open, written by that layer's [NavDrawerHost] for the
  * music bar beside the layers, which starts at the drawer's edge and takes no focus then; `null` outside the root.
@@ -224,6 +234,7 @@ fun NavDrawerHost(
     }
 
     val homeLabel = stringResource(R.string.drawer_home)
+    val quickViewLabel = stringResource(R.string.drawer_quickview)
     val discoverLabel = stringResource(R.string.drawer_discover)
     val searchLabel = stringResource(R.string.search_chip)
     val togetherLabel = stringResource(R.string.drawer_watch_together)
@@ -243,9 +254,11 @@ fun NavDrawerHost(
     // Independently-remembered lists so a library add/remove never rebuilds the Servers section's
     // [FocusRequester]s and vice versa; concatenated via its own `remember` for referential
     // stability.
-    val navEntries = remember(libraries, currentScreen, homeLabel, discoverLabel, discoverConfigured, searchLabel, togetherLabel, settingsLabel, nowPlayingLine, onOpenNowPlaying) {
+    val navEntries = remember(libraries, currentScreen, homeLabel, quickViewLabel, discoverLabel, discoverConfigured, searchLabel, togetherLabel, settingsLabel, nowPlayingLine, onOpenNowPlaying) {
         buildList {
             add(DrawerEntry(homeLabel, matchesCurrentScreen(Screen.Home, currentScreen)) { onNavigate(Screen.Home) })
+            // docs/32 §2: the preview's door, directly under Home.
+            add(DrawerEntry(quickViewLabel, matchesCurrentScreen(Screen.QuickView, currentScreen)) { onNavigate(Screen.QuickView) })
             // docs/29 §9 G3: directly under Home, only while music plays or is paused.
             if (nowPlayingLine != null) add(DrawerEntry(nowPlayingLabel, isCurrent = false, subline = nowPlayingLine, onSelect = onOpenNowPlaying))
             libraries.forEach { view ->

@@ -28,6 +28,15 @@ private const val FAVORITES_COLLECTION_TYPE = "favorites"
  */
 val ViewSnapshot.isFavorites: Boolean get() = collectionType == FAVORITES_COLLECTION_TYPE
 
+/** docs/32 §1.9: the core's QuickView list pseudo-views all have ids under this prefix. */
+private const val QUICK_LIST_ID_PREFIX = "quickview:"
+
+/** docs/32 §1.9: a QuickView list paged as a pseudo-view; it spans libraries, so any mirror change may touch it. */
+val ViewSnapshot.isQuickList: Boolean get() = id.startsWith(QUICK_LIST_ID_PREFIX)
+
+/** docs/16 §4.2: the Movie night list, the one quick list that is a `movies` page; its strip adds the Ends by chip. */
+val ViewSnapshot.isMovieNight: Boolean get() = isQuickList && collectionType == "movies"
+
 /** Whether this library is a TV Shows library -- docs/16 §4.1's `SHOWS` noun and §4.2's TV-only
  * chips key off this, not [supportsSortFilter] alone (Movies supports sort/filter too, but never
  * those extras).

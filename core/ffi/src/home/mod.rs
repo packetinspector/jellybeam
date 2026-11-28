@@ -4,8 +4,10 @@
 
 mod blocks;
 mod classic;
+pub(crate) mod quickview;
 
 pub use classic::{ClassicHome, HomeShelf, ShelfSource};
+pub use quickview::{QuickViewHome, QuickViewSettings};
 
 use media_cache::Mirror;
 use serde::Deserialize as _;
@@ -21,25 +23,38 @@ pub enum HomeLayout {
     #[default]
     #[serde(rename = "classic")]
     Classic,
+    /// docs/32: reached from the side menu during its preview, not the Settings picker.
+    #[serde(rename = "quickview")]
+    QuickView,
 }
 
-/// docs/25 §4.3: one variant per layout, holding only that layout's record.
+/// docs/25 §4.3: one variant per layout, holding only that layout's record. Unboxed: UniFFI
+/// lowers it by value, once per read.
+#[allow(clippy::large_enum_variant)]
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
 pub enum HomeSnapshot {
     Classic { home: ClassicHome },
+    QuickView { home: QuickViewHome },
 }
 
 /// docs/25 §4.4: builds the layout the caller asked for, never the persisted one, so a
 /// request can't race a settings write. Without a mirror, the requested variant comes back
-/// empty.
+/// empty. `account_key` names the installed account and `now` is the export's one clock read.
 pub(crate) fn snapshot(
     layout: HomeLayout,
     mirror: Option<&Mirror>,
     settings: &Settings,
+    account_key: &str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> HomeSnapshot {
     match layout {
         HomeLayout::Classic => HomeSnapshot::Classic {
             home: mirror.map_or_else(ClassicHome::default, |m| classic::build(m, settings)),
+        },
+        HomeLayout::QuickView => HomeSnapshot::QuickView {
+            home: mirror.map_or_else(QuickViewHome::default, |m| {
+                quickview::build(m, settings, account_key, now)
+            }),
         },
     }
 }
@@ -79,6 +94,7 @@ mod tests {
     #[test]
     fn stored_layout_names_round_trip_and_unknown_values_fall_back() {
         assert_eq!(load(r#"{"layout":"classic"}"#), HomeLayout::Classic);
+        assert_eq!(load(r#"{"layout":"quickview"}"#), HomeLayout::QuickView);
         assert_eq!(load(r#"{"layout":"retired-layout"}"#), HomeLayout::Classic);
         assert_eq!(load(r#"{"layout":42}"#), HomeLayout::Classic);
         assert_eq!(load("{}"), HomeLayout::Classic);
@@ -86,12 +102,27 @@ mod tests {
             serde_json::to_string(&HomeLayout::Classic).expect("serialize"),
             r#""classic""#
         );
+        assert_eq!(
+            serde_json::to_string(&HomeLayout::QuickView).expect("serialize"),
+            r#""quickview""#
+        );
     }
 
     #[test]
     fn no_mirror_yields_the_requested_variant_empty() {
-        let HomeSnapshot::Classic { home } =
-            snapshot(HomeLayout::Classic, None, &Settings::default());
-        assert_eq!(home, ClassicHome::default());
+        let settings = Settings::default();
+        let now = chrono::Utc::now();
+        assert_eq!(
+            snapshot(HomeLayout::Classic, None, &settings, "", now),
+            HomeSnapshot::Classic {
+                home: ClassicHome::default()
+            }
+        );
+        assert_eq!(
+            snapshot(HomeLayout::QuickView, None, &settings, "", now),
+            HomeSnapshot::QuickView {
+                home: QuickViewHome::default()
+            }
+        );
     }
 }

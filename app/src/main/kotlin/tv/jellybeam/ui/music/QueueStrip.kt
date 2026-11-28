@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
 import tv.jellybeam.R
+import tv.jellybeam.ui.common.monoStyle
 
 private val STRIP_HEIGHT = 6.dp
 private val STRIP_GAP = 2.dp

@@ -75,6 +75,8 @@ uuid = { version = "1", features = ["v4"] }
 # same crate/version jellyfin-api already pins, feature set trimmed to just
 # what those two call sites need.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Account-lock pattern hash only (src/lock.rs, docs/33 §2); same pin as app-updates.
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

@@ -106,7 +106,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.memory.MemoryCache
 import java.time.Instant
@@ -152,11 +151,10 @@ import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.placeByKeys
 import tv.jellybeam.ui.focus.LocalFocusSeat
-import tv.jellybeam.ui.focus.refreshGuardEligible
 import tv.jellybeam.ui.focus.restoreNow
+import tv.jellybeam.ui.focus.restoreOnRefresh
 import tv.jellybeam.ui.focus.rememberFocusMemory
 import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
-import tv.jellybeam.ui.nav.LocalDrawerLeftEdgeSuppressed
 import tv.jellybeam.ui.focus.requestFocusWithRetry
 import tv.jellybeam.ui.theme.BackdropScrim
 import tv.jellybeam.ui.theme.DETAIL_HORIZONTAL_SCRIM_STOPS
@@ -167,6 +165,7 @@ import uniffi.jellybeam_core.ItemDetail
 import uniffi.jellybeam_core.PersonInfo
 import uniffi.jellybeam_core.SeasonStats
 import uniffi.jellybeam_core.SeriesPlayTarget
+import tv.jellybeam.ui.nav.OwnDrawerLeft
 
 // Episode/Series/Movie detail screens: each item type gets its own purpose-built layout (the
 // three per-type composables below) rather than one generic header+action-row+grid shape. What's
@@ -410,11 +409,7 @@ fun DetailScreen(
 
     // docs/19 §1.5: Left closes the panel; the nav drawer's "focus can't move left" open gesture
     // is always true inside the panel's focus trap, so it stands down while the panel is composed.
-    val drawerLeftEdgeSuppressed = LocalDrawerLeftEdgeSuppressed.current
-    DisposableEffect(drawerLeftEdgeSuppressed, composedMenu != null) {
-        drawerLeftEdgeSuppressed?.value = composedMenu != null
-        onDispose { drawerLeftEdgeSuppressed?.value = false }
-    }
+    OwnDrawerLeft(composedMenu != null)
     LaunchedEffect(composedMenu) {
         if (composedMenu != null) {
             menuWasOpen = true
@@ -696,7 +691,7 @@ private fun EpisodeDetailScreen(
     // docs/10-perf-logging.md `detail.focus`: one-shot per push, the moment initial focus lands.
     val episodeFocusMarked = remember(card.id) { booleanArrayOf(false) }
     // [RefreshRestoreOwner] owns the refresh guard's `restoreNow` coroutine;
-    // [refreshGuardEligible] is the shared predicate. Cancelled wherever this body stops owning
+    // [restoreOnRefresh] wires the shared guard. Cancelled wherever this body stops owning
     // focus: losing `isTop`, the action panel opening, losing RESUMED, or the drawer opening.
     val refreshOwner = rememberRefreshRestoreOwner(isTop)
     // docs/15 §3: focus on the music bar or the drawer is still held; a refresh never takes it back.
@@ -732,20 +727,14 @@ private fun EpisodeDetailScreen(
     // directly, so a panel-open landing mid-`frame` can't be outrun by a stale eligibility read.
     val latestPanelOpen by rememberUpdatedState(panelOpen)
     LaunchedEffect(card, detail, nextEpisode) {
-        refreshOwner.onContentChanged(
+        refreshOwner.restoreOnRefresh(
             scope = synopsisScope,
-            frame = { withFrameNanos {} },
-            eligible = { ownTokens ->
-                !latestPanelOpen && !drawerOpen &&
-                    refreshGuardEligible(
-                        isTop = latestIsTop,
-                        seeded = memory.seeded,
-                        resumed = lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED,
-                        hasFocus = episodeHasFocus,
-                        focusElsewhere = seat?.focusElsewhere(episodeHasFocus) == true,
-                        frozenByOthers = memory.frozenBesides(ownTokens),
-                    )
-            },
+            memory = memory,
+            lifecycle = lifecycleOwner.lifecycle,
+            seat = seat,
+            isTop = { latestIsTop },
+            screenHasFocus = { episodeHasFocus },
+            blocked = { latestPanelOpen || drawerOpen },
             restore = {
                 memory.restoreNow(focusGate, fallback = episodeFallback, tag = "detail-episode-refresh")
             },
@@ -1194,7 +1183,7 @@ private fun SeriesDetailScreen(
     var seriesHasFocus by remember(card.id) { mutableStateOf(false) }
     // docs/10-perf-logging.md `detail.focus`: one-shot per push, the moment initial focus lands.
     val seriesFocusMarked = remember(card.id) { booleanArrayOf(false) }
-    // Same [RefreshRestoreOwner] shape as [EpisodeDetailScreen]; [refreshGuardEligible] is the
+    // Same [RefreshRestoreOwner] shape as [EpisodeDetailScreen]; [restoreOnRefresh] wires the
     // shared predicate.
     val refreshOwner = rememberRefreshRestoreOwner(isTop)
     // docs/15 §3: focus on the music bar or the drawer is still held; a refresh never takes it back.
@@ -1223,20 +1212,14 @@ private fun SeriesDetailScreen(
     // [listError]: a good Retry removes the focused Retry chip; the guard then lands on the
     // selected season chip (docs/15 §3).
     LaunchedEffect(card, seasons, episodes, castMembers, similar, listError) {
-        refreshOwner.onContentChanged(
+        refreshOwner.restoreOnRefresh(
             scope = synopsisScope,
-            frame = { withFrameNanos {} },
-            eligible = { ownTokens ->
-                !latestPanelOpen && !drawerOpen &&
-                    refreshGuardEligible(
-                        isTop = latestIsTop,
-                        seeded = memory.seeded,
-                        resumed = lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED,
-                        hasFocus = seriesHasFocus,
-                        focusElsewhere = seat?.focusElsewhere(seriesHasFocus) == true,
-                        frozenByOthers = memory.frozenBesides(ownTokens),
-                    )
-            },
+            memory = memory,
+            lifecycle = lifecycleOwner.lifecycle,
+            seat = seat,
+            isTop = { latestIsTop },
+            screenHasFocus = { seriesHasFocus },
+            blocked = { latestPanelOpen || drawerOpen },
             restore = {
                 memory.restoreNow(
                     focusGate,
@@ -1947,7 +1930,7 @@ private fun MovieDetailScreen(
     var movieHasFocus by remember(card.id) { mutableStateOf(false) }
     // docs/10-perf-logging.md `detail.focus`: one-shot per push, the moment initial focus lands.
     val movieFocusMarked = remember(card.id) { booleanArrayOf(false) }
-    // Same [RefreshRestoreOwner] shape as [EpisodeDetailScreen]; [refreshGuardEligible] is the
+    // Same [RefreshRestoreOwner] shape as [EpisodeDetailScreen]; [restoreOnRefresh] wires the
     // shared predicate.
     val refreshOwner = rememberRefreshRestoreOwner(isTop)
     // docs/15 §3: focus on the music bar or the drawer is still held; a refresh never takes it back.
@@ -1974,20 +1957,14 @@ private fun MovieDetailScreen(
     }
     val latestPanelOpen by rememberUpdatedState(panelOpen)
     LaunchedEffect(card, castMembers, similar) {
-        refreshOwner.onContentChanged(
+        refreshOwner.restoreOnRefresh(
             scope = synopsisScope,
-            frame = { withFrameNanos {} },
-            eligible = { ownTokens ->
-                !latestPanelOpen && !drawerOpen &&
-                    refreshGuardEligible(
-                        isTop = latestIsTop,
-                        seeded = memory.seeded,
-                        resumed = lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED,
-                        hasFocus = movieHasFocus,
-                        focusElsewhere = seat?.focusElsewhere(movieHasFocus) == true,
-                        frozenByOthers = memory.frozenBesides(ownTokens),
-                    )
-            },
+            memory = memory,
+            lifecycle = lifecycleOwner.lifecycle,
+            seat = seat,
+            isTop = { latestIsTop },
+            screenHasFocus = { movieHasFocus },
+            blocked = { latestPanelOpen || drawerOpen },
             restore = {
                 memory.restoreNow(focusGate, fallback = movieFallback, tag = "detail-movie-refresh")
             },
@@ -2493,11 +2470,7 @@ internal fun SynopsisPanel(
 
     // docs/19 §1.5: the panel owns Left, so the drawer's "focus can't move left" open gesture
     // stands down while it is composed (every caller composes it only while shown).
-    val drawerLeftEdgeSuppressed = LocalDrawerLeftEdgeSuppressed.current
-    DisposableEffect(drawerLeftEdgeSuppressed) {
-        drawerLeftEdgeSuppressed?.value = true
-        onDispose { drawerLeftEdgeSuppressed?.value = false }
-    }
+    OwnDrawerLeft()
 
     LaunchedEffect(open) {
         if (open) requestFocusWithRetry(focusGate) { requester.requestFocus() }

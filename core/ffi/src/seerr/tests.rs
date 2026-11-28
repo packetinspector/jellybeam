@@ -24,6 +24,7 @@ fn seed_session(dir: &std::path::Path, server_url: &str, user_id: &str) {
         mirror_dir: "mirror".to_string(),
         server_version: None,
         server_name: None,
+        lock: None,
     };
     session::add_or_update(dir, saved).expect("seed a session file");
 }

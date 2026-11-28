@@ -36,6 +36,10 @@ pub(crate) struct SessionFile {
     /// [`SessionList::add_or_update`] the same way as [`Self::server_version`].
     #[serde(default)]
     pub server_name: Option<String>,
+    /// docs/33 §2: the account's pattern lock; `None` = unlocked. Carried over on
+    /// [`SessionList::add_or_update`], so signing in again never drops it.
+    #[serde(default)]
+    pub lock: Option<crate::lock::AccountLock>,
 }
 
 impl SessionFile {
@@ -70,7 +74,7 @@ impl SessionList {
     /// `(server_url, user_id)` pair, and makes it active. When replacing,
     /// `mirror_dir` is overwritten with the *existing* entry's value, not
     /// the caller's guess, so a re-authentication never orphans an
-    /// already-synced cache; `server_version`/`server_name` get the same
+    /// already-synced cache; `server_version`/`server_name`/`lock` get the same
     /// carry-over, each only when the caller left it `None`. The address is stored without a
     /// trailing `/`, so the one writer saves one spelling (docs/18 §2.1).
     pub(crate) fn add_or_update(&mut self, mut session: SessionFile) {
@@ -87,12 +91,23 @@ impl SessionList {
             if session.server_name.is_none() {
                 session.server_name = self.sessions[ix].server_name.clone();
             }
+            if session.lock.is_none() {
+                session.lock = self.sessions[ix].lock.clone();
+            }
             self.sessions[ix] = session;
             self.active = ix;
         } else {
             self.sessions.push(session);
             self.active = self.sessions.len() - 1;
         }
+    }
+
+    /// The saved row for the account `(server_url, user_id)` names, however its address is slashed
+    /// (docs/18 §2.1).
+    pub(crate) fn row_mut(&mut self, server_url: &str, user_id: &str) -> Option<&mut SessionFile> {
+        self.sessions
+            .iter_mut()
+            .find(|row| row.is_account(server_url, user_id))
     }
 
     /// Removes an arbitrary saved account, shifting the active index to
@@ -357,6 +372,7 @@ mod tests {
             mirror_dir: mirror_dir_name(server_url, user_id),
             server_version: None,
             server_name: None,
+            lock: None,
         }
     }
 
@@ -583,6 +599,7 @@ mod tests {
         let loaded = load(dir.path()).expect("session should load");
         assert_eq!(loaded.server_version, None);
         assert_eq!(loaded.server_name, None);
+        assert_eq!(loaded.lock, None);
     }
 
     #[test]
@@ -590,9 +607,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut original = sample();
         original.server_name = Some("Living Room Server".to_string());
+        original.lock = crate::lock::AccountLock::new(&crate::lock::PATTERN, "salt".to_string());
+        assert!(original.lock.is_some());
         add_or_update(dir.path(), original.clone()).expect("save session");
         let loaded = load(dir.path()).expect("session should load back");
         assert_eq!(loaded.server_name.as_deref(), Some("Living Room Server"));
+        assert_eq!(loaded.lock, original.lock, "the lock survives a save");
         assert_eq!(loaded, original);
     }
 
@@ -601,6 +621,8 @@ mod tests {
         let mut list = SessionList::default();
         let mut first = sample_for("http://s1.test", "u1");
         first.server_name = Some("Living Room Server".to_string());
+        first.lock = crate::lock::AccountLock::new(&crate::lock::PATTERN, "salt".to_string());
+        let lock = first.lock.clone();
         list.add_or_update(first);
 
         // Re-authenticating builds a fresh `SessionFile` with no name known
@@ -608,6 +630,12 @@ mod tests {
         let replacement = sample_for("http://s1.test", "u1");
         assert_eq!(replacement.server_name, None);
         list.add_or_update(replacement);
+
+        assert!(lock.is_some());
+        assert_eq!(
+            list.sessions[0].lock, lock,
+            "signing in again keeps the lock"
+        );
 
         assert_eq!(
             list.sessions[0].server_name.as_deref(),

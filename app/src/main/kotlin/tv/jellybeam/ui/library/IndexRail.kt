@@ -43,11 +43,11 @@ import kotlinx.coroutines.launch
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
 import tv.jellybeam.LocalRemoteTargets
-import tv.jellybeam.ui.nav.LocalDrawerLeftEdgeSuppressed
 import tv.jellybeam.ui.focus.LocalFocusGate
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.placeByKeys
 import tv.jellybeam.ui.focus.requestFocusWithRetry
+import tv.jellybeam.ui.nav.OwnDrawerLeft
 
 /** docs/16-library-sort-filter.md §4.4: rail column width, wide enough that `1h30` never clips. */
 internal val RAIL_WIDTH = 64.dp
@@ -105,11 +105,7 @@ internal fun IndexRail(
 
     // docs/16 §4.4: Left from the rail focuses the entry's first poster, so the drawer's
     // "move focus Left" gesture stands down while the rail holds focus.
-    val drawerLeftEdgeSuppressed = LocalDrawerLeftEdgeSuppressed.current
-    DisposableEffect(drawerLeftEdgeSuppressed, railFocused) {
-        drawerLeftEdgeSuppressed?.value = railFocused
-        onDispose { drawerLeftEdgeSuppressed?.value = false }
-    }
+    OwnDrawerLeft(railFocused)
 
     /** docs/16 §4.4: [next] becomes the rail's entry and the grid loads and scrolls to it, focus staying on the rail. */
     fun jump(next: Int) {

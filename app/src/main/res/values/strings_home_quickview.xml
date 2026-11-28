@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- QuickView text (docs/32). All-caps mono labels are stored in sentence case and cased in code with
+     uppercaseUi(); server names are passed in verbatim and never cased. -->
+<resources>
+    <!-- Drawer entry directly under Home (docs/32 §2). -->
+    <string name="drawer_quickview">QuickView</string>
+
+    <!-- In progress (docs/32 §1.2). -->
+    <string name="quickview_in_progress">In progress</string>
+    <string name="quickview_in_progress_caption">Last watched first</string>
+    <string name="quickview_empty_board">Nothing in progress. Pick something below.</string>
+    <string name="quickview_caught_up">Caught up</string>
+    <string name="quickview_movie">Movie</string>
+
+    <!-- When a row was last watched (docs/32 §1.2); yesterday and N days ago are the library readout's, the fallback past six days a short date. -->
+    <string name="quickview_when_tonight">Tonight</string>
+
+    <!-- Runtimes are the cards' ("12m", "1h 2m"); "about" totals are rounded to ten minutes (docs/32 §1.5). -->
+    <string name="quickview_about">about %1$s</string>
+    <string name="quickview_ends">ends %1$s</string>
+    <string name="quickview_first_ends">E1 ends %1$s</string>
+
+    <!-- Closed row's second line (docs/32 §1.2): %1$s is the S/E label. -->
+    <string name="quickview_line_next_se">Next %1$s</string>
+    <string name="quickview_line_next">Next</string>
+
+    <!-- Fact line (docs/32 §1.5). -->
+    <string name="quickview_fact_left_in_season">%1$d to watch in season %2$d</string>
+    <string name="quickview_fact_left_in_season_about">%1$d to watch in season %2$d · %3$s</string>
+    <string name="quickview_fact_last_ones">%1$d left · then the show is over</string>
+    <string name="quickview_fact_left_skipped">%1$d to watch in season %2$d, %3$d of them skipped</string>
+
+    <!-- Buttons on an open row (docs/32 §1.3): %1$s is the episode token ("E17"), %2$s a time. -->
+    <string name="quickview_btn_resume_time">Resume %1$s · %2$s</string>
+    <string name="quickview_btn_restart">Restart %1$s</string>
+    <string name="quickview_btn_restart_bare">Restart</string>
+    <string name="quickview_btn_play_runtime">Play %1$s · %2$s</string>
+    <string name="quickview_btn_play">Play %1$s</string>
+    <string name="quickview_btn_episode_runtime">%1$s · %2$s</string>
+    <string name="quickview_btn_skipped">%1$s · skipped</string>
+    <string name="quickview_btn_random">Random episode</string>
+    <string name="quickview_btn_all">All episodes</string>
+    <string name="quickview_btn_details">Details</string>
+    <string name="quickview_btn_movie_resume">Resume · ends %1$s</string>
+
+    <!-- Episode map labels (docs/32 §1.4). -->
+    <string name="quickview_map_season">S%1$d · %2$s of %3$d</string>
+    <string name="quickview_map_each_tick">1 tick = %1$d eps</string>
+    <string name="quickview_map_movie">%1$s in of %2$s</string>
+    <string name="quickview_map_movie_in">%1$s in</string>
+    <string name="quickview_map_to_watch">%1$d to watch</string>
+
+    <!-- Season map (docs/32 §1.4). -->
+    <string name="quickview_score_episodes">%1$s of %2$s\nepisodes</string>
+    <string name="quickview_seasons_earlier">◀ %1$d earlier</string>
+    <string name="quickview_season_label">Season %1$d</string>
+    <string name="quickview_seasons_more">%1$d more ▶</string>
+
+    <!-- Recently added (docs/32 §1.6). -->
+    <string name="quickview_new_title">Recently added</string>
+    <string name="quickview_new_caption">Not started yet · new episodes of your shows are in the list above</string>
+    <string name="quickview_new_movies">New movies</string>
+    <string name="quickview_new_shows">New shows</string>
+    <string name="quickview_more_movies">More movies</string>
+    <string name="quickview_more_shows">More shows</string>
+    <string name="quickview_more_movies_title">All movies</string>
+    <string name="quickview_more_shows_title">All shows</string>
+    <string name="quickview_more_facts">Every one, newest first · sort and filter there</string>
+    <string name="quickview_info_show">Show</string>
+
+    <!-- Your libraries (docs/32 §1.7). -->
+    <string name="quickview_libraries_title">Your libraries</string>
+    <string name="quickview_chips_caption">Pick by how long you have</string>
+    <string name="quickview_chip_under30">Under 30 min</string>
+    <string name="quickview_chip_hour">About an hour</string>
+    <string name="quickview_chip_movie_night">Movie night</string>
+    <string name="quickview_chip_ends_by">ends by %1$s</string>
+    <string name="quickview_chip_under30_info">Shows with unwatched episodes under 30 min, and short movies · newest added first</string>
+    <string name="quickview_chip_hour_info">Shows with unwatched episodes of 45 to 75 min, and movies that long · newest added first</string>
+    <string name="quickview_chip_movie_night_info">Unwatched movies that finish by %1$s · change the time or add genres on the next page</string>
+    <string name="quickview_lib_watched_not">%1$s watched · %2$s not</string>
+    <plurals name="quickview_lib_watched_of">
+        <item quantity="one">%1$s of %2$s episode</item>
+        <item quantity="other">%1$s of %2$s episodes</item>
+    </plurals>
+    <string name="quickview_lib_in_progress">%1$d in progress</string>
+    <string name="quickview_lib_unwatched">%1$s unwatched</string>
+
+    <!-- Shuffle chooser (docs/32 §1.8). -->
+    <string name="quickview_shuffle_favorites_name">Favorite shows</string>
+    <string name="quickview_shuffle_kind_collection">Collection</string>
+    <plurals name="quickview_shuffle_shows">
+        <item quantity="one">%1$d show</item>
+        <item quantity="other">%1$d shows</item>
+    </plurals>
+    <string name="quickview_shuffle_panel_title">Play a random episode from…</string>
+    <string name="quickview_shuffle_panel_hint">Your last pick is already selected, so it\'s two presses next time.</string>
+    <string name="quickview_shuffle_panel_footer">OK plays · Back closes</string>
+</resources>

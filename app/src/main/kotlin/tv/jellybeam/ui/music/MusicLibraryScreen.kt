@@ -43,7 +43,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -57,7 +56,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import java.time.LocalDate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -71,6 +69,8 @@ import tv.jellybeam.player.music.MusicSource
 import tv.jellybeam.ui.cards.ArtSource
 import tv.jellybeam.ui.cards.focusRing
 import tv.jellybeam.ui.common.ActiveWhileTop
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.monoStyle
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.FocusRestorer
 import tv.jellybeam.ui.focus.LocalFocusGate
@@ -78,10 +78,10 @@ import tv.jellybeam.ui.focus.LocalFocusSeat
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.placeByKeys
-import tv.jellybeam.ui.focus.refreshGuardEligible
 import tv.jellybeam.ui.focus.rememberFocusMemory
 import tv.jellybeam.ui.focus.rememberRefreshRestoreOwner
 import tv.jellybeam.ui.focus.restoreNow
+import tv.jellybeam.ui.focus.restoreOnRefresh
 import tv.jellybeam.ui.focus.withPlacement
 import tv.jellybeam.ui.library.IndexRailModel
 import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
@@ -144,19 +144,13 @@ internal fun MusicLibraryScreen(
 
     // docs/15 §3: a refresh that dropped the focused row re-places focus, never while focus sits elsewhere in the window (drawer, music bar).
     LaunchedEffect(state.items) {
-        refreshOwner.onContentChanged(
+        refreshOwner.restoreOnRefresh(
             scope = scope,
-            frame = { withFrameNanos {} },
-            eligible = { own ->
-                refreshGuardEligible(
-                    isTop = latestIsTop,
-                    seeded = memory.seeded,
-                    resumed = lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED,
-                    hasFocus = screenHasFocus,
-                    focusElsewhere = seat?.focusElsewhere(screenHasFocus) == true,
-                    frozenByOthers = memory.frozenBesides(own),
-                )
-            },
+            memory = memory,
+            lifecycle = lifecycleOwner.lifecycle,
+            seat = seat,
+            isTop = { latestIsTop },
+            screenHasFocus = { screenHasFocus },
             restore = { memory.restoreNow(focusGate, fallback = fallback, tag = "music-library-refresh") },
         )
     }

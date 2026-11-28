@@ -39,15 +39,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.focusGroup
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.toRect
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.node.LayoutAwareModifierNode
-import androidx.compose.ui.node.ModifierNodeElement
-import androidx.compose.ui.relocation.BringIntoViewModifierNode
-import androidx.compose.ui.relocation.bringIntoView
-import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -67,6 +58,7 @@ import tv.jellybeam.i18n.uppercaseUi
 import tv.jellybeam.ui.cards.focusRing
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.focusKey
+import tv.jellybeam.ui.focus.bringZoneIntoView
 
 /** docs/15-focus-and-selection.md §5's shared focus-memory holder, threaded to every row/chip in
  * this package without a per-call-site parameter. Provided once in [SettingsScreen]; `null`
@@ -503,7 +495,7 @@ internal fun ChipFieldRow(label: String, description: String, key: String, modif
             .heightIn(min = SETTINGS_CHIP_ROW_HEIGHT)
             // A focused chip would scroll only its own bounds, leaving the last row's ring and
             // description below the pane edge; one request widened to the row avoids a second scroll.
-            .then(WholeRowBringIntoView)
+            .bringZoneIntoView(downToChild = false)
             .background(JellybeamTheme.SurfaceRaised, RoundedCornerShape(ROW_CORNER))
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
@@ -552,30 +544,6 @@ internal fun ChipFieldRow(label: String, description: String, key: String, modif
             style = settingsDescriptionStyle(),
         )
     }
-}
-
-/** Widens a child's bring-into-view request to this node's full bounds before passing it up, so
- * the enclosing scrollable runs one scroll that shows the whole row. */
-private class WholeRowBringIntoViewNode : Modifier.Node(), BringIntoViewModifierNode, LayoutAwareModifierNode {
-    private var size = IntSize.Zero
-
-    override fun onRemeasured(size: IntSize) {
-        this.size = size
-    }
-
-    override suspend fun bringIntoView(childCoordinates: LayoutCoordinates, boundsProvider: () -> Rect?) {
-        bringIntoView { size.toSize().toRect() }
-    }
-}
-
-private object WholeRowBringIntoView : ModifierNodeElement<WholeRowBringIntoViewNode>() {
-    override fun create() = WholeRowBringIntoViewNode()
-
-    override fun update(node: WholeRowBringIntoViewNode) = Unit
-
-    override fun hashCode() = 0
-
-    override fun equals(other: Any?) = other === this
 }
 
 /**

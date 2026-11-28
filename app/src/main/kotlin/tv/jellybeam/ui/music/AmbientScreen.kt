@@ -37,6 +37,8 @@ import tv.jellybeam.ui.cards.ArtSource
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.monoStyle
 
 private val AmbientGround = Color(0xFF0B0908)
 private val AMBIENT_ART = 200.dp

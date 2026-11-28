@@ -29,6 +29,8 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 import uniffi.jellybeam_core.AccountEpochs
 import uniffi.jellybeam_core.AccountIdentity
+import uniffi.jellybeam_core.LockAttempt
+import uniffi.jellybeam_core.LockStep
 import uniffi.jellybeam_core.AccountInfo
 import uniffi.jellybeam_core.AlbumSummary
 import uniffi.jellybeam_core.ArtistScope
@@ -90,6 +92,8 @@ import uniffi.jellybeam_core.SeriesSummary
 import uniffi.jellybeam_core.ServerDetails
 import uniffi.jellybeam_core.ServerInfoSnapshot
 import uniffi.jellybeam_core.Settings
+import uniffi.jellybeam_core.ShuffleSource
+import uniffi.jellybeam_core.ShuffleSourceRef
 import uniffi.jellybeam_core.SongSource
 import uniffi.jellybeam_core.SortOrder
 import uniffi.jellybeam_core.StillWatchingDecision
@@ -184,6 +188,16 @@ interface CoreGateway {
     @Throws(CoreException::class)
     suspend fun removeSession(index: UInt): Boolean
 
+    /** docs/33 §2: the core keeps only a salted hash of [steps]. */
+    @Throws(CoreException::class)
+    suspend fun setAccountLock(account: AccountIdentity, steps: List<LockStep>)
+
+    @Throws(CoreException::class)
+    suspend fun tryAccountLock(account: AccountIdentity, steps: List<LockStep>): LockAttempt
+
+    @Throws(CoreException::class)
+    suspend fun removeAccountLock(account: AccountIdentity)
+
     @Throws(CoreException::class)
     suspend fun openMirror()
 
@@ -194,6 +208,13 @@ interface CoreGateway {
 
     /** docs/25 §4.3: the snapshot for [layout], the layout the caller will draw. */
     suspend fun homeSnapshot(layout: HomeLayout): HomeSnapshot
+
+    /** docs/32 §1.8: the Shuffle chooser's sources, read once when it opens; empty before the mirror opens. */
+    suspend fun quickViewShuffleSources(): List<ShuffleSource>
+
+    /** docs/32 §1.8: a random episode id from [source], `null` when nothing is pickable; throws before the mirror opens. */
+    @Throws(CoreException::class)
+    suspend fun quickViewPick(source: ShuffleSourceRef): String?
 
     suspend fun isSyncing(): Boolean
 
@@ -989,8 +1010,7 @@ internal class RealCoreGateway(
         }
 
     /** docs/18 §2.1: runs inside the IO block as the FFI returns, so a caller cancelled meanwhile still opens the quiet window. */
-    private fun noteReauthorized(account: AccountInfo) =
-        authorizationRecovery.noteReauthorized(AccountIdentity(serverUrl = account.serverUrl, userId = account.userId))
+    private fun noteReauthorized(account: AccountInfo) = authorizationRecovery.noteReauthorized(account.identity)
 
     override suspend fun discoverServers(): List<DiscoveredServer> =
         ffi("ffi.discoverServers") { discoverServers() }
@@ -1012,6 +1032,15 @@ internal class RealCoreGateway(
 
     override suspend fun removeSession(index: UInt): Boolean =
         accountChange { ffi("ffi.removeSession") { removeSession(index) } }
+
+    override suspend fun setAccountLock(account: AccountIdentity, steps: List<LockStep>) =
+        ffi("ffi.setAccountLock") { setAccountLock(account, steps) }
+
+    override suspend fun tryAccountLock(account: AccountIdentity, steps: List<LockStep>): LockAttempt =
+        ffi("ffi.tryAccountLock") { tryAccountLock(account, steps) }
+
+    override suspend fun removeAccountLock(account: AccountIdentity) =
+        ffi("ffi.removeAccountLock") { removeAccountLock(account) }
 
     override suspend fun openMirror() {
         // docs/07 §5: the listener must be live before the mirror opens, or the first views events are lost.
@@ -1047,6 +1076,12 @@ internal class RealCoreGateway(
 
     override suspend fun homeSnapshot(layout: HomeLayout): HomeSnapshot =
         ffi("ffi.homeSnapshot") { homeSnapshot(layout) }
+
+    override suspend fun quickViewShuffleSources(): List<ShuffleSource> =
+        ffi("ffi.quickviewShuffleSources") { quickviewShuffleSources() }
+
+    override suspend fun quickViewPick(source: ShuffleSourceRef): String? =
+        ffi("ffi.quickviewPick") { quickviewPick(source) }
 
     override suspend fun isSyncing(): Boolean =
         ffi("ffi.isSyncing") { isSyncing() }
@@ -1640,6 +1675,8 @@ private fun changeEventKind(event: ChangeEvent): String = when (event) {
     ChangeEvent.ViewsChanged -> "views_changed"
     ChangeEvent.Refresh -> "refresh"
 }
+
+internal val AccountInfo.identity: AccountIdentity get() = AccountIdentity(serverUrl = serverUrl, userId = userId)
 
 /** [ChangeEvent]'s `sync.change` `n` field: the id count for the two list-carrying variants, `0`
  * for the two that carry none. */

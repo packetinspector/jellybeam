@@ -42,6 +42,8 @@ import tv.jellybeam.player.music.MusicSource
 import tv.jellybeam.ui.cards.ArtSource
 import tv.jellybeam.ui.cards.CardArtImage
 import tv.jellybeam.ui.common.ActiveWhileTop
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.monoStyle
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.FocusRestorer
 import tv.jellybeam.ui.focus.asFocusTarget

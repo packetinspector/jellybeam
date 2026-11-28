@@ -27,6 +27,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import tv.jellybeam.ui.music.AmbientStyle
 import uniffi.jellybeam_core.HomeLayout
+import uniffi.jellybeam_core.QuickViewSettings
 import uniffi.jellybeam_core.LanguageSettings
 import uniffi.jellybeam_core.OsdDetailSetting
 import uniffi.jellybeam_core.PlaybackQuality
@@ -193,6 +194,7 @@ fun defaultSettings(): Settings = Settings(
     diagnosticLoggingEnabled = false,
     crashReportsEnabled = true,
     homeLayout = HomeLayout.CLASSIC,
+    quickview = QuickViewSettings(shuffleSources = emptyList()),
 )
 
 /** Which entry of [options] is [current], or `-1` if none is (e.g. a stale `startupScreenViewId`

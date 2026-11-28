@@ -279,6 +279,10 @@ pub(crate) fn spawn(
         Arc::downgrade(&state),
         state.user_state_requested.clone(),
     ));
+    tokio::spawn(index_group_builder(
+        Arc::downgrade(&state),
+        state.index_group_requested.0.clone(),
+    ));
     tokio::spawn(bus_listener(Arc::downgrade(&state), bus));
     tokio::spawn(reconcile_timer(Arc::downgrade(&state), presence));
 }
@@ -305,6 +309,19 @@ async fn next_up_refresher(state: Weak<MirrorState>, requested: Arc<tokio::sync:
         refresh_next_up(&s).await;
         drop(s);
         tokio::time::sleep(NEXT_UP_COOLDOWN).await;
+    }
+}
+
+/// docs/25 §4.8: builds the index groups no open builds (a layout's own) when a screen asks;
+/// the request coalesces in its `Notify`. No timer, so a viewer who never asks pays nothing:
+/// its `WakeOnDrop` sends the wake that ends it.
+async fn index_group_builder(state: Weak<MirrorState>, requested: Arc<tokio::sync::Notify>) {
+    loop {
+        requested.notified().await;
+        let Some(s) = state.upgrade() else { break };
+        for group in IndexGroup::ALL.into_iter().filter(|g| !g.app_wide()) {
+            ensure_index_group(&s, group).await;
+        }
     }
 }
 
@@ -785,17 +802,23 @@ async fn sync_resume(state: &MirrorState) {
 }
 
 /// Builds a deferred [`IndexGroup`] once (docs/25 §4.8), then emits a `Refresh` so screens
-/// re-query what it gates. A no-op once built.
+/// re-query what it gates. A failed layout group (not app-wide) is marked and not retried this
+/// session, so its queries run unindexed instead of a screen waiting forever (docs/32 §3); a
+/// failed app-wide group stays unmarked. A no-op once built or marked.
 pub(crate) async fn ensure_index_group(state: &MirrorState, group: IndexGroup) {
-    if state.index_group_ready(group) {
+    if state.index_group_usable(group) {
         return;
     }
-    if state.writer.build_index_group(group).await {
-        state
-            .ready_index_groups
-            .fetch_or(group.bit(), Ordering::AcqRel);
-        let _ = state.changes_tx.send(MirrorChange::Refresh);
-    }
+    let bits = if state.writer.build_index_group(group).await {
+        &state.ready_index_groups
+    } else if !group.app_wide() {
+        tracing::warn!(?group, "index group unbuilt; its queries run unindexed");
+        &state.failed_index_groups
+    } else {
+        return;
+    };
+    bits.fetch_or(group.bit(), Ordering::AcqRel);
+    let _ = state.changes_tx.send(MirrorChange::Refresh);
 }
 
 /// Makes the mirror's favorite flags match the server's per-user favorites list, since
@@ -837,7 +860,7 @@ pub(crate) async fn sync_favorites(state: &MirrorState) {
                 return;
             }
         };
-        start_index += u32::try_from(result.items.len()).unwrap_or(u32::MAX);
+        start_index += crate::count_u32(result.items.len());
         ids.extend(
             result
                 .items
@@ -885,6 +908,19 @@ pub(crate) async fn refresh_next_up(state: &MirrorState) {
             // `WriteCmd::SetNextUpIds`): membership/order can change with no item DTO
             // changing, which the per-item upsert change event above can't catch.
             state.writer.set_next_up_ids(ids).await;
+            // docs/32 §1.2: a moved list signals itself; an unchanged one can only end a Pending
+            // row whose series was watched since the previous write.
+            if let Some(previous) = state.record_next_up_write(chrono::Utc::now()) {
+                if state.index_group_usable(IndexGroup::QuickView)
+                    && read_blocking(&state.read_pool, "watched since", move |c| {
+                        Ok(!crate::query::watched_since(c, previous, 1).is_empty())
+                    })
+                    .await
+                    .unwrap_or(false)
+                {
+                    let _ = state.changes_tx.send(MirrorChange::Refresh);
+                }
+            }
         }
         Err(e) => tracing::error!(error = %e, "failed to fetch next up"),
     }
@@ -4637,6 +4673,216 @@ mod tests {
         assert!(
             changes.try_recv().is_err(),
             "an already-built mirror signals nothing"
+        );
+    }
+
+    /// docs/32 §3: QuickView's request builds its group off the caller's thread and signals a
+    /// `Refresh`; until then the request answers false.
+    #[tokio::test]
+    async fn a_quickview_request_builds_its_group_and_signals_a_refresh() {
+        let server = MockServer::start().await;
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::new(client);
+        for group in [IndexGroup::Favorites, IndexGroup::LatestWatched] {
+            ensure_index_group(&mirror.state, group).await;
+        }
+        tokio::spawn(index_group_builder(
+            Arc::downgrade(&mirror.state),
+            mirror.state.index_group_requested.0.clone(),
+        ));
+        let mut changes = mirror.state.changes_tx.subscribe();
+        let handle = crate::Mirror {
+            inner: mirror.state.clone(),
+        };
+        let now = chrono::Utc::now();
+        assert!(!handle.request_quickview_indexes(now));
+        let change = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+            .await
+            .expect("a change within 5 s");
+        assert!(matches!(change, Ok(MirrorChange::Refresh)));
+        assert!(mirror.state.index_group_ready(IndexGroup::QuickView));
+        assert!(handle.request_quickview_indexes(now));
+    }
+
+    /// Zero idle cost: the builder waits with no timer, and dropping its mirror ends it.
+    #[tokio::test]
+    async fn the_index_group_builder_ends_when_its_mirror_drops() {
+        let server = MockServer::start().await;
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::new(client);
+        let task = tokio::spawn(index_group_builder(
+            Arc::downgrade(&mirror.state),
+            mirror.state.index_group_requested.0.clone(),
+        ));
+        drop(mirror);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the builder ends within 5 s")
+            .expect("no panic");
+    }
+
+    /// A group whose build fails is marked usable for the session, so QuickView never waits on
+    /// it forever, and the failure signals a `Refresh` like a success.
+    #[tokio::test]
+    async fn a_failed_index_build_leaves_its_group_usable_unindexed() {
+        let server = MockServer::start().await;
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::new(client);
+        {
+            let conn = rusqlite::Connection::open(&mirror.state.db_path).expect("open");
+            conn.execute_batch("ALTER TABLE items RENAME TO items_gone;")
+                .expect("break");
+        }
+        let mut changes = mirror.state.changes_tx.subscribe();
+        ensure_index_group(&mirror.state, IndexGroup::QuickView).await;
+        assert!(!mirror.state.index_group_ready(IndexGroup::QuickView));
+        assert!(mirror.state.index_group_usable(IndexGroup::QuickView));
+        assert!(matches!(changes.try_recv(), Ok(MirrorChange::Refresh)));
+    }
+
+    /// The `meta` keys, sorted.
+    fn meta_keys(state: &MirrorState) -> Vec<String> {
+        let conn = rusqlite::Connection::open(&state.db_path).expect("open");
+        let mut stmt = conn
+            .prepare("SELECT key FROM meta ORDER BY key")
+            .expect("prepare");
+        let keys = stmt
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .expect("rows");
+        keys
+    }
+
+    /// docs/32 §1.2, zero idle cost: with QuickView never opened, a Next Up refresh writes only
+    /// `next_up_ids` and records no write time.
+    #[tokio::test]
+    async fn a_next_up_refresh_before_quickview_opens_writes_only_next_up_ids() {
+        let server = MockServer::start().await;
+        server.route(
+            "/Shows/NextUp",
+            &[],
+            json!({ "Items": [movie_json("33333333-3333-3333-3333-333333333333", "E")] }),
+        );
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::new(client);
+        let before = meta_keys(&mirror.state);
+        refresh_next_up(&mirror.state).await;
+        mirror.state.writer.barrier().await;
+        let added: Vec<String> = meta_keys(&mirror.state)
+            .into_iter()
+            .filter(|k| !before.contains(k))
+            .collect();
+        assert_eq!(added, ["next_up_ids"]);
+        assert_eq!(mirror.state.next_up_written_ms.load(Ordering::Acquire), 0);
+    }
+
+    /// Zero idle cost, table v4: once QuickView opened, an unchanged Next Up write signals a
+    /// `Refresh` only when a series was watched since the previous write (a Pending row can
+    /// end); before QuickView opens, nothing.
+    #[tokio::test]
+    async fn an_unchanged_next_up_write_signals_a_refresh_only_after_a_watch_since_the_last() {
+        let server = MockServer::start().await;
+        server.route("/Shows/NextUp", &[], json!({ "Items": [] }));
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::new(client);
+        for group in IndexGroup::ALL {
+            ensure_index_group(&mirror.state, group).await;
+        }
+        let mut changes = mirror.state.changes_tx.subscribe();
+        let write = || async {
+            refresh_next_up(&mirror.state).await;
+            mirror.state.writer.barrier().await;
+        };
+        write().await;
+        while changes.try_recv().is_ok() {}
+        write().await;
+        assert!(changes.try_recv().is_err(), "never opened");
+        let handle = crate::Mirror {
+            inner: mirror.state.clone(),
+        };
+        assert!(handle.request_quickview_indexes(chrono::Utc::now()));
+        write().await;
+        assert!(changes.try_recv().is_err(), "unchanged, nothing watched");
+        {
+            let conn = rusqlite::Connection::open(&mirror.state.db_path).expect("open");
+            conn.execute_batch(
+                "INSERT INTO items (id, item_type, series_id, played, last_played_date, dto, \
+                 updated_at) VALUES ('e1', 'Episode', 'show', 1, '2099-01-01T00:00:00Z', '{}', 0);",
+            )
+            .expect("seed");
+        }
+        write().await;
+        assert!(matches!(changes.try_recv(), Ok(MirrorChange::Refresh)));
+        assert!(changes.try_recv().is_err(), "one Refresh");
+    }
+
+    /// docs/32 §1.2, table v4: once QuickView opened, a series watched after its open time is
+    /// listed for a Pending row until the next Next Up write.
+    #[tokio::test]
+    async fn a_series_watched_after_quickview_opens_is_listed_until_the_next_up_write() {
+        let server = MockServer::start().await;
+        server.route("/Shows/NextUp", &[], json!({ "Items": [] }));
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::new(client);
+        for group in [
+            IndexGroup::Favorites,
+            IndexGroup::LatestWatched,
+            IndexGroup::QuickView,
+        ] {
+            ensure_index_group(&mirror.state, group).await;
+        }
+        let handle = crate::Mirror {
+            inner: mirror.state.clone(),
+        };
+        assert!(
+            handle.watched_since_next_up_write(24).is_empty(),
+            "never opened"
+        );
+        let opened = crate::parse_rfc3339("2026-01-01T00:00:00Z").expect("date");
+        assert!(handle.request_quickview_indexes(opened));
+        {
+            let conn = rusqlite::Connection::open(&mirror.state.db_path).expect("open");
+            conn.execute_batch(
+                "INSERT INTO items (id, item_type, series_id, played, last_played_date, dto, \
+                 updated_at) VALUES \
+                 ('e5', 'Episode', 'show-s', 1, '2026-06-01T00:00:00Z', '{}', 0), \
+                 ('old', 'Episode', 'show-o', 1, '2025-12-01T00:00:00Z', '{}', 0);",
+            )
+            .expect("seed");
+        }
+        let listed = |handle: &crate::Mirror| -> Vec<String> {
+            handle
+                .watched_since_next_up_write(24)
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(listed(&handle), ["e5"]);
+        refresh_next_up(&mirror.state).await;
+        mirror.state.writer.barrier().await;
+        assert!(listed(&handle).is_empty());
+    }
+
+    /// docs/25 §4.8: an app-wide group whose build fails stays unbuilt and unmarked, as before
+    /// QuickView, so Classic's readers keep their indexed-only path.
+    #[tokio::test]
+    async fn a_failed_app_wide_index_build_marks_nothing() {
+        let server = MockServer::start().await;
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::new(client);
+        {
+            let conn = rusqlite::Connection::open(&mirror.state.db_path).expect("open");
+            conn.execute_batch("ALTER TABLE items RENAME TO items_gone;")
+                .expect("break");
+        }
+        let mut changes = mirror.state.changes_tx.subscribe();
+        ensure_index_group(&mirror.state, IndexGroup::Favorites).await;
+        assert_eq!(mirror.state.failed_index_groups.load(Ordering::Acquire), 0);
+        assert!(!mirror.state.index_group_usable(IndexGroup::Favorites));
+        assert!(
+            changes.try_recv().is_err(),
+            "no Refresh for an unbuilt app-wide group"
         );
     }
 

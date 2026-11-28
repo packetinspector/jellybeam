@@ -113,6 +113,8 @@ object AppGraph {
     lateinit var gateway: CoreGateway
         private set
 
+    internal val lockGate = LockGate()
+
     /** docs/31 §9: the remote command listener, built with [gateway]; MainActivity attaches its UI port here. */
     internal lateinit var remoteControl: RemoteControlBridge
         private set
@@ -319,6 +321,7 @@ object AppGraph {
 
             override fun onActivityStopped(activity: Activity) {
                 startedActivityCount--
+                if (leftTheScreen(startedActivityCount, activity.isChangingConfigurations)) AppForeground.visit.intValue++
                 if (startedActivityCount == 0) {
                     diag.event("app.background")
                     diag.flush()

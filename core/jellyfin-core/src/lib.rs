@@ -8,6 +8,7 @@ mod event_bus;
 mod playback;
 mod reporting;
 
+pub use backoff::{random_u64, splitmix64};
 pub use device_profile::{
     allow_ass_sidecars, android_tv_profile, profile_miss, AndroidTvCaps, MissKind, ProfileMiss,
     RawDeviceProfile, Verdict, VideoCodec, VideoCodecCaps, VideoProfileLevel,

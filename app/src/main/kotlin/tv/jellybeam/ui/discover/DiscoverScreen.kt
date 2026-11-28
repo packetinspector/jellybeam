@@ -34,7 +34,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -48,7 +47,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
@@ -64,10 +62,10 @@ import tv.jellybeam.ui.focus.LocalFocusGate
 import tv.jellybeam.ui.focus.LocalFocusSeat
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
-import tv.jellybeam.ui.focus.refreshGuardEligible
 import tv.jellybeam.ui.focus.rememberFocusMemory
 import tv.jellybeam.ui.focus.rememberRefreshRestoreOwner
 import tv.jellybeam.ui.focus.restoreNow
+import tv.jellybeam.ui.focus.restoreOnRefresh
 import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
 import tv.jellybeam.ui.settings.SettingsChip
 import uniffi.jellybeam_core.SeerrBrowseKind
@@ -177,20 +175,14 @@ fun DiscoverScreen(
         }
     }
     LaunchedEffect(state.rows) {
-        refreshOwner.onContentChanged(
+        refreshOwner.restoreOnRefresh(
             scope = scope,
-            frame = { withFrameNanos {} },
-            eligible = { ownTokens ->
-                !drawerOpen &&
-                    refreshGuardEligible(
-                        isTop = latestIsTop,
-                        seeded = memory.seeded,
-                        resumed = lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED,
-                        hasFocus = discoverHasFocus,
-                        focusElsewhere = seat?.focusElsewhere(discoverHasFocus) == true,
-                        frozenByOthers = memory.frozenBesides(ownTokens),
-                    )
-            },
+            memory = memory,
+            lifecycle = lifecycleOwner.lifecycle,
+            seat = seat,
+            isTop = { latestIsTop },
+            screenHasFocus = { discoverHasFocus },
+            blocked = { drawerOpen },
             restore = { memory.restoreNow(focusGate, fallback = discoverFallback, tag = "discover-refresh") },
         )
     }

@@ -15,6 +15,7 @@ mod error;
 pub mod glide;
 mod home;
 mod library_prefs;
+mod lock;
 mod music;
 mod music_playback;
 mod next_episode;
@@ -77,10 +78,10 @@ pub use types::{
     BrowseRead, Card, ChangeEvent, ChapterInfoFfi, Decade, DeviceCaps, EmbeddedSubtitleFfi,
     EpisodeNeighbors, ExternalSubtitleFfi, FailedTrackFfi, GridCounts, GridFilters, GridGroup,
     GridSort, GridSortField, ImageKind, ImageUrlPrefix, ItemDetail, LibraryGridPrefs, LiveSort,
-    MediaSegment, MediaSegmentKind, MediaStreamInfo, MediaStreamKind, MirrorItemCounts,
-    MirrorLibrary, MirrorStats, MusicArtistRow, MusicGenreRow, PersonInfo, PlayMethodFfi,
-    PlaybackOsdDetail, PlaybackPlan, PlaybackRequest, QuickConnectSession, ServerDetails,
-    ServerInfoSnapshot, SongSource, SortOrder, StatusFilter, SubtitleActionFfi,
+    LockAttempt, LockStep, MediaSegment, MediaSegmentKind, MediaStreamInfo, MediaStreamKind,
+    MirrorItemCounts, MirrorLibrary, MirrorStats, MusicArtistRow, MusicGenreRow, PersonInfo,
+    PlayMethodFfi, PlaybackOsdDetail, PlaybackPlan, PlaybackRequest, QuickConnectSession,
+    ServerDetails, ServerInfoSnapshot, SongSource, SortOrder, StatusFilter, SubtitleActionFfi,
     SubtitleDeliveryFfi, TrackDecisionFfi, TrackDeliveryFfi, TrackIdentityFfi, TrackInfo,
     TrackKindFfi, TrackMemoryFfi, TrackRowFfi, TranscodeCauseFfi, TranscodeStreamsFfi,
     TrickplayMetaFfi, TrickplayTileFfi, VideoCaps, VideoCodecId, ViewSnapshot, WatchedFilter,
@@ -95,6 +96,29 @@ pub fn favorites_view(name: String) -> ViewSnapshot {
         name,
         kind: types::ViewKind::Library,
         collection_type: Some("favorites".to_string()),
+    }
+}
+
+/// docs/32 §1.9: a QuickView list as a library view that Library pages; Kotlin recognises a
+/// band by collection type `"quickview"` and passes its sort, while All movies / All shows are
+/// `"movies"` / `"tvshows"` pages with their own sort and filters. `name` is the app's localized
+/// label.
+#[uniffi::export]
+pub fn quickview_list_view(list: media_cache::QuickList, name: String) -> ViewSnapshot {
+    let collection_type = match list {
+        media_cache::QuickList::Band { .. } => "quickview",
+        media_cache::QuickList::All {
+            kind: media_cache::NewKind::Movies,
+        } => "movies",
+        media_cache::QuickList::All {
+            kind: media_cache::NewKind::Shows,
+        } => "tvshows",
+    };
+    ViewSnapshot {
+        id: list.view_id().to_string(),
+        name,
+        kind: types::ViewKind::Library,
+        collection_type: Some(collection_type.to_string()),
     }
 }
 

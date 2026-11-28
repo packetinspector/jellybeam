@@ -544,6 +544,9 @@ pub struct Settings {
     #[serde(default = "default_remote_control_enabled")]
     #[uniffi(default = true)]
     pub remote_control_enabled: bool,
+    /// docs/32 §1.8: QuickView's own settings (docs/25 §4.7).
+    #[serde(default)]
+    pub quickview: crate::home::QuickViewSettings,
 }
 
 impl Default for Settings {
@@ -600,6 +603,7 @@ impl Default for Settings {
             visualizer_auto_change: default_visualizer_auto_change(),
             ambient_style: default_ambient_style(),
             remote_control_enabled: default_remote_control_enabled(),
+            quickview: crate::home::QuickViewSettings::default(),
         }
     }
 }
@@ -764,6 +768,15 @@ mod tests {
             visualizer_pattern: "fire".to_owned(),
             visualizer_auto_change: false,
             ambient_style: "visualizer".to_owned(),
+            quickview: crate::home::QuickViewSettings {
+                shuffle_sources: vec![crate::home::quickview::SavedShuffleSource {
+                    account_key: "mirror-0000000000000001".to_owned(),
+                    source: media_cache::ShuffleSourceRef {
+                        kind: media_cache::ShuffleKind::Collection,
+                        id: "boxset-1".to_owned(),
+                    },
+                }],
+            },
         }
     }
 
@@ -1190,6 +1203,32 @@ mod tests {
         raw.as_object_mut().expect("object").remove("accent_color");
         let loaded = load_from_json(raw);
         assert_eq!(loaded.accent_color, "pistacchio");
+    }
+
+    /// docs/32 §1.8: the per-account Shuffle sources round-trip, and a file without them loads
+    /// with none.
+    #[test]
+    fn quickview_shuffle_sources_round_trip_and_default_to_none() {
+        let saved = sample();
+        let json = serde_json::to_value(&saved).expect("serialize");
+        assert_eq!(
+            json["quickview"]["shuffle_sources"][0]["source"]["kind"],
+            "collection"
+        );
+        assert_eq!(load_from_json(json).quickview, saved.quickview);
+        let mut stored = legacy_base();
+        stored["quickview"] = json!({"shuffle_sources": [{"account_key": "mirror-1",
+            "source": {"kind": "genre", "id": "Drama"}}]});
+        assert_eq!(
+            load_from_json(stored).quickview.shuffle_sources[0]
+                .source
+                .kind,
+            media_cache::ShuffleKind::Genre,
+            "a file saved before the shared source type still loads"
+        );
+        let mut raw = serde_json::to_value(Settings::default()).expect("serialize");
+        raw.as_object_mut().expect("object").remove("quickview");
+        assert!(load_from_json(raw).quickview.shuffle_sources.is_empty());
     }
 
     /// Pins the visualizer keys' JSON shape at non-default values (docs/30 §8).

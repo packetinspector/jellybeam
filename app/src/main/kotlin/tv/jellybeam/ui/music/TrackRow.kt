@@ -44,6 +44,7 @@ import tv.jellybeam.LocalAccent
 import tv.jellybeam.R
 import tv.jellybeam.ui.cards.ArtSource
 import tv.jellybeam.ui.cards.focusRing
+import tv.jellybeam.ui.common.monoStyle
 
 /** docs/29 §8.1's row variants: Compact (S4) drops the LRC and heart columns. */
 internal enum class TrackRowLayout { OneLine, TwoLine, Compact }

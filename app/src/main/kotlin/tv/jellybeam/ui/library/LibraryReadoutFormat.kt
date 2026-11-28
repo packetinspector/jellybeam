@@ -81,7 +81,8 @@ fun readoutCard(restedId: String?, items: List<Card>, isLoading: Boolean): Card?
     return items.firstOrNull { it.id == restedId }?.takeIf { it.itemType == MOVIE_ITEM_TYPE }
 }
 
-private fun localDate(rfc3339: String?, zone: ZoneId): LocalDate? {
+/** The calendar day of an RFC3339 [rfc3339] in [zone]; `null` when it is absent or unparseable. */
+internal fun localDate(rfc3339: String?, zone: ZoneId): LocalDate? {
     val parsed = try {
         OffsetDateTime.parse(rfc3339 ?: return null)
     } catch (_: DateTimeParseException) {

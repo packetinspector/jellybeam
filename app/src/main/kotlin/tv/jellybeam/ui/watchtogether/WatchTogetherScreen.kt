@@ -63,6 +63,7 @@ import tv.jellybeam.ui.cards.CardFormatting
 import tv.jellybeam.ui.cards.WIDE_ART_ASPECT
 import tv.jellybeam.ui.cards.focusRing
 import tv.jellybeam.ui.common.ActiveWhileTop
+import tv.jellybeam.ui.common.PILL_SHAPE
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.FocusRestorer
 import tv.jellybeam.ui.focus.focusKey
@@ -77,7 +78,6 @@ private val BACKDROP_WIDTH_PX = CardFormatting.bucketedImageWidth(1300)
 private val POSTER_WIDTH_PX = CardFormatting.bucketedImageWidth(150)
 
 private val MONO_TRACKING = (-0.02).em
-private val PILL_SHAPE = RoundedCornerShape(50)
 private val PILL_RING = 1.5.dp
 
 /** The screen's focus target for each view, so a view change re-places focus. */

@@ -272,9 +272,9 @@ class LibraryViewModel(
         // Hoisted out of the `any {}` lambdas below so a burst of N ids isn't O(N*M) per id.
         val currentItemIds = currentItemIds()
         return when (event) {
-            // Favorites spans libraries and a newly favorited item isn't loaded yet.
-            is ChangeEvent.Upserted -> view.isFavorites || event.libraryId == view.id || currentItemIds.isEmpty() || event.ids.any { it == view.id || it in currentItemIds }
-            is ChangeEvent.Removed -> view.isFavorites || event.libraryId == view.id || event.ids.any { it == view.id || it in currentItemIds }
+            // Favorites and QuickView lists span libraries, and a newly qualifying item isn't loaded yet.
+            is ChangeEvent.Upserted -> view.isFavorites || view.isQuickList || event.libraryId == view.id || currentItemIds.isEmpty() || event.ids.any { it == view.id || it in currentItemIds }
+            is ChangeEvent.Removed -> view.isFavorites || view.isQuickList || event.libraryId == view.id || event.ids.any { it == view.id || it in currentItemIds }
             ChangeEvent.Refresh -> true
             ChangeEvent.ViewsChanged -> true
         }
@@ -311,7 +311,9 @@ class LibraryViewModel(
         return GridRead(requested, items, counts, groups)
     }
 
+    /** docs/16 §4.1: only a [supportsSortFilter] library draws the summary and rail, so no other reads them. */
     private suspend fun readSummary(sort: GridSort, filters: GridFilters): Pair<GridCounts?, List<GridGroup>?> {
+        if (!view.supportsSortFilter) return null to null
         val counts = gateway.libraryGridCounts(view.id, filters)
         val groups = gateway.libraryGridGroups(view.id, sort, filters)
         return counts to groups
@@ -402,7 +404,7 @@ class LibraryViewModel(
      * favorite has any more is cleared (docs/16 §2.7).
      */
     private suspend fun loadGenresIfNeeded() {
-        if (view.kind.isLive) return
+        if (!view.supportsSortFilter) return
         var clearItemType = false
         genresLoad.withLock {
             if (!genresNeeded) return
@@ -491,6 +493,9 @@ class LibraryViewModel(
 
     /** Years panel Select (docs/16 §4.3) -- `null` commits "Any". */
     fun setDecade(decade: Decade?) = applyIntent { state -> state.copy(filters = state.filters.copy(decade = decade)) }
+
+    /** Ends by panel Select (docs/16 §4.3, Movie night only): an epoch-ms deadline, `null` commits "Any". */
+    fun setEndsBy(endsByMs: Long?) = applyIntent { state -> state.copy(filters = state.filters.copy(endsByMs = endsByMs)) }
 
     /** Status chip Select: `Any -> Continuing -> Ended -> Any` (docs/16 §4.2, TV Shows chip only).
      */

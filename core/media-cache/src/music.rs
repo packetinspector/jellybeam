@@ -1294,6 +1294,7 @@ mod tests {
             decade: None,
             status: StatusFilter::Any,
             item_type: Some("MusicAlbum".to_string()),
+            max_remaining_ticks: None,
         };
         let by_year = GridSort {
             field: GridSortField::Year,

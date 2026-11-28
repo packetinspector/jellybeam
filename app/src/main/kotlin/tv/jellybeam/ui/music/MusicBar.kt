@@ -69,6 +69,8 @@ import tv.jellybeam.player.music.MusicSource
 import tv.jellybeam.player.music.MusicPlaybackOwner
 import tv.jellybeam.player.music.TransportOp
 import tv.jellybeam.ui.cards.focusRing
+import tv.jellybeam.ui.common.PlayGlyph
+import tv.jellybeam.ui.common.monoStyle
 
 /** docs/29 §8.4: the bar's controls row, 112 px at 1080p. */
 private val MUSIC_BAR_ROW = 56.dp

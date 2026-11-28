@@ -1,7 +1,7 @@
 # 25 — Home layouts
 
 Status: **P2 implemented** (Classic in the new shape, §10.1 steps 1–4). P3's TV measurement
-is pending, and P4 onward is not started. "Classic" is today's Home, specified in docs/07 §1.
+is pending. P4's first layout, QuickView (docs/32), is in progress behind a side-menu entry (§8.2). "Classic" is today's Home, specified in docs/07 §1.
 
 **Scope:** this doc is the architecture only. It covers how any Home layout
 plugs in, stays self-contained, and costs nothing while inactive. Each
@@ -127,7 +127,7 @@ core/ffi/src/home/
   mod.rs        HomeLayout, HomeSnapshot, snapshot(): the only file that names layouts
   blocks.rs     content rules used by more than one layout (§4.5)
   classic.rs    ClassicHome, HomeShelf, ShelfSource, build(), tests
-  intuitive.rs  IntuitiveHome record, build(), tests (§8.2)
+  quickview.rs  QuickViewHome record, build(), tests (§8.2)
 ```
 
 Home code leaves `object.rs`. `JellybeamCore::home_snapshot` becomes a thin
@@ -142,7 +142,7 @@ Records used only by Home live in `home/`.
 pub enum HomeLayout {
     #[default]
     Classic,
-    Intuitive,
+    QuickView,
 }
 ```
 
@@ -168,7 +168,7 @@ pub enum HomeLayout {
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
 pub enum HomeSnapshot {
     Classic { home: classic::ClassicHome },
-    Intuitive { home: intuitive::IntuitiveHome },
+    QuickView { home: quickview::QuickViewHome },
 }
 ```
 
@@ -189,7 +189,7 @@ pub enum HomeSnapshot {
 pub(crate) fn snapshot(layout: HomeLayout, mirror: &Mirror, settings: &Settings) -> HomeSnapshot {
     match layout {
         HomeLayout::Classic => HomeSnapshot::Classic { home: classic::build(mirror, settings) },
-        HomeLayout::Intuitive => HomeSnapshot::Intuitive { home: intuitive::build(mirror, settings) },
+        HomeLayout::QuickView => HomeSnapshot::QuickView { home: quickview::build(mirror, settings) },
     }
 }
 ```
@@ -204,12 +204,12 @@ record
 ### 4.5 Shared building blocks (`blocks.rs`)
 
 A rule lives in `blocks.rs` only when at least two layouts use it. Checked
-against Classic and Intuitive (§8.4), that means:
+against Classic and QuickView (§8.4), that means:
 
 - `resume(size)`: the Continue Watching query. Classic's first shelf and hero,
-  and Intuitive's main panel.
+  and QuickView's board.
 - `next_up_beside_resume(resume, size)`: the existing function, which becomes
-  the only dedup. Classic's Next Up shelf, and Intuitive's fallback when nothing is in progress.
+  the only dedup. Classic's Next Up shelf, and QuickView's board.
 
 Rules only Classic uses move into `classic.rs`:
 
@@ -256,7 +256,7 @@ the layout's own module instead. A rule moves from a layout's module into
 ### 4.7 Layout-specific settings
 
 A **new** setting that only one layout uses lives in a struct defined in that
-layout's module, e.g. `Settings.intuitive: IntuitiveSettings` with
+layout's module, e.g. `Settings.quickview: QuickViewSettings` with
 `#[serde(default)]`.
 
 Settings that already exist stay where they are in `settings.json`, flat, so
@@ -347,7 +347,7 @@ ui/home/
                    empty-library state, sync pill, focus-restore helpers, perf marks
   classic/         ClassicLayout (spec object), screen, ViewModel, UiState,
                    presentation decisions + tests
-  intuitive/       same shape (§8.2)
+  quickview/       same shape (§8.2)
 ```
 
 `MainActivity` imports only `HomeHost`. Today it imports `HomeScreen`, and
@@ -366,7 +366,7 @@ interface HomeLayoutSpec {
 
 val HomeLayout.spec: HomeLayoutSpec get() = when (this) {
     HomeLayout.CLASSIC -> ClassicLayout
-    HomeLayout.INTUITIVE -> IntuitiveLayout
+    HomeLayout.QUICK_VIEW -> QuickViewLayout
 }
 ```
 
@@ -391,9 +391,10 @@ val HomeLayout.spec: HomeLayoutSpec get() = when (this) {
 ### 5.3 The host contract (`HomeHostArgs`)
 
 `HomeHostArgs(onOpenDetail, onNavigate, isTop, focusGate)` is today's
-`HomeScreen` parameter list plus `onNavigate: (Screen) -> Unit`: the root's
-existing `navigateFromDrawer`, for layouts that link to screens themselves
-(Intuitive's Search and Browse). There is one callback for every
+`HomeScreen` parameter list plus `onNavigate: (Screen) -> Unit`, for layouts
+that link to screens themselves. On Home it is the root's `navigateFromDrawer`;
+on a layout opened as its own stack entry (QuickView's preview, §8.2) it pushes,
+since the drawer's pick would replace that entry. There is one callback for every
 destination, so a new link never widens the contract. Classic ignores it,
 so `onNavigate` is added with the first layout that links anywhere (§10 P4).
 
@@ -646,33 +647,33 @@ file not listed here means this spec needs revising first.
 docs/07 §1, unchanged. After the groundwork, its data is `ClassicHome`
 (§4.5) and its UI is `ui/home/classic/`.
 
-### 8.2 Intuitive
+### 8.2 QuickView
 
-Intuitive's product design (what it shows, its focus order, its wording) is
-not part of this doc. It gets its own spec before it is built (§10 P4). This
-section records only what it asks of the architecture, taken from its first
-mockups. It serves as the test case for §8.3.
-
-Intuitive's parts:
-- a top bar with Search and Browse buttons and the clock;
-- a large "now" panel for one item, with context about that item: season
-  progress, the next episode, and one alternative;
-- a row of never-started items, newest first;
-- a watch-time panel for the last 7 days.
+QuickView's product design is docs/32. It replaces the earlier "Intuitive"
+sketch from the same Home exploration: the board of shows in progress takes
+the single "now" panel's place, and there is no watch-time panel (it would
+rely on play history).
 
 It asks the architecture for:
 
-1. **A record shape unlike Classic's.** It has no shelves, and its panels
-   share nothing with Classic's except `Card`.
-2. **Links to other screens** from inside the layout: Search, and a new Browse
-   screen.
-3. **Rules Classic already has:** Continue Watching and Next Up.
-4. **New mirror queries** (season and series progress, never-started items),
-   each needing an index.
-5. **A cheaper form of an existing rule.** Its next-episode lookup must be fast
-   enough for startup, and today's isn't.
-6. **Data the mirror doesn't hold:** watch time per day.
-7. **A fixed, small number of cards**, so no progressive mounting.
+1. **A record shape unlike Classic's.** A board of rows, New, a ledger and
+   Shuffle sources; it shares only `Card` with Classic.
+2. **Links to other screens** from inside the layout: Search, Detail, a
+   library, and its lists (Library pseudo-views, docs/32 §1.9), all through `onNavigate`.
+3. **Rules Classic already has:** Continue Watching and Next Up (`blocks.rs`).
+4. **New mirror queries** (season progress, not-started items, library and
+   runtime-band counts, Shuffle sources), with any index in
+   `IndexGroup::QuickView`.
+5. **One small layout setting:** the last Shuffle source.
+6. **A fixed, small number of rows and cards**, so no progressive mounting.
+
+**Preview entry.** Until QuickView joins the Settings › Home picker, it is
+opened from a side-menu entry under Home as its own `Screen.QuickView`, whose
+content is `HomeLayout.QUICK_VIEW.spec.Screen(args)`. That adds the drawer
+entry and the `Screen` variant to §7's shared files for this layout; both name
+only the enum value, so the boundary test still holds. The switching machinery
+(§6.4), the store holder (§10.1 step 5) and the picker (§10.1 step 6) arrive
+when it joins the picker.
 
 ### 8.3 What a layout may need, and where it goes
 
@@ -715,19 +716,18 @@ means this spec is revised before the layout is built.
 
 This is P1's outcome. Each piece is kept only if the two real layouts need it.
 
-| Piece | Classic | Intuitive | Verdict |
+| Piece | Classic | QuickView | Verdict |
 |---|---|---|---|
-| `HomeSnapshot` enum | hero + shelves | now panel, never-started row, week | **Keep.** The records share nothing but `Card`. |
-| `HomeFeed<T>` | change-driven refresh, warmup, resume, PiP stop | the same triggers | **Keep.** |
-| Home's own ViewModel store | needed to switch | needed to switch | **Keep.** |
+| `HomeSnapshot` enum | hero + shelves | board, New, ledger, sources | **Keep.** The records share nothing but `Card`. |
+| `HomeFeed<T>` | change-driven refresh, warmup, resume, PiP stop | the same triggers, no warmup during the preview | **Keep.** |
+| Home's own ViewModel store | needed to switch | needed once in the picker | **Keep.** |
 | `blocks.rs` | resume, next up | resume, next up | **Keep, narrowed** to those two rules (§4.5). Favorites and latest move to Classic. |
 | Boundary test | | | **Keep.** |
-| Host contract | unchanged | links to Search and Browse | **Changed:** `onNavigate` (§5.3). The drawer still wraps both. |
+| Host contract | unchanged | links to Search, Detail, a library, its lists | **Changed:** `onNavigate` (§5.3). The drawer still wraps both. |
 | Masthead | floats over the hero | fixed top bar with buttons | **Layout-owned.** The wordmark and clock are shared in `common/`. |
 | Progressive mounting | yes | no | **Classic-only.** |
-| Next-episode rule | n/a | needs a cheaper form | **One implementation**, made faster for both callers (§8.3). |
-| Browse | n/a | links to it | **An ordinary screen**, outside the layouts (§8.3). |
-| Watch-time data | n/a | not in the mirror | **Core source, optional**, and the panel hides when there's none (§8.3.1). |
+| Next-episode rule | the server's Next Up | the server's Next Up | **One implementation** (`blocks::next_up`). |
+| Lists | n/a | links to them | **Library pseudo-views** (docs/32 §1.9), no screen of their own. |
 
 ## 9. Verification
 
@@ -849,8 +849,8 @@ each after Home has been top and idle for 5 s:
 - (a) after a cold start into L;
 - (b) after an L → O → L switch.
 
-With two layouts, that is four dumps: Classic cold, Classic → Intuitive →
-Classic, Intuitive cold, and Intuitive → Classic → Intuitive. Each is read
+With two layouts, that is four dumps: Classic cold, Classic → QuickView →
+Classic, QuickView cold, and QuickView → Classic → QuickView. Each is read
 against the release build's R8 mapping.
 
 **Pass** means every dump shows zero instances of any inactive layout's
@@ -909,9 +909,9 @@ never does, so they aren't comparable.
 - **P0 Standalone cleanup, any time.** Delete Kotlin's duplicate Next Up dedup
   (§3 item 1). It is independent of layouts.
 - **P1 Check the architecture against a second real layout.** Record what
-  Intuitive asks of it (§8.2) and write the general rules (§8.3). Then
+  the second layout asks of it (§8.2) and write the general rules (§8.3). Then
   re-check §§4–6 against both layouts, recording for each of the following
-  whether Intuitive needs it:
+  whether that layout needs it:
   - the snapshot enum;
   - `HomeFeed<T>`;
   - Home's own ViewModel store;
@@ -920,8 +920,7 @@ never does, so they aren't comparable.
 
   Drop whatever neither layout needs, then review the revised spec.
 
-  *Status:* done. §8.4 records the outcome. Intuitive's open product questions
-  don't block P2, because they belong to its own spec.
+  *Status:* done. §8.4 records the outcome, re-checked against QuickView.
 - **P2 Groundwork, no visible change.** Only what survived P1:
   - **Rust:** the `home/` module, `HomeLayout` with only `Classic`,
     `home_snapshot(layout)`, `blocks.rs`, and Classic's rules (shelf order, the
@@ -936,8 +935,6 @@ never does, so they aren't comparable.
   §5.4's retirement and generation, and the Settings picker), Home's store
   holder (§10.1 step 5), and the Settings rows (§10.1 step 6). It is then
   checked with §9.2 G2 and G3, §9.3, §9.4 and §9.5.
-  A screen it links to that doesn't exist yet (Intuitive's Browse) is its own
-  feature, with its own spec.
 
 ### 10.1 Migrating Classic (P2 in detail)
 
@@ -1074,7 +1071,7 @@ the reviewers have run on each commit.
 - **A runtime registry** (ServiceLoader, DI multibinding, or a list of spec
   objects). Building the list loads every layout, and the exhaustive `when`
   already gives compile-time completeness.
-- **An FFI function per layout** (`classic_home()`, `intuitive_home()`). Each
+- **An FFI function per layout** (`classic_home()`, `quickview_home()`). Each
   one adds `CoreGateway`, real-gateway and fake-gateway methods, and
   `LaunchWarmup` would need its own Kotlin `when` to choose which to prefetch.
   That is more dispatch sites, not fewer.

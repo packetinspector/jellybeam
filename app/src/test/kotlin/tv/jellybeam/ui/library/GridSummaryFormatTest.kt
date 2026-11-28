@@ -15,7 +15,8 @@ import uniffi.jellybeam_core.WatchedFilter
 
 class GridSummaryFormatTest {
     private val strings = ResourceUiStrings.default
-
+    private val now = 1_000L
+    private val clock = { ms: Long -> "t$ms" }
 
     private val noFilters = GridFilters(
         watched = WatchedFilter.ANY,
@@ -31,8 +32,8 @@ class GridSummaryFormatTest {
         val counts = GridCounts(filtered = 2uL, total = 7uL)
         val sort = GridSort(GridSortField.NAME, descending = false)
 
-        assertEquals("7 FAVORITES", GridSummaryFormat.segments(strings, counts, sort, noFilters, GridNoun.FAVORITES).first())
-        val byType = GridSummaryFormat.segments(strings, counts, sort, noFilters.copy(itemType = "Series"), GridNoun.FAVORITES)
+        assertEquals("7 FAVORITES", GridSummaryFormat.segments(strings, counts, sort, noFilters, GridNoun.FAVORITES, now, clock).first())
+        val byType = GridSummaryFormat.segments(strings, counts, sort, noFilters.copy(itemType = "Series"), GridNoun.FAVORITES, now, clock)
         assertEquals("2 OF 7", byType.first())
         assertEquals("SHOWS", byType.last())
     }
@@ -61,6 +62,8 @@ class GridSummaryFormatTest {
             sort = GridSort(GridSortField.NAME, descending = false),
             filters = noFilters,
             noun = GridNoun.MOVIES,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertEquals(listOf("342 MOVIES", "NAME ↑"), segments)
     }
@@ -73,6 +76,8 @@ class GridSummaryFormatTest {
             sort = GridSort(GridSortField.NAME, descending = false),
             filters = noFilters,
             noun = GridNoun.SHOWS,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertEquals(listOf("120 SHOWS", "NAME ↑"), segments)
     }
@@ -81,8 +86,8 @@ class GridSummaryFormatTest {
     fun `a single title takes the singular noun`() {
         val one = GridCounts(filtered = 1uL, total = 1uL)
         val sort = GridSort(GridSortField.NAME, descending = false)
-        assertEquals("1 MOVIE", GridSummaryFormat.segments(strings, one, sort, noFilters, noun = GridNoun.MOVIES).first())
-        assertEquals("1 SHOW", GridSummaryFormat.segments(strings, one, sort, noFilters, noun = GridNoun.SHOWS).first())
+        assertEquals("1 MOVIE", GridSummaryFormat.segments(strings, one, sort, noFilters, noun = GridNoun.MOVIES, now, clock).first())
+        assertEquals("1 SHOW", GridSummaryFormat.segments(strings, one, sort, noFilters, noun = GridNoun.SHOWS, now, clock).first())
     }
 
     // ---- segments: filtered state -----------------------------------------
@@ -101,6 +106,8 @@ class GridSummaryFormatTest {
             sort = GridSort(GridSortField.DATE_ADDED, descending = true),
             filters = filters,
             noun = GridNoun.SHOWS,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertEquals(
             listOf("23 OF 342", "DATE ADDED ↓", "HAS UNWATCHED", "ACTION", "2010s", "CONTINUING"),
@@ -117,6 +124,8 @@ class GridSummaryFormatTest {
             sort = GridSort(GridSortField.NAME, descending = false),
             filters = filters,
             noun = GridNoun.SHOWS,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertEquals(listOf("7 OF 342", "NAME ↑", "HAS UNWATCHED"), segments)
     }
@@ -130,6 +139,8 @@ class GridSummaryFormatTest {
             sort = GridSort(GridSortField.NAME, descending = false),
             filters = filters,
             noun = GridNoun.MOVIES,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertEquals(listOf("5 OF 342", "NAME ↑", "WATCHED"), segments)
     }
@@ -143,6 +154,8 @@ class GridSummaryFormatTest {
             sort = GridSort(GridSortField.YEAR, descending = true),
             filters = filters,
             noun = GridNoun.MOVIES,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertEquals(listOf("8 OF 342", "YEAR ↓", "OLDER"), segments)
     }
@@ -156,6 +169,8 @@ class GridSummaryFormatTest {
             sort = GridSort(GridSortField.RUNTIME, descending = true),
             filters = filters,
             noun = GridNoun.SHOWS,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertEquals(listOf("2 OF 342", "RUNTIME ↓", "ENDED"), segments)
     }
@@ -169,6 +184,8 @@ class GridSummaryFormatTest {
             sort = GridSort(GridSortField.NAME, descending = false),
             filters = filters,
             noun = GridNoun.MOVIES,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertTrue(segments.contains("SCI-FI & FANTASY"))
     }
@@ -179,9 +196,13 @@ class GridSummaryFormatTest {
     fun `sort segment arrow points up when ascending and down when descending`() {
         val ascending = GridSummaryFormat.segments(
             strings,GridCounts(1uL, 1uL), GridSort(GridSortField.YEAR, descending = false), noFilters, noun = GridNoun.MOVIES,
+            nowMs = now,
+            clockLabel = clock,
         )
         val descending = GridSummaryFormat.segments(
             strings,GridCounts(1uL, 1uL), GridSort(GridSortField.YEAR, descending = true), noFilters, noun = GridNoun.MOVIES,
+            nowMs = now,
+            clockLabel = clock,
         )
         assertEquals("YEAR ↑", ascending[1])
         assertEquals("YEAR ↓", descending[1])

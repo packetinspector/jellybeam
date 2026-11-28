@@ -2006,6 +2006,31 @@ mod tests {
         );
     }
 
+    /// docs/32 §1.2: the Next Up series are read from the stored ids, so a write stores
+    /// nothing beside them.
+    #[test]
+    fn next_up_series_are_the_series_of_the_stored_ids() {
+        let (_dir, conn) = open_test_db();
+        conn.execute_batch(
+            "INSERT INTO items (id, item_type, series_id, dto, updated_at) VALUES \
+             ('e1', 'Episode', 'show-a', '{}', 0), ('e2', 'Episode', 'show-a', '{}', 0), \
+             ('e3', 'Episode', 'show-b', '{}', 0), ('m1', 'Movie', NULL, '{}', 0);",
+        )
+        .expect("seed");
+        let series = |conn: &Connection| {
+            let mut ids: Vec<String> = crate::query::next_up_series_ids(conn).into_iter().collect();
+            ids.sort();
+            ids
+        };
+        let ids = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        apply_set_next_up_ids(&conn, &ids(&["e1", "e3", "m1"])).expect("write");
+        assert_eq!(series(&conn), ["show-a", "show-b"]);
+        apply_set_next_up_ids(&conn, &ids(&["e2"])).expect("write");
+        assert_eq!(series(&conn), ["show-a"]);
+        apply_set_next_up_ids(&conn, &[]).expect("write");
+        assert!(series(&conn).is_empty());
+    }
+
     #[test]
     fn replace_views_removes_absent_view_and_its_scoped_items_atomically() {
         let (_dir, mut conn) = open_test_db();

@@ -37,11 +37,14 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.time.ZonedDateTime
+import java.util.Date
 import kotlinx.coroutines.launch
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
@@ -59,7 +62,7 @@ import uniffi.jellybeam_core.WatchedFilter
 /** docs/16-library-sort-filter.md §4.3: which panel, if any, the strip has open below FILTER;
  * hoisted to [LibraryScreen] so becoming-top can force it closed.
  */
-internal enum class LibraryStripPanel { GENRE, YEARS, TYPE }
+internal enum class LibraryStripPanel { GENRE, YEARS, TYPE, ENDS_BY }
 
 /** Which strip row owns focus, for the strip's key edges (§4.2): Left/Right stop at row ends,
  * Up is a no-op on SORT, Down leaves from FILTER or the panel's last wrapped line.
@@ -77,6 +80,14 @@ private val SORT_FIELDS = listOf(GridSortField.NAME, GridSortField.DATE_ADDED, G
 private val DECADES = listOf(Decade.D2020S, Decade.D2010S, Decade.D2000S, Decade.D1990S, Decade.D1980S, Decade.OLDER)
 
 private fun stripLabelStyle() = TextStyle(fontFamily = JellybeamTheme.MartianMono, color = JellybeamTheme.Grigio, fontSize = 12.sp)
+
+/** docs/16 §4.3: the device's clock format, one for the Ends by chip, its panel and its summary segment. */
+@Composable
+internal fun rememberClockLabel(): (Long) -> String {
+    val context = LocalContext.current
+    val clock = remember(context) { android.text.format.DateFormat.getTimeFormat(context) }
+    return { ms -> clock.format(Date(ms)) }
+}
 
 /**
  * docs/16-library-sort-filter.md §4.2/§4.3's sort/filter strip: a SurfacePanel band with a SORT
@@ -105,9 +116,6 @@ internal fun LibrarySortStrip(
     var focusIndex by remember { mutableIntStateOf(0) }
 
     // Which chip a panel Select/Back returns focus to (§4.3); stays composed while open.
-    val genreChipRequester = remember { FocusRequester() }
-    val yearsChipRequester = remember { FocusRequester() }
-    val typeChipRequester = remember { FocusRequester() }
     var openerRequester by remember { mutableStateOf<FocusRequester?>(null) }
     val panelCurrentRequester = remember { FocusRequester() }
 
@@ -115,11 +123,18 @@ internal fun LibrarySortStrip(
     // Remembered per [panel] so it's cleared before the chips relay out.
     val panelChipTops = remember(panel) { mutableStateMapOf<Int, Float>() }
 
-    val filterChipCount = 4 + (if (view.isTvLibrary) 1 else 0) + (if (view.isFavorites) 1 else 0)
+    val clockLabel = rememberClockLabel()
+    // docs/16 §4.3: the Ends by marks are read once per panel open, so they never move under focus.
+    val endsByOptions = remember(panel) {
+        if (panel == LibraryStripPanel.ENDS_BY) endsByMarks(ZonedDateTime.now()).map { it.toEpochMilli() } else emptyList()
+    }
+
+    val filterChipCount = 4 + (if (view.isTvLibrary) 1 else 0) + (if (view.isFavorites) 1 else 0) + (if (view.isMovieNight) 1 else 0)
     val panelChipCount = when (panel) {
         LibraryStripPanel.GENRE -> state.genres.size + 1
         LibraryStripPanel.YEARS -> DECADES.size + 1
         LibraryStripPanel.TYPE -> state.itemTypes.size + 1
+        LibraryStripPanel.ENDS_BY -> endsByOptions.size + 1
         null -> 0
     }
 
@@ -131,6 +146,36 @@ internal fun LibrarySortStrip(
                 scope.launch { requestFocusWithRetry(focusGate) { opener.requestFocus() } }
             }
         }
+    }
+
+    /** docs/16 §4.3: one panel row, Any then [options]; focus opens on [current], or on Any when it isn't offered. */
+    @Composable
+    fun <T : Any> PanelOptions(options: List<T>, current: T?, label: (T) -> String, onPick: (T?) -> Unit) {
+        val anyLabel = stringResource(R.string.library_any)
+        val currentIndex = options.indexOf(current) + 1
+        (listOf(null) + options).forEachIndexed { i, option ->
+            StripChip(
+                label = option?.let(label) ?: anyLabel,
+                active = option == current,
+                onSelect = { onPick(option); closePanel(commitFocus = true) },
+                focusRequester = if (i == currentIndex) panelCurrentRequester else null,
+                onFocusChange = { focused -> if (focused) { focusRow = StripRow.PANEL; focusIndex = i } },
+                onTopPositioned = { panelChipTops[i] = it },
+            )
+        }
+    }
+
+    /** docs/16 §4.3: a FILTER chip that opens [target]; its requester is where Select/Back on the panel returns focus. */
+    @Composable
+    fun PanelChip(target: LibraryStripPanel, label: String, active: Boolean, index: Int) {
+        val requester = remember { FocusRequester() }
+        StripChip(
+            label = label,
+            active = active,
+            onSelect = { openerRequester = requester; onPanelChange(target) },
+            focusRequester = requester,
+            onFocusChange = { focused -> if (focused) { focusRow = StripRow.FILTER; focusIndex = index } },
+        )
     }
 
     // §4.3 "On open, focus the current value's chip".
@@ -226,32 +271,28 @@ internal fun LibrarySortStrip(
                         onFocusChange = { focused -> if (focused) { focusRow = StripRow.FILTER; focusIndex = watchedIndex } },
                     )
 
-                    val genreIndex = index++
-                    StripChip(
-                        label = state.filters.genre ?: stringResource(R.string.library_genre),
-                        active = state.filters.genre != null,
-                        onSelect = { openerRequester = genreChipRequester; onPanelChange(LibraryStripPanel.GENRE) },
-                        focusRequester = genreChipRequester,
-                        onFocusChange = { focused -> if (focused) { focusRow = StripRow.FILTER; focusIndex = genreIndex } },
+                    PanelChip(LibraryStripPanel.GENRE, state.filters.genre ?: stringResource(R.string.library_genre), state.filters.genre != null, index++)
+                    PanelChip(
+                        LibraryStripPanel.YEARS,
+                        state.filters.decade?.let { GridSummaryFormat.decadeLabel(strings, it) } ?: stringResource(R.string.library_years),
+                        state.filters.decade != null,
+                        index++,
                     )
-
-                    val yearsIndex = index++
-                    StripChip(
-                        label = state.filters.decade?.let { GridSummaryFormat.decadeLabel(strings, it) } ?: stringResource(R.string.library_years),
-                        active = state.filters.decade != null,
-                        onSelect = { openerRequester = yearsChipRequester; onPanelChange(LibraryStripPanel.YEARS) },
-                        focusRequester = yearsChipRequester,
-                        onFocusChange = { focused -> if (focused) { focusRow = StripRow.FILTER; focusIndex = yearsIndex } },
-                    )
-
+                    if (view.isMovieNight) {
+                        val endsBy = state.filters.liveEndsBy(System.currentTimeMillis())
+                        PanelChip(
+                            LibraryStripPanel.ENDS_BY,
+                            GridSummaryFormat.endsByLabel(strings, endsBy, clockLabel),
+                            endsBy != null,
+                            index++,
+                        )
+                    }
                     if (view.isFavorites) {
-                        val typeIndex = index++
-                        StripChip(
-                            label = state.filters.itemType?.let { GridSummaryFormat.itemTypeLabel(strings, it) } ?: stringResource(R.string.library_type),
-                            active = state.filters.itemType != null,
-                            onSelect = { openerRequester = typeChipRequester; onPanelChange(LibraryStripPanel.TYPE) },
-                            focusRequester = typeChipRequester,
-                            onFocusChange = { focused -> if (focused) { focusRow = StripRow.FILTER; focusIndex = typeIndex } },
+                        PanelChip(
+                            LibraryStripPanel.TYPE,
+                            state.filters.itemType?.let { GridSummaryFormat.itemTypeLabel(strings, it) } ?: stringResource(R.string.library_type),
+                            state.filters.itemType != null,
+                            index++,
                         )
                     }
 
@@ -280,77 +321,15 @@ internal fun LibrarySortStrip(
                 }
             }
 
-            // -- Genre/Years panel ---------------------------------------------
+            // -- Genre/Years/Type/Ends by panel ----------------------------------
             if (panel != null) {
                 Row(modifier = Modifier.fillMaxWidth().padding(horizontal = PAGE_MARGIN)) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(STRIP_CHIP_GAP), verticalArrangement = Arrangement.spacedBy(STRIP_CHIP_GAP)) {
                         when (panel) {
-                            LibraryStripPanel.GENRE -> {
-                                val anyActive = state.filters.genre == null
-                                StripChip(
-                                    label = stringResource(R.string.library_any),
-                                    active = anyActive,
-                                    onSelect = { viewModel.setGenre(null); closePanel(commitFocus = true) },
-                                    focusRequester = if (anyActive) panelCurrentRequester else null,
-                                    onFocusChange = { focused -> if (focused) { focusRow = StripRow.PANEL; focusIndex = 0 } },
-                                    onTopPositioned = { panelChipTops[0] = it },
-                                )
-                                state.genres.forEachIndexed { genreIndex, genre ->
-                                    val active = state.filters.genre == genre
-                                    StripChip(
-                                        label = genre,
-                                        active = active,
-                                        onSelect = { viewModel.setGenre(genre); closePanel(commitFocus = true) },
-                                        focusRequester = if (active) panelCurrentRequester else null,
-                                        onFocusChange = { focused -> if (focused) { focusRow = StripRow.PANEL; focusIndex = genreIndex + 1 } },
-                                        onTopPositioned = { panelChipTops[genreIndex + 1] = it },
-                                    )
-                                }
-                            }
-                            LibraryStripPanel.YEARS -> {
-                                val anyActive = state.filters.decade == null
-                                StripChip(
-                                    label = stringResource(R.string.library_any),
-                                    active = anyActive,
-                                    onSelect = { viewModel.setDecade(null); closePanel(commitFocus = true) },
-                                    focusRequester = if (anyActive) panelCurrentRequester else null,
-                                    onFocusChange = { focused -> if (focused) { focusRow = StripRow.PANEL; focusIndex = 0 } },
-                                    onTopPositioned = { panelChipTops[0] = it },
-                                )
-                                DECADES.forEachIndexed { decadeIndex, decade ->
-                                    val active = state.filters.decade == decade
-                                    StripChip(
-                                        label = GridSummaryFormat.decadeLabel(strings, decade),
-                                        active = active,
-                                        onSelect = { viewModel.setDecade(decade); closePanel(commitFocus = true) },
-                                        focusRequester = if (active) panelCurrentRequester else null,
-                                        onFocusChange = { focused -> if (focused) { focusRow = StripRow.PANEL; focusIndex = decadeIndex + 1 } },
-                                        onTopPositioned = { panelChipTops[decadeIndex + 1] = it },
-                                    )
-                                }
-                            }
-                            LibraryStripPanel.TYPE -> {
-                                val anyActive = state.filters.itemType == null
-                                StripChip(
-                                    label = stringResource(R.string.library_any),
-                                    active = anyActive,
-                                    onSelect = { viewModel.setItemType(null); closePanel(commitFocus = true) },
-                                    focusRequester = if (anyActive) panelCurrentRequester else null,
-                                    onFocusChange = { focused -> if (focused) { focusRow = StripRow.PANEL; focusIndex = 0 } },
-                                    onTopPositioned = { panelChipTops[0] = it },
-                                )
-                                state.itemTypes.forEachIndexed { typeIndex, itemType ->
-                                    val active = state.filters.itemType == itemType
-                                    StripChip(
-                                        label = GridSummaryFormat.itemTypeLabel(strings, itemType),
-                                        active = active,
-                                        onSelect = { viewModel.setItemType(itemType); closePanel(commitFocus = true) },
-                                        focusRequester = if (active) panelCurrentRequester else null,
-                                        onFocusChange = { focused -> if (focused) { focusRow = StripRow.PANEL; focusIndex = typeIndex + 1 } },
-                                        onTopPositioned = { panelChipTops[typeIndex + 1] = it },
-                                    )
-                                }
-                            }
+                            LibraryStripPanel.GENRE -> PanelOptions(state.genres, state.filters.genre, { it }, viewModel::setGenre)
+                            LibraryStripPanel.YEARS -> PanelOptions(DECADES, state.filters.decade, { GridSummaryFormat.decadeLabel(strings, it) }, viewModel::setDecade)
+                            LibraryStripPanel.TYPE -> PanelOptions(state.itemTypes, state.filters.itemType, { GridSummaryFormat.itemTypeLabel(strings, it) }, viewModel::setItemType)
+                            LibraryStripPanel.ENDS_BY -> PanelOptions(endsByOptions, state.filters.endsByMs, clockLabel, viewModel::setEndsBy)
                             null -> Unit
                         }
                     }

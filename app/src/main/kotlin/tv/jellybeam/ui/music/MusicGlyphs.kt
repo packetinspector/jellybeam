@@ -2,26 +2,20 @@ package tv.jellybeam.ui.music
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import tv.jellybeam.player.drawPauseGlyph
-import tv.jellybeam.player.drawPlayGlyph
 import tv.jellybeam.player.drawSkipGlyph
+import tv.jellybeam.ui.common.Glyph
 
-/** A transport glyph drawn into its box in [tint]; the player's own marks, so music and video read the same. */
-internal typealias MusicGlyph = DrawScope.(tint: Color) -> Unit
-
-internal val PlayGlyph: MusicGlyph = { drawPlayGlyph(it) }
-internal val PauseGlyph: MusicGlyph = { drawPauseGlyph(it) }
-internal val PreviousGlyph: MusicGlyph = { drawSkipGlyph(forward = false, tint = it) }
-internal val NextGlyph: MusicGlyph = { drawSkipGlyph(forward = true, tint = it) }
+internal val PauseGlyph: Glyph = { drawPauseGlyph(it) }
+internal val PreviousGlyph: Glyph = { drawSkipGlyph(forward = false, tint = it) }
+internal val NextGlyph: Glyph = { drawSkipGlyph(forward = true, tint = it) }
 
 /** Stop: a centred square with softened corners. */
-internal val StopGlyph: MusicGlyph = { tint ->
+internal val StopGlyph: Glyph = { tint ->
     val side = size.minDimension * 0.72f
     drawRoundRect(
         tint,
@@ -32,7 +26,7 @@ internal val StopGlyph: MusicGlyph = { tint ->
 }
 
 /** A single eighth note: the no-art tile's mark and the drawer's Now playing entry. */
-internal val NoteGlyph: MusicGlyph = { tint ->
+internal val NoteGlyph: Glyph = { tint ->
     val w = size.width
     val h = size.height
     val stemX = w * 0.62f
@@ -51,7 +45,7 @@ internal val NoteGlyph: MusicGlyph = { tint ->
 }
 
 /** docs/29 §8.1: the filled favourite heart. */
-internal val HeartGlyph: MusicGlyph = { tint ->
+internal val HeartGlyph: Glyph = { tint ->
     val w = size.width
     val h = size.height
     val heart = Path().apply {
@@ -66,7 +60,7 @@ internal val HeartGlyph: MusicGlyph = { tint ->
 }
 
 /** A ✓, the selected mark of a toggle pill and a menu row. */
-internal val CheckGlyph: MusicGlyph = { tint ->
+internal val CheckGlyph: Glyph = { tint ->
     val w = size.width
     val h = size.height
     val stroke = w * 0.12f
@@ -75,7 +69,7 @@ internal val CheckGlyph: MusicGlyph = { tint ->
 }
 
 /** Repeat: two arrows chasing round a loop. */
-internal val RepeatGlyph: MusicGlyph = { tint ->
+internal val RepeatGlyph: Glyph = { tint ->
     val w = size.width
     val h = size.height
     val stroke = Stroke(width = w * 0.09f, cap = StrokeCap.Round, join = StrokeJoin.Round)
@@ -101,25 +95,8 @@ internal val RepeatGlyph: MusicGlyph = { tint ->
     drawPath(bottom, tint, style = stroke)
 }
 
-/** Queue: three list lines and a play mark. */
-internal val QueueGlyph: MusicGlyph = { tint ->
-    val w = size.width
-    val h = size.height
-    val stroke = w * 0.09f
-    drawLine(tint, Offset(w * 0.17f, h * 0.25f), Offset(w * 0.71f, h * 0.25f), stroke, StrokeCap.Round)
-    drawLine(tint, Offset(w * 0.17f, h * 0.46f), Offset(w * 0.71f, h * 0.46f), stroke, StrokeCap.Round)
-    drawLine(tint, Offset(w * 0.17f, h * 0.67f), Offset(w * 0.5f, h * 0.67f), stroke, StrokeCap.Round)
-    val play = Path().apply {
-        moveTo(w * 0.62f, h * 0.58f)
-        lineTo(w * 0.88f, h * 0.73f)
-        lineTo(w * 0.62f, h * 0.88f)
-        close()
-    }
-    drawPath(play, tint)
-}
-
 /** Move: an up and a down arrow (docs/29 §9 H2's ↕ on a picked-up row). */
-internal val MoveGlyph: MusicGlyph = { tint ->
+internal val MoveGlyph: Glyph = { tint ->
     val w = size.width
     val h = size.height
     val stroke = w * 0.1f

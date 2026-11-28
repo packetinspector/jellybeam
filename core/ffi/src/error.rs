@@ -44,6 +44,10 @@ pub enum CoreError {
     /// uniffi/Throwable collision as [`Self::WouldTranscode`]).
     #[error("no session at index {index}")]
     InvalidSessionIndex { index: u32 },
+    /// docs/33 §1: an account-lock call named no saved account, a pattern outside 4..=12 presses, a
+    /// set on an already-locked account, or a try on an unlocked one.
+    #[error("invalid account lock")]
+    InvalidLock,
     /// A `seerr_*` method other than status/connect was called with no saved
     /// Seerr connection (docs/14-seerr-discover.md); Kotlin routes this to
     /// Discover settings instead of a raw network error.

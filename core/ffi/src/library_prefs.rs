@@ -72,6 +72,7 @@ mod tests {
                     decade: Some(Decade::D2010s),
                     status: StatusFilter::Any,
                     item_type: None,
+                    ends_by_ms: None,
                 },
             },
         );
@@ -88,6 +89,7 @@ mod tests {
                     decade: None,
                     status: StatusFilter::Continuing,
                     item_type: None,
+                    ends_by_ms: None,
                 },
             },
         );

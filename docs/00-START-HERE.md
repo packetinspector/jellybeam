@@ -53,6 +53,10 @@ why, not how a change came to be.
   cost, analysis, palette, patterns, renderer and pacing, controls, tests
 - `31-remote-control.md` — remote control from the server (Jellyfin web
   "Play on", Home Assistant): capabilities, commands, foreground rules (planned)
+- `32-home-quickview.md` — QuickView, the Home layout built around shows in
+  progress: the board, New, the libraries ledger and Shuffle (in progress)
+- `33-account-lock.md` — per-account D-pad pattern lock: the rule, storage and
+  its honest limit, backoff, the lock screen, remote and intent behaviour
 - `jellybeam-osd-handoff/` — the OSD specification files that `12-osd-ux-spec.md`
   summarizes; code cites them by section, so they stay as they are
 - `brand.md` — name, colour tokens, wordmark, mascot usage, and the acceptance bar
@@ -71,7 +75,7 @@ why, not how a change came to be.
 
 | Work area | Directory | Spec |
 |---|---|---|
-| Home shelves, continue watching | `ui/home/` | 07, 25 |
+| Home shelves, continue watching, QuickView | `ui/home/` | 07, 25, 32 |
 | Library grid, sort, filter, index rail | `ui/library/` | 07, 16 |
 | Detail pages and the `···` menu | `ui/detail/` | 11, 19, 23 |
 | Cards, posters, focus ring | `ui/cards/`, `ui/focus/` | 07, 15 |

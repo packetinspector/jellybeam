@@ -22,9 +22,15 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.FocusRequesterModifierNode
 import androidx.compose.ui.focus.FocusState
 import androidx.compose.ui.focus.requestFocus
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.node.DelegatingNode
 import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.requireLayoutCoordinates
 import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.relocation.bringIntoView
+import androidx.compose.ui.unit.toSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -36,6 +42,12 @@ import tv.jellybeam.perf.PerfLog
  */
 internal interface FocusTarget {
     fun requestFocus(): Boolean
+
+    /** Where the element sits in its window, unclipped; null when unknown or unplaced. */
+    fun boundsInWindow(): Rect? = null
+
+    /** docs/15 §3: scrolls the element into view through its scrollers' specs, without moving focus. */
+    suspend fun bringIntoView() {}
 }
 
 /**
@@ -423,6 +435,13 @@ private class FocusKeyNode(
      */
     val target: FocusTarget = object : FocusTarget {
         override fun requestFocus(): Boolean = this@FocusKeyNode.requestFocus()
+
+        override fun boundsInWindow(): Rect? =
+            if (isAttached) requireLayoutCoordinates().let { Rect(it.positionInWindow(), it.size.toSize()) } else null
+
+        override suspend fun bringIntoView() {
+            if (isAttached) this@FocusKeyNode.bringIntoView { Rect(Offset.Zero, requireLayoutCoordinates().size.toSize()) }
+        }
     }
 
     override fun onAttach() {

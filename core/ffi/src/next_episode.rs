@@ -7,7 +7,7 @@
 //! series Play target ([`pick_series_play`], docs/11 item 11) rides the same walk.
 
 use chrono::{DateTime, Utc};
-use media_cache::{CardRow, Mirror, Sort};
+use media_cache::{count_u32, CardRow, Mirror, Sort};
 
 use crate::types::{
     Card, EpisodeNeighbors, SeasonStats, SeriesPlayKind, SeriesPlayTarget, SeriesSummary,
@@ -107,9 +107,8 @@ pub(crate) fn is_missing(premiere_date: Option<&str>, now: DateTime<Utc>) -> boo
 /// `have`/`watched` count real episodes, `missing` counts [`EpisodeFacts::missing`], and
 /// `any_progress` is any episode, virtual included, played or part-watched.
 pub(crate) fn season_stats(season_id: String, episodes: &[EpisodeFacts]) -> SeasonStats {
-    let count = |keep: fn(&EpisodeFacts) -> bool| {
-        u32::try_from(episodes.iter().filter(|e| keep(e)).count()).unwrap_or(u32::MAX)
-    };
+    let count =
+        |keep: fn(&EpisodeFacts) -> bool| count_u32(episodes.iter().filter(|e| keep(e)).count());
     SeasonStats {
         season_id,
         have: count(|e| !e.is_virtual),

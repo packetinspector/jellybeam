@@ -84,11 +84,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import tv.jellybeam.ui.music.pressPlayOnAlbum
@@ -130,16 +127,15 @@ import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.invokerFor
 import tv.jellybeam.ui.focus.LocalFocusSeat
-import tv.jellybeam.ui.focus.refreshGuardEligible
-import tv.jellybeam.ui.focus.PlacementToken
+import tv.jellybeam.ui.focus.restoreOnRefresh
 import tv.jellybeam.ui.focus.rememberFocusMemory
 import tv.jellybeam.ui.focus.restoreNow
+import tv.jellybeam.ui.home.common.DrawerFocusRestore
 import tv.jellybeam.ui.home.common.EmptyLibraryState
 import tv.jellybeam.ui.home.common.HomeClock
 import tv.jellybeam.ui.home.common.HomeMarks
 import tv.jellybeam.ui.home.common.homeRevealStart
 import tv.jellybeam.ui.home.common.HomeSyncStatusPill
-import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
 import tv.jellybeam.ui.theme.BackdropScrim
 import tv.jellybeam.ui.theme.JellybeamHeaderLockup
 import uniffi.jellybeam_core.Card
@@ -289,52 +285,17 @@ internal fun ClassicHomeScreen(
     val memory = rememberFocusMemory()
     val heroPrimaryFocusRequester = remember { FocusRequester() }
     val initialFocusRequester = remember { FocusRequester() }
-    // Hoisted so the drawer-close restore hook below can `launch` from a plain callback, not a
-    // suspend `LaunchedEffect` body.
     val coroutineScope = rememberCoroutineScope()
     val homeFallback: () -> FocusTarget? = {
         if (hero != null) heroPrimaryFocusRequester.asFocusTarget() else initialFocusRequester.asFocusTarget()
     }
 
-    // Home's restore path also runs from the drawer's optional close hook (see
-    // [tv.jellybeam.ui.nav.DrawerFocusCoordinator]) so closing the drawer without navigating away also
-    // returns focus to the remembered cell; `null` on a screen not mounted under a
-    // [tv.jellybeam.ui.nav.NavDrawerHost]. Not an `isTop` transition, so it calls `memory.restoreNow`
-    // directly rather than going through `FocusRestorer`'s becoming-top effect. A `SideEffect`, not
-    // `remember`/`LaunchedEffect`, so the closures reference the current recomposition's state.
-    val drawerFocusCoordinator = LocalDrawerFocusCoordinator.current
-    // Guards a rapid open/close/open/close double-tap from launching a second restore coroutine
-    // while the first is mid-flight.
-    var drawerRestoreJob by remember { mutableStateOf<Job?>(null) }
-    // docs/15 §5: the open drawer holds a placement token, so a stray default-focus grab while it
-    // animates cannot corrupt the record before the close-time restore reads it.
-    var drawerToken by remember { mutableStateOf<PlacementToken?>(null) }
     // docs/15-focus-and-selection.md §3: [RefreshRestoreOwner] owns the refresh guard's (below)
     // `restoreNow` coroutine.
     val refreshOwner = rememberRefreshRestoreOwner(isTop)
     // docs/15 §3: focus on the music bar or the drawer is still held; a refresh never takes it back.
     val seat = LocalFocusSeat.current
-    if (drawerFocusCoordinator != null) {
-        SideEffect {
-            drawerFocusCoordinator.onDrawerOpened = {
-                refreshOwner.ownershipLost()
-                if (drawerToken == null) drawerToken = memory.beginPlacement()
-            }
-            drawerFocusCoordinator.onDrawerClosed = { navigatingAway ->
-                drawerRestoreJob?.cancel()
-                if (!navigatingAway) {
-                    // Undispatched: the restore holds its own token before the drawer's is released.
-                    drawerRestoreJob = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                        memory.restoreNow(focusGate, fallback = homeFallback, tag = "home-drawer")
-                    }
-                }
-                // Navigating away: offTop covers the window until the incoming screen places.
-                drawerToken?.let(memory::endPlacement)
-                drawerToken = null
-                true
-            }
-        }
-    }
+    DrawerFocusRestore(memory, tag = "home-drawer", onOpened = refreshOwner::ownershipLost, fallback = homeFallback)
 
     LaunchedEffect(isTop) {
         if (!isTop && homeWasTop) {
@@ -545,25 +506,15 @@ internal fun ClassicHomeScreen(
             coroutineScope.launch { listState.scrollToItem(0) }
         }
         seenShelfHeads.putAll(heads)
-        refreshOwner.onContentChanged(
+        refreshOwner.restoreOnRefresh(
             scope = coroutineScope,
-            frame = { withFrameNanos {} },
-            eligible = { ownTokens ->
-                refreshGuardEligible(
-                    isTop = latestIsTop,
-                    seeded = memory.seeded,
-                    resumed = lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED,
-                    // A kept focus that the refresh moved out of its row is owed a scroll, not a placement.
-                    hasFocus = homeHasFocus && keptFocusOutOfView(memory.focusedKey, shelfListStates::visibleCardIds) == null,
-                    focusElsewhere = seat?.focusElsewhere(homeHasFocus) == true,
-                    frozenByOthers = memory.frozenBesides(ownTokens),
-                )
-            },
-            restore = restore@{
-                keptFocusOutOfView(memory.focusedKey, shelfListStates::visibleCardIds)?.let { key ->
-                    memory.scrollTo?.invoke(key)
-                    return@restore
-                }
+            memory = memory,
+            lifecycle = lifecycleOwner.lifecycle,
+            seat = seat,
+            isTop = { latestIsTop },
+            screenHasFocus = { homeHasFocus },
+            keptOutOfView = { keptFocusOutOfView(memory.focusedKey, shelfListStates::visibleCardIds) },
+            restore = {
                 memory.restoreNow(
                     focusGate,
                     fallback = { homeRefreshFallback(memory, shelves, shelfListStates, homeFallback) },

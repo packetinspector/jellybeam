@@ -60,7 +60,10 @@ object JellybeamTheme {
     /** [Panna2] at 60% opacity -- a resume card's series-name line. */
     val SeriesNameDim = Panna2.copy(alpha = 0.6f)
 
-    /** Season chip tank fill and border for a partly-present season, unselected (docs/11 §12). */
+    /**
+     * Season chip tank fill and border for a partly-present season, unselected (docs/11 §12); also QuickView's
+     * unwatched tick and season column (docs/32 §1.4), 2.1:1 on PANEL where [Hairline] vanishes.
+     */
     val SeasonSomeFilled = Color(0xFF5C5248)
 
     /** Season chip's dashed outline with no episode on the server, unselected (docs/11 §12). */

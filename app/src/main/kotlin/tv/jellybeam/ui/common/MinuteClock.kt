@@ -8,12 +8,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 
-/** Epoch millis, re-read on each wall-clock minute boundary so a clock never accumulates drift. */
+/**
+ * Epoch millis, re-read on each wall-clock minute boundary so a clock never accumulates drift; while [active] is
+ * false no timer runs and the last value holds, so a hidden screen costs nothing.
+ */
 @Composable
-fun rememberMinuteClock(): Long {
+fun rememberMinuteClock(active: Boolean = true): Long {
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
+    LaunchedEffect(active) {
+        while (active) {
             nowMillis = System.currentTimeMillis()
             delay(60_000L - (nowMillis % 60_000L))
         }

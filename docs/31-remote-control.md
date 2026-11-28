@@ -188,8 +188,8 @@ index of `-1` means off.
   server's `ItemType`) opens that library the way the drawer does, also over
   a mini player floating on another app, and closes music ambient first. A
   library the views don't list, an item with no card, a stack not rooted on
-  Home, or a sign-in, server or crash screen up when it lands drops it with
-  one drop line.
+  Home, or a sign-in, server, lock or crash screen up when it lands drops it with
+  one drop line (the lock screen: docs/33 §5).
 - It is ignored while a full-screen player is up, as in the official client.
 
 `DisplayMessage` / `SendString` take `Header`, `Text` or `String`:

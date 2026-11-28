@@ -28,6 +28,8 @@ fun CoreException.displayMessage(strings: UiStrings): String = when (this) {
     is CoreException.WouldTranscode -> strings.get(R.string.error_would_transcode, reasons)
     // Only reachable via a stale drawer row racing a concurrent account removal.
     is CoreException.InvalidSessionIndex -> strings.get(R.string.error_server_removed)
+    // docs/33: no such account, a pattern outside 4-12 presses, one already locked, or a try on an unlocked account.
+    is CoreException.InvalidLock -> strings.get(R.string.error_lock_invalid)
     // docs/14-seerr-discover.md: a seerr_* call ran before the account had a saved Seerr
     // connection; routes Discover's error toward Settings.
     is CoreException.SeerrNotConfigured -> strings.get(R.string.error_discover_not_set_up)
@@ -94,6 +96,7 @@ fun CoreException.diagLabel(): String = when (this) {
     is CoreException.UpdateStorageUnavailable -> "update_storage_unavailable"
     is CoreException.WouldTranscode -> "would_transcode"
     is CoreException.InvalidSessionIndex -> "invalid_session_index"
+    is CoreException.InvalidLock -> "invalid_lock"
     is CoreException.SeerrNotConfigured -> "seerr_not_configured"
     is CoreException.StalePlaybackSession -> "stale_playback_session"
     is CoreException.AccountChanged -> "account_changed"

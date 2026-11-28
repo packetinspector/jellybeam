@@ -10,24 +10,28 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import kotlin.math.max
 import tv.jellybeam.ui.focus.FocusMemory
 
 /**
  * The default [BringIntoViewSpec] slides a focused item flush to the viewport edge, ignoring
  * `contentPadding` -- this clips the focus ring at the bezel on scroll, and leaves no "peek" of
  * the next card when the rightmost visible card is focused. Pins the focused item at a fixed
- * cursor, [startMargin] from the viewport's leading edge, instead. Provide via
+ * cursor, [startMargin] from the viewport's leading edge, instead; with [endInset], an item whose
+ * end would then pass [endInset] before the viewport's end scrolls only that far. Provide via
  * `CompositionLocalProvider(LocalBringIntoViewSpec provides ...)` wrapped directly around a
  * shelf's own `LazyRow` (an inner provider nested inside the outer vertical spec).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun rememberShelfBringIntoViewSpec(startMargin: Dp): BringIntoViewSpec {
-    val startMarginPx = with(LocalDensity.current) { startMargin.toPx() }
-    return remember(startMarginPx) {
+fun rememberShelfBringIntoViewSpec(startMargin: Dp, endInset: Dp? = null): BringIntoViewSpec {
+    val density = LocalDensity.current
+    val startMarginPx = with(density) { startMargin.toPx() }
+    val endInsetPx = endInset?.let { with(density) { it.toPx() } }
+    return remember(startMarginPx, endInsetPx) {
         object : BringIntoViewSpec {
             override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float =
-                shelfBringIntoViewScrollDistance(offset, startMarginPx)
+                shelfBringIntoViewScrollDistance(offset, startMarginPx, size, containerSize, endInsetPx)
         }
     }
 }
@@ -37,10 +41,11 @@ fun rememberShelfBringIntoViewSpec(startMargin: Dp): BringIntoViewSpec {
  * function so it's JVM-testable. Returns the distance to scroll so [offset] (the focused item's
  * leading edge, relative to the viewport start) lands at [startMarginPx]; `LazyRow` clamps this
  * at both content ends, which is what keeps row-start cards at their natural position and lets
- * the last card be focused without being pulled fully to the cursor.
+ * the last card be focused without being pulled fully to the cursor. With [endInsetPx] the larger
+ * scroll wins, so an item's end ([size] past [offset]) stays [endInsetPx] inside [containerSize].
  */
-internal fun shelfBringIntoViewScrollDistance(offset: Float, startMarginPx: Float): Float =
-    offset - startMarginPx
+internal fun shelfBringIntoViewScrollDistance(offset: Float, startMarginPx: Float, size: Float = 0f, containerSize: Float = 0f, endInsetPx: Float? = null): Float =
+    if (endInsetPx == null) offset - startMarginPx else max(offset - startMarginPx, offset + size - (containerSize - endInsetPx))
 
 /**
  * docs/15 §2: a detail page's vertical spec. Scrolls only as far as needed (never the TV pivot,

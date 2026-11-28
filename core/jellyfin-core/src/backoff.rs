@@ -52,11 +52,21 @@ fn jitter(delay: Duration, cap: Duration) -> Duration {
     delay.mul_f64(factor).min(cap)
 }
 
-/// `SplitMix64` draw in `[0, 1)`, seeded from a per-process call counter mixed with elapsed time
-/// -- avoids pulling in the `rand` crate for this one jitter call site. Precision loss in the
-/// truncation/cast chain is fine: this seeds a jitter factor, not a value anything checks equality on.
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-fn unit_random() -> f64 {
+/// `SplitMix64` step: the `n`th draw of the stream seeded by `seed`. Shared by every caller that
+/// needs a cheap uniform draw without the `rand` crate.
+#[must_use]
+pub fn splitmix64(seed: u64, n: u64) -> u64 {
+    let mut z = seed.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A fresh 64-bit draw, seeded from a per-process call counter mixed with elapsed time; not for
+/// anything security-sensitive.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn random_u64() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -66,12 +76,13 @@ fn unit_random() -> f64 {
 
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
     let elapsed_nanos = EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+    splitmix64(count ^ elapsed_nanos, 1)
+}
 
-    let mut z = (count ^ elapsed_nanos).wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    (z >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+/// A draw in `[0, 1)` for the jitter factor; precision loss in the cast is fine here.
+#[allow(clippy::cast_precision_loss)]
+fn unit_random() -> f64 {
+    (random_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
 }
 
 #[cfg(test)]

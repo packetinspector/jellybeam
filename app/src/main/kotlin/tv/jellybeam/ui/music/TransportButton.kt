@@ -22,6 +22,8 @@ import androidx.compose.ui.unit.dp
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
 import tv.jellybeam.ui.cards.focusRing
+import tv.jellybeam.ui.common.Glyph
+import tv.jellybeam.ui.common.monoStyle
 
 /**
  * docs/29 §8.5: a round transport control. Off has no fill and a PANNA B3 glyph; [on] (shuffle, repeat)
@@ -32,7 +34,7 @@ import tv.jellybeam.ui.cards.focusRing
  */
 @Composable
 internal fun TransportButton(
-    glyph: MusicGlyph,
+    glyph: Glyph,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     size: Dp = 44.dp,

@@ -80,10 +80,10 @@ class ReauthorizationTest {
 
     @Test
     fun `the crash prompt never opens over the sign-in surface`() {
-        assertTrue(crashPromptMayOpen(externalPlayback = false, homeRooted = true, shownThisProcess = false, reauthorizing = false))
-        assertFalse(crashPromptMayOpen(externalPlayback = false, homeRooted = true, shownThisProcess = false, reauthorizing = true))
-        assertFalse(crashPromptMayOpen(externalPlayback = true, homeRooted = true, shownThisProcess = false, reauthorizing = false))
-        assertFalse(crashPromptMayOpen(externalPlayback = false, homeRooted = false, shownThisProcess = false, reauthorizing = false))
-        assertFalse(crashPromptMayOpen(externalPlayback = false, homeRooted = true, shownThisProcess = true, reauthorizing = false))
+        assertTrue(crashPromptMayOpen(externalPlayback = false, homeRooted = true, shownThisProcess = false, reauthorizing = false, gated = false))
+        assertFalse(crashPromptMayOpen(externalPlayback = false, homeRooted = true, shownThisProcess = false, reauthorizing = true, gated = false))
+        assertFalse(crashPromptMayOpen(externalPlayback = true, homeRooted = true, shownThisProcess = false, reauthorizing = false, gated = false))
+        assertFalse(crashPromptMayOpen(externalPlayback = false, homeRooted = false, shownThisProcess = false, reauthorizing = false, gated = false))
+        assertFalse(crashPromptMayOpen(externalPlayback = false, homeRooted = true, shownThisProcess = true, reauthorizing = false, gated = false))
     }
 }
