@@ -135,7 +135,11 @@ The small things, learned from a lot of evenings on the couch with a lot of clie
 
 ## Install
 
-Grab the APK from [Releases](https://github.com/packetinspector/jellybeam/releases) and sideload it: `adb install jellybeam-tv-<version>.apk`, or a file manager on the TV. Type a server address or let LAN discovery find it, then pair with Quick Connect or a password.
+**On the TV:** install [Downloader](https://www.aftvnews.com/downloader/) from the Play Store, allow it to install unknown apps, then enter code **`4767819`**. It downloads the latest APK; choose Install. Step-by-step: [jellybeam.app/install](https://jellybeam.app/install/).
+
+**From a computer:** grab the APK from [Releases](https://github.com/packetinspector/jellybeam/releases) and run `adb install jellybeam-tv-<version>.apk`.
+
+Then type a server address or let LAN discovery find it, and pair with Quick Connect or a password.
 
 <details>
 <summary><strong>Control Jellybeam from adb</strong></summary>
