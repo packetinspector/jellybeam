@@ -8,16 +8,24 @@ import tv.jellybeam.R
 import tv.jellybeam.i18n.AppLocale
 import tv.jellybeam.player.TrackChoiceText
 import uniffi.jellybeam_core.SubtitleModeSetting
+import java.text.Collator
+import java.util.Locale
 
-/** The ISO 639-2/B codes the core normalizes, in display order. */
+/** The ISO 639-2/B codes the core normalizes. */
 private val LANGUAGES = listOf(
     "eng", "spa", "fre", "ger", "ita", "por", "dut", "swe", "nor", "dan", "fin", "pol",
     "rus", "jpn", "kor", "chi", "ara", "heb", "hin", "tur", "cze", "gre",
 )
 
-/** Any (`null`) then [LANGUAGES]; a [selected] code outside it (hand-edited file) is appended so the choice stays visible. */
-internal fun languageOptions(selected: String?): List<String?> =
-    listOf<String?>(null) + LANGUAGES + listOfNotNull(selected?.takeIf { it !in LANGUAGES })
+/**
+ * docs/09: Any (`null`) first, then [LANGUAGES] alphabetical by their shown [name] in [locale], so the wrap reads in
+ * a predictable order in every UI language; a [selected] code outside it (hand-edited file) joins so it stays visible.
+ */
+internal fun languageOptions(selected: String?, locale: Locale, name: (String) -> String): List<String?> {
+    val collator = Collator.getInstance(locale)
+    val codes = LANGUAGES + listOfNotNull(selected?.takeIf { it !in LANGUAGES })
+    return listOf<String?>(null) + codes.sortedWith(compareBy(collator) { name(it) })
+}
 
 /** The Audio and Subtitle language rows: Any plus [languageOptions], names in the UI text language. */
 @Composable
@@ -34,14 +42,16 @@ internal fun LanguageChipRow(
         label = label,
         description = description,
         key = key,
-        options = remember(selected) { languageOptions(selected) },
+        options = remember(selected, AppLocale.text) { languageOptions(selected, AppLocale.text, ::languageLabel) },
         selected = selected,
         onSelect = onSelect,
-        chipLabel = { code -> code?.let { TrackChoiceText.languageName(it, AppLocale.text) ?: it } ?: any },
+        chipLabel = { code -> code?.let(::languageLabel) ?: any },
         modifier = modifier,
         chipKey = { it ?: "any" },
     )
 }
+
+private fun languageLabel(code: String): String = TrackChoiceText.languageName(code, AppLocale.text) ?: code
 
 /** [SubtitleModeSetting]'s chip label. */
 @Composable

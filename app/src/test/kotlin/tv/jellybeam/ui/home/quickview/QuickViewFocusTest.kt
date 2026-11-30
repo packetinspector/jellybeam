@@ -171,4 +171,20 @@ class QuickViewFocusTest {
         assertEquals(0, chooserStart(sources, null))
         assertEquals(0, chooserStart(sources, ShuffleSourceRef(ShuffleKind.GENRE, "gone")))
     }
+
+    @Test
+    fun `the shuffle chooser scrolls a row half under the footer fully into view`() {
+        // A 600 px list with 24 px padding above and below (viewport offsets -24..576) and 72 px rows.
+        val (start, end, pad) = Triple(-24, 576, 24)
+        // Fully inside, clear of the padding: no scroll.
+        assertEquals(0f, chooserScrollBy(0, 72, start, end, pad))
+        assertEquals(0f, chooserScrollBy(480, 72, start, end, pad))
+        // The cursor row shows only its top 24 px above the footer (the reported sliver): it scrolls its 48 hidden px
+        // plus the 24 px padding into view.
+        assertEquals(72f, chooserScrollBy(552, 72, start, end, pad))
+        // A row cut at the top scrolls back down to clear the top padding.
+        assertEquals(-30f, chooserScrollBy(-30, 72, start, end, pad))
+        // Not laid out: the caller jumps to it.
+        assertNull(chooserScrollBy(null, 0, start, end, pad))
+    }
 }

@@ -1,6 +1,9 @@
 package tv.jellybeam.player
 
 import android.content.Context
+import android.media.MediaCrypto
+import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -146,6 +149,19 @@ private class LevelTolerantMediaCodecVideoRenderer(
     private var decoderFormat: Format? = null
 
     private fun heldFormat(): Format? = codecInputFormat ?: decoderFormat
+
+    /** docs/05 "HDR surface hold": an HDR/DV codec leaves a black frame on shutdown, so a rebuilt video path can't re-show the old HDR frame. */
+    @OptIn(UnstableApi::class)
+    override fun getMediaCodecConfiguration(
+        codecInfo: MediaCodecInfo,
+        format: Format,
+        crypto: MediaCrypto?,
+        codecOperatingRate: Float,
+    ): MediaCodecAdapter.Configuration = super.getMediaCodecConfiguration(codecInfo, format, crypto, codecOperatingRate).also {
+        if (Build.VERSION.SDK_INT >= 29 && holdsForDisplaySurface(format, codecInfo.mimeType)) {
+            it.mediaFormat.setInteger(MediaFormat.KEY_PUSH_BLANK_BUFFERS_ON_STOP, 1)
+        }
+    }
 
     @OptIn(UnstableApi::class)
     override fun shouldUsePlaceholderSurface(codecInfo: MediaCodecInfo): Boolean =

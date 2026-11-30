@@ -109,6 +109,7 @@ internal fun AppearanceSectionContent(
     // Back without OK abandons the preview by sending focus to the rail, which clears it (no write).
     BackHandler(enabled = gridFocused && rail != null) { rail?.requestFocus() }
 
+    // The section fits the 1080p pane with no scroll range, so a focus move or preview swap can't scroll it.
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionHeader(stringResource(R.string.settings_appearance_accent_label))
         Column(
@@ -155,7 +156,7 @@ internal fun AppearanceSectionContent(
 
         CompositionLocalProvider(LocalAccent provides shown) { AccentPreviewCard() }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(18.dp), modifier = Modifier.padding(top = 4.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
             KeyHint(stringResource(R.string.settings_appearance_hint_ok), stringResource(R.string.settings_appearance_hint_use, shown.name))
             KeyHint(stringResource(R.string.settings_appearance_hint_back), stringResource(R.string.settings_appearance_hint_keep, inUse.name))
         }
@@ -220,7 +221,7 @@ private fun AccentPreviewCard() {
         modifier = Modifier
             .fillMaxWidth()
             .background(JellybeamTheme.Surface, GRID_SHAPE)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         SectionHeader(stringResource(R.string.settings_appearance_preview), Modifier)
@@ -229,7 +230,7 @@ private fun AccentPreviewCard() {
             modifier = Modifier
                 .fillMaxWidth()
                 .background(JellybeamTheme.Notte, RoundedCornerShape(5.dp))
-                .padding(horizontal = 16.dp, vertical = 16.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
             JellybeamHeaderLockup()
         }

@@ -567,7 +567,8 @@ internal fun <T> PresetChipRow(
 ) {
     val railEntry = LocalSettingsRailEntry.current
     ChipFieldRow(label = label, description = description, key = key, modifier = modifier) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(CHIP_GAP, Alignment.End)) {
+        // Wrapped lines start at the chip column like single-line rows, one gap apart, so a long list reads as a grid.
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(CHIP_GAP), verticalArrangement = Arrangement.spacedBy(CHIP_GAP)) {
             options.forEachIndexed { index, option ->
                 val isSelected = option == selected
                 SettingsChip(

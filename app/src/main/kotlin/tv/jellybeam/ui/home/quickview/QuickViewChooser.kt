@@ -1,6 +1,7 @@
 package tv.jellybeam.ui.home.quickview
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +35,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -41,6 +43,7 @@ import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
 import tv.jellybeam.R
 import tv.jellybeam.i18n.uppercaseUi
+import tv.jellybeam.ui.focus.ringClearScrollDistance
 import uniffi.jellybeam_core.ShuffleSource
 import uniffi.jellybeam_core.ShuffleSourceRef
 import tv.jellybeam.ui.nav.OwnDrawerLeft
@@ -57,14 +60,13 @@ internal fun ShuffleChooser(env: QvEnv, sources: List<ShuffleSource>, requester:
     // docs/32 §1.8: the chooser opens on the saved source's row, else the first; a reloaded list starts again.
     var cursor by remember(sources) { mutableIntStateOf(chooserStart(sources, env.home.lastShuffle)) }
     OwnDrawerLeft()
+    val listPad = 24.px
+    val listPadPx = with(LocalDensity.current) { listPad.roundToPx() }
     LaunchedEffect(cursor) {
-        val visible = listState.layoutInfo.visibleItemsInfo
-        val first = visible.firstOrNull()?.index ?: return@LaunchedEffect
-        val last = visible.lastOrNull()?.index ?: return@LaunchedEffect
-        when {
-            cursor < first -> listState.animateScrollToItem(cursor)
-            cursor > last -> listState.animateScrollToItem((cursor - (last - first)).coerceAtLeast(0))
-        }
+        val info = listState.layoutInfo
+        val row = info.visibleItemsInfo.firstOrNull { it.index == cursor }
+        val by = chooserScrollBy(row?.offset, row?.size ?: 0, info.viewportStartOffset, info.viewportEndOffset, listPadPx)
+        if (by == null) listState.scrollToItem(cursor) else if (by != 0f) listState.animateScrollBy(by)
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
         Column(
@@ -99,7 +101,7 @@ internal fun ShuffleChooser(env: QvEnv, sources: List<ShuffleSource>, requester:
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(vertical = 24.px),
+                contentPadding = PaddingValues(vertical = listPad),
                 verticalArrangement = Arrangement.spacedBy(4.px),
             ) {
                 itemsIndexed(sources, key = { _, s -> "src:${s.source.kind}:${s.source.id}" }, contentType = { _, _ -> "source" }) { i, source ->
@@ -140,4 +142,13 @@ internal fun ShuffleChooser(env: QvEnv, sources: List<ShuffleSource>, requester:
 internal fun chooserStart(sources: List<ShuffleSource>, last: ShuffleSourceRef?): Int {
     last ?: return 0
     return sources.indexOfFirst { it.source == last }.coerceAtLeast(0)
+}
+
+/**
+ * docs/32 §1.8: pixels to scroll so the cursor row sits whole inside the list and clear of its [padding] (a row half
+ * under the footer counts as hidden); null when the row isn't laid out, so the caller jumps to it.
+ */
+internal fun chooserScrollBy(rowOffset: Int?, rowSize: Int, viewportStart: Int, viewportEnd: Int, padding: Int): Float? {
+    rowOffset ?: return null
+    return ringClearScrollDistance((rowOffset - viewportStart).toFloat(), rowSize.toFloat(), (viewportEnd - viewportStart).toFloat(), padding.toFloat())
 }

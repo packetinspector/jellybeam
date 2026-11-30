@@ -173,3 +173,7 @@ never on Media3's placeholder surface (`holdsForDisplaySurface`,
 player screen's surface exists; some TV decoders (MStar Dolby Vision) fix
 their HDR output when configured and stay SDR after the later surface move.
 SDR keeps the placeholder start, so its time to first frame is unchanged.
+The same decoders also leave a black frame when they shut down
+(`KEY_PUSH_BLANK_BUFFERS_ON_STOP`): some TVs re-show the video layer's last
+frame when a PiP expand rebuilds the video path, which would send the TV back
+into HDR for ~1.5 s after a swap to an SDR title.

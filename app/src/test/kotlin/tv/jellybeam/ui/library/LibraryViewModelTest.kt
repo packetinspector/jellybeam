@@ -859,6 +859,26 @@ class LibraryViewModelTest {
     }
 
     @Test
+    fun `an item synced into this library reloads its genres`() = runTest {
+        val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
+        val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))
+        val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
+        val gateway = object : CoreGateway by fake {
+            override fun changeEvents(): Flow<ChangeEvent> = changes
+        }
+
+        withLibraryViewModel(gateway, view) { _ ->
+            runCurrent()
+            val genresCallsBefore = fake.libraryGenresCalls.size
+
+            changes.tryEmit(ChangeEvent.Upserted(ids = listOf("new-movie"), libraryId = "view-1"))
+            runCurrent()
+
+            assertEquals(genresCallsBefore + 1, fake.libraryGenresCalls.size)
+        }
+    }
+
+    @Test
     fun `a change event for an unrelated id does not trigger a refetch`() = runTest {
         val view = ViewSnapshot(id = "view-1", name = "Movies", kind = ViewKind.LIBRARY, collectionType = "movies")
         val fake = FakeCoreGateway(libraryGridByView = mapOf("view-1" to listOf(testCard(id = "a", name = "Alpha"))))

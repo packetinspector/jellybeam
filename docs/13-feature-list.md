@@ -342,7 +342,7 @@ setting off, a software-only decoder, a decode error, or no supported track);
 20/8/3 Mbps presets transcode everything at that rate. The OSD's Direct Play line and
 stats headline read TRANSCODE with the reason when one is active; Media3
 ExoPlayer + Jellyfin's FFmpeg
-audio decoder extension; HDR10/Dolby Vision passthrough as-is; Dolby Atmos
+audio decoder extension; HDR10/Dolby Vision passthrough as-is (playing an SDR title from an HDR mini player leaves HDR once, at the swap); Dolby Atmos
 (EAC3-JOC) delivered intact — the spatial bitstream reaches the receiver
 unmodified, so Atmos engages where other clients' paths lose it;
 tolerate-mislabeled-codec-levels toggle (device-profile + player
@@ -368,7 +368,7 @@ reset by any key press — Stop reports the finished episode normally, never sta
 marks the next one, and returns to its detail page;
 track selection
 (audio/subtitle) remembered per series, and per item for a movie, by language plus Forced/SDH, title and format (an "English" pick stays plain English even when an episode lists "English Forced" or "English SDH" first); a transcode starts on the remembered or preferred audio and subtitle, and a failed subtitle or audio switch during one keeps the current stream playing with a short notice; switching between subtitles a transcode already carries never restarts it, so it also works in watch-together;
-Settings › Subtitles sets Subtitle mode (Default, Always, Only forced, Off) and Subtitle language (used by Always, which prefers the plain track over Forced or SDH), Settings › Playback sets Audio language;
+Settings › Subtitles sets Subtitle mode (Default, Always, Only forced, Off) and Subtitle language (used by Always, which prefers the plain track over Forced or SDH), Settings › Playback sets Audio language (both list Any first, then languages A–Z by their shown name, wrapping in left-aligned lines);
 subtitle mode Default/Always/
 OnlyForced/None (OnlyForced keeps a burned-in forced track when a transcode hides the audio language; a remembered language matches whether the next episode ships it embedded, burned in or as a sidecar); subtitle styling (size, vertical position, text color, bold,
 background opacity, or Android's system caption style); skip back/forward length presets (5/10/15/30/60s, default 10/10);

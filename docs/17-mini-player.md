@@ -65,7 +65,9 @@ The "singleInstance player" shape:
   `PlaybackViewModel.replaceItem(itemId, startFromBeginning)` (the same
   stop-report-then-start transition autoplay already uses) and Android expands
   the PiP window in place. No teardown choreography, no second player, no
-  leaked decoder.
+  leaked decoder. An HDR or Dolby Vision decoder leaves a black frame as it
+  shuts down (docs/05 "HDR surface hold"), so the TV leaves HDR once, at the
+  swap, instead of re-showing the old HDR frame when the expand finishes.
 - The MediaSession's `sessionActivity` PendingIntent carries
   `EXTRA_RESUME_SESSION`; an `onNewIntent` with that extra only brings the
   player forward and never restarts the item.

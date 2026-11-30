@@ -200,8 +200,8 @@ class LibraryViewModel(
     private val prefsWrites = Channel<LibraryGridPrefs>(Channel.CONFLATED)
 
     /**
-     * True until genres and item types are loaded for the current mirror state, and again after a
-     * [ChangeEvent.Refresh]; any settled read then loads them, so a superseded first read never
+     * True until genres and item types are loaded for the current mirror state, and again on every
+     * change refresh; any settled read then loads them, so a superseded first read never
      * leaves them empty (docs/16 §4.6).
      */
     private var genresNeeded = true
@@ -234,13 +234,12 @@ class LibraryViewModel(
         } else {
             ChangeRefreshScheduler(
                 scope = viewModelScope,
-                events = gateway.changeEvents().onEach {
-                    markPreviewsDirty(it)
-                    if (it == ChangeEvent.Refresh) genresNeeded = true
-                },
+                events = gateway.changeEvents().onEach(::markPreviewsDirty),
                 affects = ::affectsThisLibrary,
                 active = _active.asStateFlow(),
                 refresh = {
+                    // docs/16 §4.3: any item change can add or drop a genre, not only a full Refresh.
+                    genresNeeded = true
                     refresh()
                     refreshCollectionPreviews()
                 },
