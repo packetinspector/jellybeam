@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- docs/27 §4: French QuickView text (docs/32). All-caps mono labels are stored in sentence case and
-     cased in code with uppercaseUi().   is the no-break space French puts before : ; ? ! -->
+     cased in code with uppercaseUi(). \u00A0 is the no-break space French puts before : ; ? ! -->
 <resources>
     <!-- Drawer entry directly under Home (docs/32 §2). -->
     <string name="drawer_quickview">QuickView</string>
@@ -13,22 +13,22 @@
     <string name="quickview_movie">Film</string>
 
     <!-- When a row was last watched (docs/32 §1.2). -->
-    <string name="quickview_when_tonight">Ce soir</string>
+    <string name="quickview_when_tonight">Aujourd\'hui</string>
 
     <!-- Runtimes are the cards'; "about" totals are rounded to ten minutes (docs/32 §1.5). -->
     <string name="quickview_about">environ %1$s</string>
     <string name="quickview_ends">fin à %1$s</string>
-    <string name="quickview_first_ends">E1 finit à %1$s</string>
+    <string name="quickview_first_ends">fin de l\'E1 à %1$s</string>
 
     <!-- Closed row's second line (docs/32 §1.2): %1$s is the S/E label. -->
-    <string name="quickview_line_next_se">Ensuite %1$s</string>
-    <string name="quickview_line_next">Ensuite</string>
+    <string name="quickview_line_next_se">À suivre %1$s</string>
+    <string name="quickview_line_next">À suivre</string>
 
     <!-- Fact line (docs/32 §1.5). -->
     <string name="quickview_fact_left_in_season">%1$d à voir dans la saison %2$d</string>
     <string name="quickview_fact_left_in_season_about">%1$d à voir dans la saison %2$d · %3$s</string>
     <string name="quickview_fact_last_ones">Plus que %1$d · ensuite, la série est finie</string>
-    <string name="quickview_fact_left_skipped">%1$d à voir dans la saison %2$d, dont %3$d sautés</string>
+    <string name="quickview_fact_left_skipped">%1$d à voir dans la saison %2$d, épisodes sautés\u00A0: %3$d</string>
 
     <!-- Buttons on an open row (docs/32 §1.3): %1$s is the episode token ("E17"), %2$s a time. -->
     <string name="quickview_btn_resume_time">Reprendre %1$s · %2$s</string>
@@ -46,8 +46,8 @@
     <!-- Episode map labels (docs/32 §1.4). -->
     <string name="quickview_map_season">S%1$d · %2$s sur %3$d</string>
     <string name="quickview_map_each_tick">1 trait = %1$d ép.</string>
-    <string name="quickview_map_movie">%1$s vus sur %2$s</string>
-    <string name="quickview_map_movie_in">%1$s vus</string>
+    <string name="quickview_map_movie">À %1$s sur %2$s</string>
+    <string name="quickview_map_movie_in">À %1$s</string>
     <string name="quickview_map_to_watch">%1$d à voir</string>
 
     <!-- Season map (docs/32 §1.4). -->
@@ -70,7 +70,7 @@
 
     <!-- Your libraries (docs/32 §1.7). -->
     <string name="quickview_libraries_title">Vos médiathèques</string>
-    <string name="quickview_chips_caption">Choisissez selon le temps dont vous disposez</string>
+    <string name="quickview_chips_caption">Selon votre temps</string>
     <string name="quickview_chip_under30">Moins de 30 min</string>
     <string name="quickview_chip_hour">Environ une heure</string>
     <string name="quickview_chip_movie_night">Soirée film</string>
@@ -78,14 +78,14 @@
     <string name="quickview_chip_under30_info">Séries avec des épisodes non vus de moins de 30 min, et films courts · ajouts les plus récents en premier</string>
     <string name="quickview_chip_hour_info">Séries avec des épisodes non vus de 45 à 75 min, et films de cette durée · ajouts les plus récents en premier</string>
     <string name="quickview_chip_movie_night_info">Films non vus terminés avant %1$s · changez l\'heure ou ajoutez des genres sur la page suivante</string>
-    <string name="quickview_lib_watched_not">%1$s vus · %2$s non vus</string>
+    <string name="quickview_lib_watched_not">Vus\u00A0: %1$s · non vus\u00A0: %2$s</string>
     <plurals name="quickview_lib_watched_of">
         <item quantity="one">%1$s de %2$s épisode</item>
         <item quantity="many">%1$s de %2$s épisodes</item>
         <item quantity="other">%1$s de %2$s épisodes</item>
     </plurals>
     <string name="quickview_lib_in_progress">%1$d en cours</string>
-    <string name="quickview_lib_unwatched">%1$s non vus</string>
+    <string name="quickview_lib_unwatched">Non vus\u00A0: %1$s</string>
 
     <!-- Shuffle chooser (docs/32 §1.8). -->
     <string name="quickview_shuffle_favorites_name">Séries favorites</string>
@@ -96,6 +96,6 @@
         <item quantity="other">%1$d séries</item>
     </plurals>
     <string name="quickview_shuffle_panel_title">Lire un épisode au hasard parmi…</string>
-    <string name="quickview_shuffle_panel_hint">Votre dernier choix est déjà sélectionné : deux pressions suffiront la prochaine fois.</string>
+    <string name="quickview_shuffle_panel_hint">Votre dernier choix est déjà sélectionné\u00A0: deux pressions suffiront la prochaine fois.</string>
     <string name="quickview_shuffle_panel_footer">OK pour lire · Retour pour fermer</string>
 </resources>
