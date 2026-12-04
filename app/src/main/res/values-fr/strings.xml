@@ -445,6 +445,11 @@
     <string name="discover_not_configured">Découvrir n\'est pas encore configuré. Connectez-le depuis les Paramètres.</string>
     <string name="discover_error_retry">Réessayer</string>
     <string name="discover_empty">Rien à afficher pour le moment.</string>
+    <string name="discover_row_trending">Tendances</string>
+    <string name="discover_row_movies">Films</string>
+    <string name="discover_row_tv">Séries</string>
+    <string name="discover_row_upcoming_movies">Films à venir</string>
+    <string name="discover_row_upcoming_tv">Séries à venir</string>
 
     <string name="discover_sort_popularity">Popularité</string>
     <string name="discover_sort_release_date">Date de sortie</string>
@@ -566,6 +571,8 @@
     <string name="library_genre">Genre</string>
     <string name="library_years">Années</string>
     <string name="library_type">Type</string>
+    <string name="library_ends_by">Fini avant</string>
+    <string name="library_ends_by_time">Fini avant %1$s</string>
     <string name="library_status_any">Statut\u00A0: tous</string>
     <string name="library_status_continuing">En cours</string>
     <string name="library_status_ended">Terminée</string>

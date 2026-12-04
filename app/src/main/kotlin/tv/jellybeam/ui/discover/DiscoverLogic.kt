@@ -1,6 +1,7 @@
 package tv.jellybeam.ui.discover
 
 import tv.jellybeam.R
+import tv.jellybeam.i18n.UiStrings
 import uniffi.jellybeam_core.SeerrActiveRequest
 import uniffi.jellybeam_core.SeerrAvailability
 import uniffi.jellybeam_core.SeerrCard
@@ -140,6 +141,16 @@ fun distinctSeerrCards(cards: List<SeerrCard>): List<SeerrCard> =
 
 /** Row id of the watchlist shelf; never one of Rust's home row ids. */
 internal const val WATCHLIST_ROW_ID = "watchlist"
+
+/** docs/27 §5: a home shelf's title, worded from Rust's stable row id so it follows the TV's language; an unknown id keeps the core's title. */
+internal fun discoverHomeRowTitle(strings: UiStrings, row: SeerrHomeRow): String = when (row.id) {
+    "trending" -> strings.get(R.string.discover_row_trending)
+    "movies" -> strings.get(R.string.discover_row_movies)
+    "tv" -> strings.get(R.string.discover_row_tv)
+    "upcoming_movies" -> strings.get(R.string.discover_row_upcoming_movies)
+    "upcoming_tv" -> strings.get(R.string.discover_row_upcoming_tv)
+    else -> row.title
+}
 
 /** The shelves Discover home shows (docs/14 Watchlist): a non-empty watchlist first, then the home rows; every shelf's repeated cards dropped. */
 internal fun discoverRows(watchlist: List<SeerrCard>, watchlistTitle: String, home: List<SeerrHomeRow>): List<SeerrHomeRow> {

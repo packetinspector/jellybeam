@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tv.jellybeam.R
+import tv.jellybeam.i18n.ResourceUiStrings
 import uniffi.jellybeam_core.SeerrAvailability
 import uniffi.jellybeam_core.SeerrActiveRequest
 import uniffi.jellybeam_core.SeerrCard
@@ -283,6 +284,22 @@ class DiscoverLogicTest {
 
         assertEquals(listOf(dup), rows[0].cards)
         assertEquals(listOf(dup), rows[1].cards)
+    }
+
+    // -- Home shelf titles (discoverHomeRowTitle) ---------------------------------------
+
+    @Test
+    fun `home shelf titles are worded from the core's row ids`() {
+        val strings = ResourceUiStrings.default
+        val titles = listOf("trending", "movies", "tv", "upcoming_movies", "upcoming_tv")
+            .map { discoverHomeRowTitle(strings, homeRow(it)) }
+
+        assertEquals(listOf("Trending", "Movies", "TV", "Upcoming Movies", "Upcoming TV"), titles)
+    }
+
+    @Test
+    fun `an unknown home row keeps the core's title`() {
+        assertEquals("Row later", discoverHomeRowTitle(ResourceUiStrings.default, homeRow("later")))
     }
 
     // -- Refresh refocus (discoverRefocusKey) -----------------------------------------

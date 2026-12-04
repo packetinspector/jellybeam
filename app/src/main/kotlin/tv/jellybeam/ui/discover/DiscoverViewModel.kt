@@ -89,7 +89,14 @@ class DiscoverViewModel(private val gateway: CoreGateway, private val strings: U
     }
 
     private fun publishRows() = _state.update {
-        it.copy(isLoading = false, rows = discoverRows(watchlist, strings.get(R.string.discover_watchlist_title), home))
+        it.copy(
+            isLoading = false,
+            rows = discoverRows(
+                watchlist,
+                strings.get(R.string.discover_watchlist_title),
+                home.map { row -> row.copy(title = discoverHomeRowTitle(strings, row)) },
+            ),
+        )
     }
 
     fun retry() = refresh()

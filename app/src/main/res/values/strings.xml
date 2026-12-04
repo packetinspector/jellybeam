@@ -551,10 +551,9 @@
          present only once Settings > Discover has a saved connection. -->
     <string name="drawer_discover">Discover</string>
 
-    <!-- Discover home: top action-chip row plus row shelf titles come
-         straight from seerr_home() (SeerrHomeRow.title, shown verbatim,
-         same CLAUDE.md rule as a library name), so only the chips and the
-         empty/error/loading copy are string resources here. -->
+    <!-- Discover home: top action-chip row, shelf titles worded from
+         seerr_home()'s stable row ids (docs/27 §5), and the
+         empty/error/loading copy. -->
     <string name="discover_chip_search">Search</string>
     <string name="discover_chip_my_requests">My Requests</string>
     <string name="discover_chip_movies">Movies</string>
@@ -562,6 +561,11 @@
     <string name="discover_not_configured">Discover isn’t set up yet. Connect it from Settings.</string>
     <string name="discover_error_retry">Retry</string>
     <string name="discover_empty">Nothing to show right now.</string>
+    <string name="discover_row_trending">Trending</string>
+    <string name="discover_row_movies">Movies</string>
+    <string name="discover_row_tv">TV</string>
+    <string name="discover_row_upcoming_movies">Upcoming Movies</string>
+    <string name="discover_row_upcoming_tv">Upcoming TV</string>
 
     <!-- Discover grid (Movies/TV "view more" and top-chip destinations):
          sort chips per docs/14's Seerr sortBy values; Trending/Upcoming
