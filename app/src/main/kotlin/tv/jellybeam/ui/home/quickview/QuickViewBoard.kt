@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
@@ -178,7 +179,8 @@ private fun ClosedRowLine(row: BoardRow, env: QvEnv) {
         QvLabel(
             QuickViewFormatting.whenLabel(strings, row.lastPlayedDate, env.time).orEmpty(),
             mono(18, JellybeamTheme.Grigio).copy(textAlign = TextAlign.End),
-            Modifier.width(150.px),
+            // docs/32 §1.2: at least 150 px; a longer label ("IL Y A 6 JOURS") takes its room from the fact line, never the edge.
+            Modifier.widthIn(min = 150.px),
         )
     }
 }
