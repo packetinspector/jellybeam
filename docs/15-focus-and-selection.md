@@ -84,7 +84,7 @@ Settings rows sit in a plain `Column` with `Arrangement.spacedBy(ROW_GAP =
 opaque fill overpaints the bottom 0.5dp-plus of row N's ring. The last row
 has no successor, so only it shows a full surround. No `clip`, no
 `graphicsLayer`, no scale is involved. The same overpaint happens anywhere
-`focusRing` is used in a stack tighter than 4.5dp (drawer rows, chip
+`focusRing` is used in a stack tighter than 4.5dp (chip
 flows); Settings is just where it is visible against a filled row.
 
 ---
@@ -123,7 +123,7 @@ outset-clipping problem in §0.3 twice over. Selection must be a
 | **Focused** | the cursor is here, not necessarily chosen | `focusRing` (3dp `Pistacchio`, 3dp gap) on chrome; `ArtBox` ring + 1.04 scale + brightness lift on art. Unchanged. |
 | **Selected** | this is the current value | *Controls* (chips, toggles, tabs): filled `Pistacchio` with `Notte` text, as today. *List rows* (pickers, menus, radio-style options): a `✓` in a fixed 20dp leading gutter, `Pistacchio`, text stays `Panna`. The gutter is always reserved so rows never shift when the check moves. This is the track picker's existing convention (`TrackChoiceRow`), made universal; the Speed menu's trailing "CURRENT" word migrates to it. |
 | **Focused + selected** | cursor on the current value | both at once. On a `Pistacchio`-filled control the ring is `Sheen` (docs/12 §0.4 already says so; `SeasonChip` does not yet comply and is fixed under this rule). |
-| **Current** | playing / active now, independent of focus and selection | a 6dp `Pistacchio` dot beside the label, the drawer's existing current-section marker (`DrawerRow`). Used for: the current chapter in the Chapters menu (today it has no affordance at all), and the current episode in the episode-page sibling rail (docs/11 §15 currently hands it the *focus ring*, which is exactly the conflation this file exists to remove; that sentence is superseded). |
+| **Current** | playing / active now, independent of focus and selection | a 6dp accent-ink dot beside the label (the drawer's rows use a 4dp one at the row's left edge, docs/07 §5). Used for: the current chapter in the Chapters menu (today it has no affordance at all), and the current episode in the episode-page sibling rail (docs/11 §15 currently hands it the *focus ring*, which is exactly the conflation this file exists to remove; that sentence is superseded). |
 
 No new colours, widths, or animations. Everything above is composed from
 tokens and treatments already shipped.
@@ -317,10 +317,10 @@ id. Shown selection is final unless the viewer changes it.
 
 Ring overpaint: `focusRing` raises the focused element's `zIndex` so it
 paints after its siblings. Geometry is unchanged; every stacked use of the
-ring is fixed at once. A scrolling column whose rows reach the viewport
-edge (the nav drawer) brings a focused row into view with the ring's
+ring is fixed at once. A scrolling column whose ringed rows reach the viewport
+edge brings a focused row into view with the ring's
 extent as margin (`ringClearBringIntoViewSpec`), so the ring is never cut
-at the screen edge.
+at the screen edge; the nav drawer's rows carry no ring and scroll a row ahead of focus and end at least 16dp above the bottom edge.
 
 ---
 
@@ -382,7 +382,7 @@ Checked and deliberately left alone:
 - **Sign In, Server Management**: not retained layers; they replace the stack
   while up (§3, §4.1) and seed their declared control. Closing one recomposes the
   stack, whose entries restore their saveable state and focus by key.
-- **Nav drawer panel**: Compose's own `focusRestorer()` inside the panel
+- **Nav drawer panel**: Compose's own `focusRestorer()` on the content box
   is correct for a surface that is never disposed; only its content
   hand-off goes through the shared path (Home's coordinator).
 - **Next Up card, Still watching card**: single-purpose overlays with one

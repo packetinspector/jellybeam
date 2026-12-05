@@ -15,7 +15,7 @@ internal object MenuSpine {
     val CHEVRON_SIZE = 13.dp
     val CHEVRON_STROKE = 1.3.dp
 
-    /** The divider: 1px at 1080p, never a 1dp bar. */
+    /** The panel edge and the scrolled list's top rule (docs/07 §5): 1px at 1080p, never a 1dp bar. */
     val HAIRLINE = 0.5.dp
 
     /** The closed strip's fill opacity over the page (the open panel is solid); a solid strip dominated the TV. */
@@ -27,7 +27,7 @@ internal object MenuSpine {
     /** The chevron is gone in the first 80ms of a 220ms open, and back in the same last slice of a close. */
     const val CHEVRON_FADE_FRACTION = 80f / 220f
 
-    /** Drawer rows fade in over the last 120ms of a 220ms open, and out over the same first slice of a close. */
+    /** The drawer header and rows fade in over the last 120ms of a 220ms open, and out over the same first slice of a close. */
     const val CONTENT_FADE_FRACTION = 120f / 220f
 }
 

@@ -64,6 +64,8 @@ fun ServerManagementScreen(
     onSetLock: (AccountInfo, List<LockStep>) -> Unit,
     onRemoveLock: (AccountInfo) -> Unit,
     onClose: () -> Unit,
+    /** docs/07 §5: the drawer's way to add a server, two presses from it. */
+    onAddServer: () -> Unit = {},
 ) {
     var selected by remember { mutableStateOf<AccountInfo?>(null) }
     var sub by remember { mutableStateOf<AccountSub?>(null) }
@@ -99,6 +101,7 @@ fun ServerManagementScreen(
                     closed = null
                 },
                 onClose = onClose,
+                onAddServer = onAddServer,
             )
         } else {
             val account = accounts[selectedIndex.toInt()]
@@ -211,6 +214,7 @@ private fun ServerList(
     activeAccountIndex: UInt?,
     onSelect: (UInt) -> Unit,
     onClose: () -> Unit,
+    onAddServer: () -> Unit,
 ) {
     val firstRequester = remember(accounts) { FocusRequester() }
     LaunchedEffect(accounts) { requestFocusUntilSuccess { firstRequester.requestFocus() } }
@@ -224,12 +228,10 @@ private fun ServerList(
             text = stringResource(R.string.server_management_hint),
             style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Grigio, fontSize = 14.sp),
         )
-        AccountRows(accounts, activeAccountIndex, Modifier.focusRequester(firstRequester), onSelect)
-        ServerAction(
-            text = stringResource(R.string.server_management_done),
-            modifier = if (accounts.isEmpty()) Modifier.focusRequester(firstRequester) else Modifier,
-            onClick = onClose,
-        )
+        // docs/07 §5: Add server is the first action, where focus lands.
+        ServerAction(text = stringResource(R.string.drawer_add_server), modifier = Modifier.focusRequester(firstRequester), onClick = onAddServer)
+        AccountRows(accounts, activeAccountIndex, onSelect = onSelect)
+        ServerAction(text = stringResource(R.string.server_management_done), onClick = onClose)
     }
 }
 

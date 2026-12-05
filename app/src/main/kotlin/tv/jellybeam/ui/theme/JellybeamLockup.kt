@@ -11,6 +11,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tv.jellybeam.LocalAccent
@@ -18,10 +19,12 @@ import tv.jellybeam.LocalAccent
 /**
  * Header lockup for every top-level screen (docs/brand.md §6.1): the accent's base mascot 35dp tall,
  * pulled 3dp left and overhanging the row 7dp above and 6dp below so the row height is unchanged,
- * a 6dp gap, then the wordmark at 20sp without rays.
+ * a 6dp gap, then the wordmark at 20sp without rays. [mascotHeight] scales the overhang with it and
+ * [wordmarkSize] sets the wordmark, for the nav drawer's smaller header (docs/07 §5).
  */
 @Composable
-fun JellybeamHeaderLockup(modifier: Modifier = Modifier) {
+fun JellybeamHeaderLockup(modifier: Modifier = Modifier, mascotHeight: Dp = 35.dp, wordmarkSize: TextUnit = 20.sp) {
+    val k = mascotHeight / 35.dp
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -31,9 +34,9 @@ fun JellybeamHeaderLockup(modifier: Modifier = Modifier) {
             painter = painterResource(LocalAccent.current.mascot),
             contentDescription = null,
             contentScale = ContentScale.Fit,
-            modifier = Modifier.overhang(height = 35.dp, top = 7.dp, bottom = 6.dp, pullLeft = 3.dp),
+            modifier = Modifier.overhang(height = mascotHeight, top = 7.dp * k, bottom = 6.dp * k, pullLeft = 3.dp * k),
         )
-        JellybeamWordmark(size = 20.sp)
+        JellybeamWordmark(size = wordmarkSize)
     }
 }
 

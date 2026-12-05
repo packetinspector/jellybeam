@@ -101,6 +101,13 @@
     <string name="drawer_servers_section">Serveurs</string>
     <string name="drawer_add_server">Ajouter un serveur</string>
     <string name="drawer_manage_servers">Gérer les serveurs</string>
+    <string name="drawer_group_libraries">Bibliothèques</string>
+    <plurals name="drawer_libraries_more">
+        <item quantity="one">%d autre bibliothèque</item>
+        <item quantity="many">%d autres bibliothèques</item>
+        <item quantity="other">%d autres bibliothèques</item>
+    </plurals>
+    <string name="drawer_libraries_fewer">Afficher moins</string>
     <string name="server_management_title">Serveurs</string>
     <string name="server_management_hint">Sélectionnez un compte enregistré pour renouveler son accès, le verrouiller par un schéma ou le supprimer de cet appareil.</string>
     <string name="server_management_active">Actif</string>
@@ -583,7 +590,6 @@
     <!-- Settings > Updates. -->
     <string name="settings_section_updates">Mises à jour</string>
     <string name="updates_unavailable">Les mises à jour sont indisponibles. Redémarrez l\'application pour réessayer.</string>
-    <string name="settings_chip_with_update">%1$s · Mise à jour disponible</string>
     <string name="updates_status_failed_update">MISE À JOUR IMPOSSIBLE</string>
     <string name="updates_status_failed_check">VÉRIFICATION IMPOSSIBLE</string>
     <string name="updates_status_checking">VÉRIFICATION</string>

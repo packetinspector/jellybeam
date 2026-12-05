@@ -150,6 +150,13 @@
     <string name="drawer_servers_section">Servers</string>
     <string name="drawer_add_server">Add server</string>
     <string name="drawer_manage_servers">Manage servers</string>
+    <!-- docs/07 §5: drawer group labels and the library fold rows. -->
+    <string name="drawer_group_libraries">Libraries</string>
+    <plurals name="drawer_libraries_more">
+        <item quantity="one">%d more library</item>
+        <item quantity="other">%d more libraries</item>
+    </plurals>
+    <string name="drawer_libraries_fewer">Show fewer</string>
     <string name="server_management_title">Servers</string>
     <string name="server_management_hint">Select a saved account to refresh its access, lock it with a pattern or remove it from this device.</string>
     <string name="server_management_active">Active</string>
@@ -707,7 +714,6 @@
     <string name="settings_section_updates">Updates</string>
     <!-- Settings > Updates (docs/26 §1). Server-supplied failure text is shown verbatim and has no entry here. -->
     <string name="updates_unavailable">Updates are unavailable. Restart the app to try again.</string>
-    <string name="settings_chip_with_update">%1$s · Update available</string>
     <string name="updates_status_failed_update">COULDN\'T UPDATE</string>
     <string name="updates_status_failed_check">COULDN\'T CHECK</string>
     <string name="updates_status_checking">CHECKING</string>

@@ -1293,6 +1293,10 @@ private fun JellybeamRoot(
                     error = serverManagementError,
                     onReauthorize = ::reauthorizeServer,
                     onRemove = ::removeServer,
+                    onAddServer = {
+                        manageServersActive = false
+                        addServerActive = true
+                    },
                     onClose = {
                         if (removingServerIndex == null) {
                             manageServersActive = false
@@ -1302,7 +1306,7 @@ private fun JellybeamRoot(
                 )
             }
 
-            // Servers-section "Add server". `onSignedIn` only closes the surface: the core epoch
+            // Manage servers' "Add server" (docs/07 §5). `onSignedIn` only closes the surface: the core epoch
             // move (sign_in made this account active) resets the tree.
             addServerActive -> {
                 BackHandler { addServerActive = false }
@@ -1462,7 +1466,6 @@ private fun JellybeamRoot(
                                 accounts = accounts,
                                 activeAccountIndex = activeAccountIndex,
                                 onSwitchServer = ::switchServer,
-                                onAddServer = { addServerActive = true },
                                 onManageServers = ::openServerManagement,
                                 discoverConfigured = discoverConfigured,
                                 onOpenDiscover = { navigateFromDrawer(Screen.Discover) },

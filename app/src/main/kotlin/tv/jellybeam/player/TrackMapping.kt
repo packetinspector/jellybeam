@@ -29,7 +29,7 @@ object TrackMapping {
     /** The `(groupIndex, trackIndex)` pair one [TrackInfo.id] decodes to. */
     data class ResolvedTrack(val groupIndex: Int, val trackIndex: Int)
 
-    /** Maps [tracks]'s audio and text groups only; video carries nothing
+    /** Maps [tracks]'s audio and text groups only, in [fileOrder]; video carries nothing
      * [tv.jellybeam.data.CoreGateway.resolveTracks] needs.
      */
     // TrackGroup.type is @UnstableApi in Media3 1.9.0 -- same opt-in PlayerHolder.buildPlayer takes
@@ -37,11 +37,12 @@ object TrackMapping {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun toTrackInfos(tracks: Tracks): List<TrackInfo> {
         val result = mutableListOf<TrackInfo>()
-        tracks.groups.forEachIndexed { groupIndex, group ->
+        for (groupIndex in fileOrder(tracks.groups.map { it.mediaTrackGroup.id })) {
+            val group = tracks.groups[groupIndex]
             val kind = when (group.mediaTrackGroup.type) {
                 C.TRACK_TYPE_AUDIO -> TrackKindFfi.AUDIO
                 C.TRACK_TYPE_TEXT -> TrackKindFfi.SUBTITLE
-                else -> return@forEachIndexed
+                else -> continue
             }
             for (trackIndex in 0 until group.length) {
                 val format = group.getTrackFormat(trackIndex)
@@ -59,6 +60,18 @@ object TrackMapping {
             }
         }
         return result
+    }
+
+    /**
+     * docs/18 §3.1: group indexes in the file's track order, since Media3 lists groups renderer by renderer (an
+     * ffmpeg-only audio track after the MediaCodec ones). A progressive group's id is its extractor index ("i",
+     * "source:i" once sidecars merge); any other id (HLS) keeps Media3's order.
+     */
+    internal fun fileOrder(groupIds: List<String>): List<Int> {
+        val keys = groupIds.map { id -> id.split(':').map { it.toIntOrNull() ?: return groupIds.indices.toList() } }
+        return groupIds.indices.sortedWith { a, b ->
+            keys[a].zip(keys[b]).firstOrNull { (x, y) -> x != y }?.let { (x, y) -> x.compareTo(y) } ?: keys[a].size.compareTo(keys[b].size)
+        }
     }
 
     /** The id one `(groupIndex, trackIndex)` pair maps to, per this object's id scheme. */

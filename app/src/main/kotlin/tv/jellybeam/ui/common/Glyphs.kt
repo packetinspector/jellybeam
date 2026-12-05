@@ -12,6 +12,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.Dp
 import tv.jellybeam.player.drawPlayGlyph
 
@@ -91,6 +93,16 @@ internal val ChevronGlyph: Glyph = { tint ->
         lineTo(w * 0.36f, h * 0.8f)
     }
     drawPath(chevron, tint, style = Stroke(width = w * 0.1f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+}
+
+/** A line icon from SVG path data [d] on a 24-unit grid, stroked 2.2 units with round ends, never filled; parsed once, on first draw. */
+internal fun strokePathGlyph(d: String): Glyph {
+    val path by lazy(LazyThreadSafetyMode.NONE) { PathParser().parsePathString(d).toPath() }
+    return { tint ->
+        scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
+            drawPath(path, tint, style = Stroke(width = 2.2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+    }
 }
 
 /** [glyph] at [size] in [tint]. */

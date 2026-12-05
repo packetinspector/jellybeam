@@ -189,6 +189,53 @@ class TrackMappingTest {
         assertEquals(emptyList<Any>(), TrackMapping.toTrackInfos(tracks))
     }
 
+    // -- file order (docs/18 §3.1) -------------------------------------
+
+    private fun groupWithId(id: String, format: Format) =
+        Tracks.Group(TrackGroup(id, format), false, intArrayOf(C.FORMAT_HANDLED), BooleanArray(1))
+
+    @Test
+    fun `audio lists in the file's order when Media3 lists an ffmpeg-only track after a MediaCodec one`() {
+        // Media3 groups by renderer: the AAC (MediaCodec) group comes before the file's first track, an AC3 the ffmpeg renderer plays.
+        val tracks = Tracks(
+            listOf(
+                groupWithId("1", audioFormat(label = "AAC")),
+                groupWithId("2", audioFormat(label = "AAC 2")),
+                groupWithId("0", audioFormat(label = "AC3", codecs = "ac-3", sampleMimeType = "audio/ac3")),
+            ),
+        )
+
+        val infos = TrackMapping.toTrackInfos(tracks)
+
+        assertEquals(listOf("AC3", "AAC", "AAC 2"), infos.map { it.title })
+        assertEquals(listOf(2000L, 0L, 1000L), infos.map { it.id })
+    }
+
+    @Test
+    fun `merged sidecar groups follow the file's groups in source order`() {
+        val tracks = Tracks(
+            listOf(
+                groupWithId("1:0", textFormat(label = "Sidecar")),
+                groupWithId("0:3", textFormat(label = "Embedded 2")),
+                groupWithId("0:10", audioFormat(label = "Audio 10")),
+                groupWithId("0:2", textFormat(label = "Embedded 1")),
+            ),
+        )
+
+        assertEquals(
+            listOf("Embedded 1", "Embedded 2", "Audio 10", "Sidecar"),
+            TrackMapping.toTrackInfos(tracks).map { it.title },
+        )
+    }
+
+    @Test
+    fun `fileOrder keeps Media3's order when any group id is not an extractor index`() {
+        assertEquals(listOf(0, 1, 2), TrackMapping.fileOrder(listOf("main", "audio:0", "subtitle:0")))
+        assertEquals(listOf(0, 1), TrackMapping.fileOrder(listOf("2", "")))
+        assertEquals(listOf(1, 0), TrackMapping.fileOrder(listOf("2", "1")))
+        assertEquals(emptyList<Int>(), TrackMapping.fileOrder(emptyList()))
+    }
+
     // -- resolve ---------------------------------------------------------
 
     @Test

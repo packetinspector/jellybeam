@@ -281,9 +281,18 @@ empty or failed one says there is no mix yet; Most played shows each song's play
 album's facts its play count.
 <!-- verified: app/src/main/kotlin/tv/jellybeam/ui/music/MusicLibraryScreen.kt; app/src/main/kotlin/tv/jellybeam/ui/music/MusicLibraryViewModel.kt createPlaylist; app/src/main/kotlin/tv/jellybeam/ui/home/classic/ShelfAssembly.kt albumPlayKey; app/src/main/kotlin/tv/jellybeam/ui/nav/NavDrawerHost.kt Now playing row; app/src/main/kotlin/tv/jellybeam/ui/music/MusicMenuModel.kt buildMusicMenu InQueue; app/src/main/kotlin/tv/jellybeam/ui/music/MusicAlbumScreen.kt MusicPlaylistScreen/ReorderBanner; app/src/main/kotlin/tv/jellybeam/ui/music/PlaylistReorder.kt; app/src/main/kotlin/tv/jellybeam/ui/music/MusicArtistScreen.kt; app/src/main/kotlin/tv/jellybeam/ui/music/MusicSongsScreen.kt; app/src/main/kotlin/tv/jellybeam/ui/music/MusicBar.kt; app/src/main/kotlin/tv/jellybeam/ui/music/MusicNowPlayingScreen.kt; app/src/main/kotlin/tv/jellybeam/ui/music/MusicQueueScreen.kt; app/src/main/kotlin/tv/jellybeam/ui/music/AmbientLogic.kt; app/src/main/kotlin/tv/jellybeam/ui/music/AmbientHost.kt; app/src/main/kotlin/tv/jellybeam/ui/music/AmbientScreen.kt; app/src/main/kotlin/tv/jellybeam/player/music/MusicService.kt normalizationVolume; app/src/main/kotlin/tv/jellybeam/ui/settings/SettingsSections.kt playback/normalize_volume playback/ambient_screen; app/src/main/kotlin/tv/jellybeam/ui/music/VisualizerScreen.kt; visualizer/src/main/kotlin/tv/jellybeam/visualizer/gl/VisualizerEngine.kt; app/src/main/kotlin/tv/jellybeam/JellybeamApp.kt beforePlayback -->
 
-**Navigation** — a left-edge nav drawer (Home, every library, Discover when
-connected, Search, Settings, plus a Servers section) opens with D-pad Left
-from the first column of any screen and closes with Right or Back. Its
+**Navigation** — a left-edge nav drawer (Home, QuickView, Now playing while music plays, Favorites; LIBRARIES with every
+library; a divider, then Discover when connected, Search, Watch together and Settings;
+SERVERS with Manage servers, whose first action is Add server)
+opens with D-pad Left from the first column of any screen and closes with Right or Back.
+The open drawer is 200dp wide under a fixed logo header: one-line rows with a line icon,
+an accent focus bar that glides from row to row, a dot on the page you are on, and a dot at the end
+of the connected server's row and of Settings when an update is out. Library icons follow
+the library's type (movies, shows, collections, music, music videos, home videos, books;
+anything else a folder), never its name. A long name ends in "…" and scrolls once when
+focused. When the whole list would not fit on screen, the libraries fold into an
+"N more libraries" row (Down from it reaches Discover in one press); OK opens them in
+place, "Show fewer" folds them again, and every open starts folded. Its
 closed edge is always visible as a menu spine: a thin non-focusable strip
 with a centred chevron, so the gesture is discoverable without a focus
 stop in the gutter, a coach mark, or any copy, and the open drawer widens
@@ -379,7 +388,7 @@ playback state, dropped frames, plus the source file's name/size); a separate, o
 title (episode/season identity, plot, air/premiere and library-added dates,
 watch count and last-watch date, content/community/critic ratings when
 available, genres, director/writer, studio, and runtime); one unified track-selector control for the shared
-audio/subtitle picker (a row's label is the server's title or the language's name; its meta adds the format, Forced and SDH, e.g. `SRT · SDH`);
+audio/subtitle picker listing tracks in the file's order, whichever decoder plays each (a row's label is the server's title or the language's name; its meta adds the format, Forced and SDH, e.g. `SRT · SDH`);
 while a server transcode plays, the audio list is the source's audio streams, labelled as in Direct Play, with the delivered one selected, and picking another renegotiates the transcode with it at the same position and play/pause state (refused in a watch-together group; docs/18 §3.1);
 external playback orchestration through an exported PLAY intent or
 `jellybeam://play/&lt;item-id&gt;` deep link (active server/account, resume semantics,
@@ -613,7 +622,7 @@ memory survives push/pop, returning from playback, and configuration
 changes, and is discarded on sign-out. One shared mechanism (`FocusMemory`
 + `FocusRestorer`, `ui/focus/`) replaces per-screen restore code. Focus is
 the 3dp Pistacchio ring only; selection is a fill (controls) or a leading
-check (list rows); "current" is a 6dp dot (drawer section, playing
+check (list rows); "current" is a dot (drawer row, playing
 chapter). Stacked rows never overpaint a neighbour's ring, and a ring is
 never cut at the screen edge. A page left holding no focus (a touch tap, a
 removed item) takes it back on the next D-pad press; a Retry that reloads
