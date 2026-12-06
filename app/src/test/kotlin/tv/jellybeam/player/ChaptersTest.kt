@@ -33,6 +33,13 @@ class ChaptersTest {
     }
 
     @Test
+    fun `nameAt is null for a blank name, so the flash shows no empty pill`() {
+        val blank = listOf(chapter("Cold Open", 0L), chapter("  ", 100_000_000L))
+        assertNull(Chapters.nameAt(blank, 150_000_000L))
+        assertEquals("Cold Open", Chapters.nameAt(blank, 50_000_000L))
+    }
+
+    @Test
     fun `currentChapterIndex finds the covering chapter's index, same rule as nameAt`() {
         assertEquals(0, Chapters.currentChapterIndex(chapters, 0L))
         assertEquals(0, Chapters.currentChapterIndex(chapters, 50_000_000L))

@@ -97,9 +97,22 @@ fun shelfIdOf(focusKey: String?): String? =
     focusKey?.takeIf { it.startsWith("shelf:") }?.removePrefix("shelf:")?.substringBefore("/card:")
 
 /**
+ * docs/07 §1: a row sits at its start while its [oldHead] is laid out at or right of the start edge;
+ * a keyed row keeps that card in place across an insert, and the new cards peek in at negative offsets.
+ */
+fun rowAtStart(laidOut: List<Pair<Any, Int>>, oldHead: String?): Boolean =
+    oldHead != null && laidOut.any { (key, offset) -> key == oldHead && offset >= 0 }
+
+/**
  * docs/07 §1: a refresh that changes a seen shelf's head card rewinds that shelf to its
  * start, since a keyed row otherwise keeps its old first card in view and hides the new one to the
- * left; [keptShelfId], the shelf holding (or owed back) focus, is never moved (docs/15 §3).
+ * left. [keptShelfId], the shelf holding (or owed back) focus, rewinds only when [keptAtStart]
+ * ([rowAtStart]), so focus keeps its card; a scrolled kept row never moves (docs/15 §3).
  */
-fun shelvesToRewind(seenHeads: Map<String, String?>, heads: Map<String, String?>, keptShelfId: String?): List<String> =
-    heads.filter { (id, head) -> id != keptShelfId && id in seenHeads && seenHeads[id] != head }.keys.toList()
+fun shelvesToRewind(
+    seenHeads: Map<String, String?>,
+    heads: Map<String, String?>,
+    keptShelfId: String?,
+    keptAtStart: Boolean,
+): List<String> =
+    heads.filter { (id, head) -> id in seenHeads && seenHeads[id] != head && (id != keptShelfId || keptAtStart) }.keys.toList()

@@ -447,7 +447,7 @@ pub(crate) fn run(
                     |e| tracing::error!(error = %e, "failed to apply user data changes"),
                 ) {
                     let _ = changes.send(MirrorChange::Upserted {
-                        ids,
+                        ids: with_parent_ids(&conn, ids),
                         library_id: None,
                     });
                 }
@@ -465,7 +465,7 @@ pub(crate) fn run(
                     |e| tracing::error!(error = %e, item_id = %item_id, "failed to apply local user data"),
                 ) {
                     let _ = changes.send(MirrorChange::Upserted {
-                        ids,
+                        ids: with_parent_ids(&conn, ids),
                         library_id: None,
                     });
                 }
@@ -1364,6 +1364,15 @@ pub(crate) fn apply_user_data(
     Ok(touched)
 }
 
+/// docs/07 §1: a watch-state write also names each row's series and season, whose cards count
+/// their episodes at read time, so a screen listing those cards re-reads them.
+fn with_parent_ids(conn: &Connection, ids: Vec<String>) -> Vec<String> {
+    crate::user_state::with_parents_of(conn, ids.clone()).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "parent ids unreadable; change names the episodes only");
+        ids
+    })
+}
+
 /// Jellyfin's server-side "mark played" threshold: a report at or past this fraction of
 /// runtime is a completed watch (position resets to 0, `played` flips true), mirroring the
 /// server's own `UserData` behavior.
@@ -1487,6 +1496,29 @@ mod tests {
     use super::*;
     use crate::schema::{open_and_prepare, open_test_db};
     use jellyfin_api::models::BaseItemKind;
+
+    /// #55: a user-data change names the episode's series and season too.
+    #[test]
+    fn a_watch_state_change_names_the_series_and_season() {
+        let (_dir, mut conn) = open_test_db();
+        let (series, season, ep) = (
+            "e2f5a5f1-1a0b-4b3a-9c2e-000000000071",
+            "e2f5a5f1-1a0b-4b3a-9c2e-000000000072",
+            "e2f5a5f1-1a0b-4b3a-9c2e-000000000073",
+        );
+        let mut e = item(ep, "Episode");
+        e.type_ = Some(BaseItemKind::Episode);
+        e.series_id = Some(uuid::Uuid::parse_str(series).expect("uuid"));
+        e.season_id = Some(uuid::Uuid::parse_str(season).expect("uuid"));
+        apply_upsert_items(&mut conn, &[e]).expect("insert");
+        let mut ids = with_parent_ids(&conn, vec![ep.to_string()]);
+        ids.sort();
+        assert_eq!(ids, [series, season, ep]);
+        assert_eq!(
+            with_parent_ids(&conn, vec!["unknown".to_string()]),
+            ["unknown"]
+        );
+    }
 
     /// Pins that `barrier()` (unlike a plain `send`, which resolves once enqueued) only
     /// returns once every earlier command is actually committed (docs/17 §6). Asserted

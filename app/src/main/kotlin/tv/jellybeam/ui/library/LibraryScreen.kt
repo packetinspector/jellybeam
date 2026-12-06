@@ -204,6 +204,8 @@ fun LibraryScreen(
     // Page Up/Down's own scroll-then-focus job, serialized so a held/rapid key doesn't stack.
     val pagingScope = rememberCoroutineScope()
     var pagingJob by remember { mutableStateOf<Job?>(null) }
+    // The page that job is landing on, until it ends: focus lags the scroll by a frame or more.
+    var pendingPage by remember { mutableStateOf<GridPaging.PendingPage?>(null) }
 
     // docs/16 §4.2/§4.4: the strip and rail's own open/focus state, plus a dedicated scope for
     // their (non-paging) focus asks.
@@ -411,29 +413,35 @@ fun LibraryScreen(
                     val visible = layoutInfo.visibleItemsInfo.map {
                         GridPaging.VisibleCell(index = it.index, top = it.offset.y, height = it.size.height)
                     }
-                    val rows = GridPaging.fullyVisibleRows(
+                    val rows = GridPaging.pageRows(
                         visible,
                         GRID_COLUMNS,
                         layoutInfo.viewportStartOffset,
                         layoutInfo.viewportEndOffset,
                     )
-                    val current = focusedIndex ?: gridState.firstVisibleItemIndex
-                    val target = GridPaging.targetIndex(
-                        current = current,
+                    val page = GridPaging.nextPage(
+                        pending = pendingPage,
+                        focused = focusedIndex,
+                        firstVisible = gridState.firstVisibleItemIndex,
+                        measuredRows = rows,
                         itemCount = state.items.size,
                         columns = GRID_COLUMNS,
-                        rows = rows,
                         forward = GridPaging.isForward(event.key),
                     )
-                    if (target != null) {
-                        val card = state.items[target]
+                    if (page != null) {
+                        val card = state.items[page.index]
                         pagingJob?.cancel()
+                        pendingPage = page
                         pagingJob = pagingScope.launch {
-                            gridState.scrollToItem(GridPaging.rowStart(target, GRID_COLUMNS))
-                            // The target row may have just entered composition -- retry across a
-                            // few frames.
-                            requestFocusWithRetry(focusGate) {
-                                memory.target("card:${card.id}")?.requestFocus() ?: false
+                            try {
+                                gridState.scrollToItem(GridPaging.rowStart(page.index, GRID_COLUMNS))
+                                // The target row may have just entered composition -- retry across a
+                                // few frames.
+                                requestFocusWithRetry(focusGate) {
+                                    memory.target("card:${card.id}")?.requestFocus() ?: false
+                                }
+                            } finally {
+                                if (pendingPage == page) pendingPage = null
                             }
                         }
                     }

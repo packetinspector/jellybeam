@@ -33,7 +33,7 @@ Colors, by the `JellybeamTheme` name the code uses (handoff name in brackets):
 | Panna2 [cream-dim] | `#C9C0B2` | every secondary readout in the OSD band: total, remaining, ENDS, Direct Play line, Minimal's inline `S4 E18`, sheet meta line |
 | Grigio [muted] | `#8C8478` | sheet interiors only: kickers, `BACK TO CLOSE`, grid labels; card eyebrows and captions; picker meta |
 | Accent ink [accent] (docs/brand.md) | default `#A8CB6B` | series kicker, played bar, the focused glyph, non-default tracks dot, Speed label when rate ≠ 1×, menu check/current markers, sheet rating figure, focused menu-row fill, card countdown rule fill and action label |
-| Notte | `#14100D` | center flash disc, trickplay chip, text on a focused menu row, card corner scrim |
+| Notte | `#14100D` | center flash disc, trickplay chip, text on a focused menu row, card scrim |
 | SurfaceRaised | `#1D1814` | skip pill, buffering and reconnecting pills (all at `@0xee`) |
 | SurfacePanel | `#261F19` | track picker, undo toast |
 | Hairline | `#322A22` | track picker border |
@@ -70,8 +70,8 @@ and focus moves hard-cut.
 ## 2. Geometry
 
 - Safe inset 48dp left and right for everything, including card content, pills,
-  menus and the picker -- except the card corner scrim (§13), which is deliberately
-  unindented, pinned to the frame's own corner.
+  menus and the picker -- except the card scrim's feather (§13), which reaches 24dp
+  past the card's edges.
 - OSD block: `left 48, right 48, bottom 27`, a vertical stack of title
   line(s), time row, button row with a 7dp gap between the three, in both
   density modes.
@@ -80,8 +80,10 @@ and focus moves hard-cut.
   Minimal: 160dp, 88% / 80% at 38% / 50% at 68% / 0.
 - Control-zone datum: 140dp (Full) or 120dp (Minimal) above the screen
   bottom. Every floating overlay positions relative to it: trickplay panel
-  and skip pill at datum + 16dp, up-next and still-watching cards at datum
-  + 96dp, menus with their bottom edge at datum + 8dp.
+  and skip pill at datum + 16dp, menus with their bottom edge at datum + 8dp.
+  Menus, the group Leave pill and the cards use the measured OSD block's top
+  instead when it stands above the datum (title and helper lines can make it
+  taller): cards 24dp above it, or 96dp while the Leave pill holds that slot.
 
 ## 3. Density modes
 
@@ -312,9 +314,14 @@ dialog or a resumed activity never leaves the D-pad dead.
 112dp circle, Notte@0xaa, screen-centered, independent of OSD visibility.
 Content: the play or pause glyph at 48dp Panna, or a `◀◀` / `▶▶` text
 glyph at Archivo 48sp with the interval (`10s`) below in Martian Mono
-22sp. Alpha curve: in over 80ms, hold to 400ms, out by 720ms; a new flash
+22sp. A chapter jump puts `⏭` / `⏮` alone in the circle and the chapter
+name in a pill 8dp below it: 40dp tall, fully rounded, the same Notte@0xaa,
+Archivo 20sp Panna on one line, at most 560dp wide and ending in `…` when
+longer; no pill for a blank name. The circle stays screen-centred either way,
+and the pill fades with it. Alpha curve: in over 80ms, hold to 400ms, out by 720ms; a new flash
 restarts it. Fires on on-screen Play / Pause and Back / Forward
-activation only, never on hidden-OSD seeks or hardware media keys.
+activation and on a chapter jump (§9, OSD hidden or not), never on
+hidden-OSD seeks or hardware media keys.
 
 Pause has no treatment beyond the pinned OSD and this one flash.
 
@@ -440,19 +447,18 @@ Notte text and markers. Up / Down clamp, no wrap.
 
 Design 1c, no container: neither card has a background, border, radius, or shadow --
 just a scrim behind the content. Both cards share one geometry: end 48dp, bottom 96dp
-above the frame's edge, riding up by the control-zone height (hard-cut, like the OSD)
-while the OSD shows, a 360dp-wide column sized to its content. Rust decides which of the two
+above the frame's edge with the OSD hidden, and 24dp above the OSD block (§2)
+while it shows (hard-cut, like the OSD), a 360dp-wide column sized to its content. Rust decides which of the two
 appears at an episode end; never both. While a card shows, the button row has no
 focused button and the skip pill is hidden; when it goes, focus returns to Play /
 Pause. Nothing on either card is focusable -- Select and Back are the only inputs,
 handled by the OSD's key handler, not by a focus ring.
 
-Scrim: a radial gradient pinned to the frame's own bottom-right corner (no 48dp
-inset, unlike the content drawn over it), 550×310dp, appearing and disappearing with
-whichever card shows and riding up with it, never animated on its own --
-`radial-gradient(ellipse at 88% 88%, Notte 94% at 0, Notte 82% at 38%, Notte 42% at
-66%, Notte 0% at 100%)`. The ellipse still carries alpha where the box's top and left
-edges cut it, so those two edges are multiplied down to nothing over 64dp; no seam.
+Scrim: it hugs the card. Notte 85% under the card's own bounds, so every line of
+text sits on the dense part, fading linearly to nothing over 24dp past each edge (the
+side fades multiply, so the corners round off softly; no hard edge, no seam). It
+appears and disappears with whichever card shows and moves with it, never animated on
+its own.
 
 Content, top to bottom, in the 360dp column:
 

@@ -52,11 +52,12 @@ mirror, no server round-trip for navigation; the library list in the menu follow
 server changes live, and a library's sort and filter choice is saved even if you leave
 right after changing it); Home shelves (resume, next-up,
 favorites, latest, per-library visibility; a music library's Latest shows one square card per album,
-OK opens the album and the remote's Play plays it, or pauses and resumes it when it is the album playing; a user-set shelf size caps every row, a row whose newest card changes jumps back to its start so new titles show at the left (the row you are on keeps your place),
+OK opens the album and the remote's Play plays it, or pauses and resumes it when it is the album playing; a user-set shelf size caps every row, a row whose newest card changes jumps back to its start so new titles show at the left (the row you are on does too while it sits at its start, focus staying on your card; scrolled along, it keeps your place),
 and Next Up never repeats a Continue Watching title and moves on as soon as an
 episode is finished or marked watched, here or on another device; watched, unwatched and
 partly watched changes from other clients show after a launch, a return to the app, a
-reconnect, or within 5 minutes while open (docs/07); grace windows keep a
+reconnect, or within 5 minutes while open (docs/07); a show's unwatched-episode badge
+counts its episodes as the cards show them, so it follows every watch change at once; grace windows keep a
 2-minute sample out of Continue Watching and count a stop in the credits (last
 10 min of a movie, last 2 min of anything else) as watched, Next Up included; a Home
 setting picks the Continue Watching and Next Up art: the episode's own still
@@ -68,7 +69,7 @@ any exist, the same sortable grid with a Type filter; a favorited episode shows
 its series' poster with an S·E tag, and favorites set on another device land on
 the next launch or reconnect; library grid (Page Up / Page Down, or the
 remote's Channel Up / Down rocker, move focus by one screenful of rows in the
-same column -- library grids only, never Home, detail pages, or a plugin
+same column, one screenful per press however fast -- library grids only, never Home, detail pages, or a plugin
 channel's live folder-listing); Movies and TV Shows libraries sort and
 filter in place (docs/16): a permanent summary line under the title names
 the count, the active sort with its direction, and every active filter;

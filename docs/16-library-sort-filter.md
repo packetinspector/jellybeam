@@ -397,7 +397,11 @@ later page is 200 (`GridPaging.PAGE_SIZE`), sized for throughput. A change
 refresh re-reads the whole loaded prefix (never less than a first page), so
 a focused card deep in the grid stays loaded across refreshes and a return
 from Detail; live channel listings (network, not mirror) keep 200 for every
-page. Grid cards carry no overview (docs/07 §5). A rail
+page. Grid cards carry no overview (docs/07 §5). Page Up/Down and the Channel
+rocker each move exactly one screenful: a press pages from the page still
+landing by that burst's rows (`GridPaging.nextPage`), else from focus, since focus lands a frame or
+more after the scroll and a fast burst would otherwise repeat a page, and the
+scrolled layout can fit a different number of full rows than the resting one. A rail
 jump to offset `n` first ensures the loaded rows cover `n + PAGE_SIZE`,
 reading only the missing tail and appending it by id, then scrolls to
 `n`'s row start. A mirror change between those reads can duplicate (dropped)

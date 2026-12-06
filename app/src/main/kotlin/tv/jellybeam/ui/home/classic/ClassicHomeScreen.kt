@@ -500,7 +500,11 @@ internal fun ClassicHomeScreen(
     LaunchedEffect(shelves, hero) {
         val heads = shelves.associate { it.id to it.items.firstOrNull()?.id }
         val kept = shelfIdOf(invokerFor(memory.focusedKey, memory.lastKey))
-        shelvesToRewind(seenShelfHeads, heads, kept).forEach { id ->
+        val keptAtStart = kept != null && rowAtStart(
+            shelfListStates[kept]?.layoutInfo?.visibleItemsInfo.orEmpty().map { it.key to it.offset },
+            seenShelfHeads[kept],
+        )
+        shelvesToRewind(seenShelfHeads, heads, kept, keptAtStart).forEach { id ->
             val listState = shelfListStates[id] ?: return@forEach
             // Screen scope: a newer refresh must not cancel a rewind whose head it already recorded.
             coroutineScope.launch { listState.scrollToItem(0) }

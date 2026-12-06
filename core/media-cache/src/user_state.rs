@@ -131,6 +131,15 @@ pub(crate) fn read_local_leaves(conn: &Connection) -> rusqlite::Result<LocalLeav
     Ok(out)
 }
 
+/// [`with_parents`] over [`read_parents`]: `leaves` plus the series/season ids the mirror holds for them.
+pub(crate) fn with_parents_of(
+    conn: &Connection,
+    leaves: Vec<String>,
+) -> rusqlite::Result<Vec<String>> {
+    let parents = read_parents(conn, &leaves)?;
+    Ok(with_parents(leaves, &parents))
+}
+
 /// Leaf -> its series/season ids for `leaves` present in the mirror (see [`with_parents`]).
 pub(crate) fn read_parents(
     conn: &Connection,

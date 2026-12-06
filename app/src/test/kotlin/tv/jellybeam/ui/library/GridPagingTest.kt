@@ -12,6 +12,38 @@ class GridPagingTest {
 
     private val columns = 8
 
+    // ---- nextPage (#57) ----
+
+    /** Presses with no page landing: each pages from focus by the rows measured then. */
+    private fun singles(presses: Int, from: Int, rows: Int, forward: Boolean): Int =
+        (1..presses).fold(from) { focused, _ ->
+            GridPaging.nextPage(null, focused, 0, rows, itemCount = 200, columns = columns, forward = forward)!!.index
+        }
+
+    /**
+     * #57 UAT: a burst lands before focus moves, and the scrolled layout fits more full rows (2) than
+     * the resting one (1); the burst still moves exactly as far as the same presses one at a time.
+     */
+    @Test
+    fun `a burst moves as far as the same presses one at a time`() {
+        for (forward in listOf(true, false)) {
+            val start = if (forward) 3 * columns + 3 else 12 * columns + 3
+            var pending: GridPaging.PendingPage? = null
+            for (measured in listOf(1, 2, 2)) {
+                pending = GridPaging.nextPage(pending, start, 0, measured, itemCount = 200, columns = columns, forward = forward)
+            }
+            assertEquals(singles(3, start, rows = 1, forward = forward), pending!!.index)
+        }
+    }
+
+    @Test
+    fun `with nothing landing a press pages from focus, else the first visible poster`() {
+        assertEquals(42 + 2 * columns, GridPaging.nextPage(null, 42, 40, 2, 200, columns, forward = true)!!.index)
+        assertEquals(40 + 2 * columns, GridPaging.nextPage(null, null, 40, 2, 200, columns, forward = true)!!.index)
+        assertEquals(GridPaging.PendingPage(58 + columns, 1), GridPaging.nextPage(GridPaging.PendingPage(58, 1), 42, 40, 3, 200, columns, forward = true))
+        assertNull(GridPaging.nextPage(null, 3, 0, 2, 200, columns, forward = false))
+    }
+
     // ---- targetIndex ----
 
     @Test
@@ -64,44 +96,38 @@ class GridPagingTest {
         assertNull(GridPaging.targetIndex(current = 0, itemCount = 200, columns = columns, rows = 0, forward = true))
     }
 
-    // ---- fullyVisibleRows ----
+    // ---- pageRows ----
 
+    /** Cells of grid rows [rows] at row pitch 300 (280 tall, 20 gap), the first row's top at [firstTop]. */
+    private fun layout(rows: IntRange, firstTop: Int): List<VisibleCell> = rows.flatMap { r ->
+        (0 until columns).map { c -> VisibleCell(index = r * columns + c, top = firstTop + (r - rows.first) * 300, height = 280) }
+    }
+
+    /** #57 UAT: at the top (no partial row above) and mid-grid the page is the same size. */
     @Test
-    fun `fullyVisibleRows counts only rows entirely inside the viewport`() {
-        val cells = listOf(
-            VisibleCell(index = 0, top = 0, height = 100),
-            VisibleCell(index = 1, top = 0, height = 100),
-            VisibleCell(index = 8, top = 100, height = 100),
-            VisibleCell(index = 9, top = 100, height = 100),
-            VisibleCell(index = 16, top = 200, height = 100),
-        )
-        val rows = GridPaging.fullyVisibleRows(cells, columns = columns, viewportStart = 0, viewportEnd = 250)
-        assertEquals(2, rows)
+    fun `a page is the same number of rows at the top of the grid and mid-grid`() {
+        for ((viewportEnd, want) in listOf(560 to 1, 640 to 2, 940 to 3)) {
+            val top = GridPaging.pageRows(layout(0..3, firstTop = 8), columns, viewportStart = -8, viewportEnd = viewportEnd)
+            val mid = GridPaging.pageRows(layout(4..7, firstTop = -150), columns, viewportStart = -8, viewportEnd = viewportEnd)
+            assertEquals(want, top)
+            assertEquals(want, mid)
+        }
     }
 
     @Test
-    fun `fullyVisibleRows excludes a row clipped at the top edge`() {
-        val cells = listOf(
-            VisibleCell(index = 0, top = -20, height = 100),
-            VisibleCell(index = 8, top = 80, height = 100),
-        )
-        val rows = GridPaging.fullyVisibleRows(cells, columns = columns, viewportStart = 0, viewportEnd = 300)
-        assertEquals(1, rows)
+    fun `a page is at least 1 row, and 1 until two rows give the pitch`() {
+        assertEquals(1, GridPaging.pageRows(emptyList(), columns, viewportStart = 0, viewportEnd = 300))
+        assertEquals(1, GridPaging.pageRows(layout(0..0, firstTop = 0), columns, viewportStart = 0, viewportEnd = 900))
+        assertEquals(1, GridPaging.pageRows(layout(0..2, firstTop = 0), columns, viewportStart = 0, viewportEnd = 100))
     }
 
+    /** Single presses from the top of the grid and from mid-grid move the same rows per press. */
     @Test
-    fun `fullyVisibleRows is at least 1 even when nothing fits`() {
-        val cells = listOf(VisibleCell(index = 0, top = -50, height = 400))
-        val rows = GridPaging.fullyVisibleRows(cells, columns = columns, viewportStart = 0, viewportEnd = 300)
-        assertEquals(1, rows)
+    fun `single presses move the same rows from the top and mid-grid`() {
+        val atTop = GridPaging.pageRows(layout(0..3, firstTop = 8), columns, -8, 560)
+        val midGrid = GridPaging.pageRows(layout(4..7, firstTop = -150), columns, -8, 560)
+        assertEquals(singles(3, 1 * columns, rows = atTop, forward = true) - columns, singles(3, 5 * columns, rows = midGrid, forward = true) - 5 * columns)
     }
-
-    @Test
-    fun `fullyVisibleRows on an empty visible list is 1`() {
-        assertEquals(1, GridPaging.fullyVisibleRows(emptyList(), columns = columns, viewportStart = 0, viewportEnd = 300))
-    }
-
-    // ---- key aliases ----
 
     @Test
     fun `PageUp and ChannelUp page toward the top, PageDown and ChannelDown toward the bottom`() {

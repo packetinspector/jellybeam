@@ -43,16 +43,19 @@ object GridPaging {
     /** One visible grid cell's vertical extent, as read from `LazyGridItemInfo`. */
     data class VisibleCell(val index: Int, val top: Int, val height: Int)
 
-    /** How many grid rows are fully inside `[viewportStart, viewportEnd]` -- a row half in view
-     * doesn't count. Always at least 1.
+    /**
+     * docs/16 §4.6: one page in rows, the most whole rows the viewport holds at the grid's row pitch,
+     * so a press moves the same wherever the grid is scrolled (a fully-visible count is 2 at the top and
+     * 1 mid-grid on a TV). At least 1; 1 until two rows are laid out to give the pitch.
      */
-    fun fullyVisibleRows(items: List<VisibleCell>, columns: Int, viewportStart: Int, viewportEnd: Int): Int {
+    fun pageRows(items: List<VisibleCell>, columns: Int, viewportStart: Int, viewportEnd: Int): Int {
         if (columns <= 0) return 1
-        val rows = items.asSequence()
-            .filter { it.top >= viewportStart && it.top + it.height <= viewportEnd }
-            .map { it.index / columns }
-            .toSet()
-        return maxOf(rows.size, 1)
+        val tops = items.groupBy { it.index / columns }.mapValues { (_, row) -> row.minOf { it.top } }
+        val row = tops.keys.firstOrNull { it + 1 in tops } ?: return 1
+        val pitch = tops.getValue(row + 1) - tops.getValue(row)
+        val height = items.filter { it.index / columns == row }.maxOf { it.height }
+        if (pitch <= 0) return 1
+        return maxOf((viewportEnd - viewportStart + pitch - height) / pitch, 1)
     }
 
     /**
@@ -70,6 +73,28 @@ object GridPaging {
         val targetRow = if (forward) minOf(currentRow + rows, lastRow) else maxOf(currentRow - rows, 0)
         val target = minOf(targetRow * columns + col, itemCount - 1)
         return if (target == current) null else target
+    }
+
+    /** A page press in flight: the poster it lands on and the screenful of rows its burst pages by. */
+    data class PendingPage(val index: Int, val rows: Int)
+
+    /**
+     * docs/16 §4.6: the page one press lands on. While [pending] lands, a press pages from it by its
+     * rows, since focus lags the scroll and the scrolled layout fits a different row count; otherwise
+     * from [focused] (else [firstVisible]) by [measuredRows]. `null` when there is nowhere to go.
+     */
+    fun nextPage(
+        pending: PendingPage?,
+        focused: Int?,
+        firstVisible: Int,
+        measuredRows: Int,
+        itemCount: Int,
+        columns: Int,
+        forward: Boolean,
+    ): PendingPage? {
+        val rows = pending?.rows ?: measuredRows
+        val from = pending?.index ?: focused ?: firstVisible
+        return targetIndex(from, itemCount, columns, rows, forward)?.let { PendingPage(it, rows) }
     }
 
     /** The first index in [index]'s row -- where a page lands the viewport. */

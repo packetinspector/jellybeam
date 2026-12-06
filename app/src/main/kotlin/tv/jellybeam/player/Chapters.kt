@@ -6,13 +6,14 @@ import uniffi.jellybeam_core.ChapterInfoFfi
  * deps, same split as [SkipSegment].
  */
 object Chapters {
-    /** The last chapter whose start is at or before [positionTicks] (docs/12 "Seek UX"); `null` if
-     * none.
+    /** The name of the last chapter whose start is at or before [positionTicks] (docs/12 "Seek UX");
+     * `null` if none or blank, so no empty label or flash pill is drawn.
      */
     fun nameAt(chapters: List<ChapterInfoFfi>, positionTicks: Long): String? =
         chapters.filter { it.startPositionTicks <= positionTicks }
             .maxByOrNull { it.startPositionTicks }
             ?.name
+            ?.takeIf { it.isNotBlank() }
 
     /** A chapter's own title for the chapters menu, or `null` when it's blank or only restates
      * the chapter number ("Chapter 12"), since the menu already shows the number. Real titles

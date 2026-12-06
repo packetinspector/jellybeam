@@ -18,7 +18,7 @@ Shelf order, empty-shelf hiding and the hero are decided in the core (`core/ffi/
 
 Shelves beyond the first two mount progressively, one per frame, once initial focus has landed, rather than composing every shelf's cards in the first content frame. Any D-pad move or focus-memory restore that reaches an unmounted shelf mounts the rest immediately before the move completes.
 
-A refresh that changes a shelf's first card (new item in Latest, a reorder or finished item in Continue Watching or Next Up) rewinds that shelf to its start, so the new card shows at the left instead of off-screen (`shelvesToRewind`). The shelf holding focus, or owed it back on return (docs/15 §3), is never moved; its new cards are a Left press away. A shelf seen for the first time is left as laid out.
+A refresh that changes a shelf's first card (new item in Latest, a reorder or finished item in Continue Watching or Next Up) rewinds that shelf to its start, so the new card shows at the left instead of off-screen (`shelvesToRewind`). The shelf holding focus, or owed it back on return (docs/15 §3), rewinds only while it sits at its start (its old first card still at the start edge, with new cards peeking in before it): the new cards show and focus stays on the same card, now further right. A focused shelf scrolled away from its start is never moved; its new cards are a Left press away. A shelf seen for the first time is left as laid out.
 
 Hero: item = shelves[0].items[0]. Full-bleed backdrop (own tag, else ancestor), 42% viewport height, min 320px. Eyebrow = series name (episodes only); title = item name; metadata = `"S{s} E{e} · {runtime} · {year}"` (episode) / `"{year}"` (movie). Resume + "More Info" buttons.
 
@@ -34,7 +34,7 @@ Card text:
 
 Progress bar: 3px, inside the art's bottom edge. `fraction = position_ticks/runtime_ticks` clamped 0..1; shown only if runtime present AND position > 0 (`CardFormatting.watchProgress`). Fill = accent; track = accent @30%.
 
-Badges: unplayed-count only for Series/Season/BoxSet, accent pill, count > 0. Watched Movie/Episode (played, not mid-progress) gets a checkmark badge (~20px, top-right, black scrim + white check) — never both. No "unwatched" mark.
+Badges: unplayed-count only for Series/Season/BoxSet, accent pill, count > 0. A Series or Season counts its mirrored non-virtual episodes not shown as watched, read with the card, so a watch change that reaches only the episode (another client's WebSocket push, a local stop) moves it at once; the server's stored count shows until the show's episodes are mirrored. A watch-state write names the episode's series and season in its change event, so an open grid re-reads those cards. Watched Movie/Episode (played, not mid-progress) gets a checkmark badge (~20px, top-right, black scrim + white check) — never both. No "unwatched" mark.
 
 Every card-derived value above (art source, progress bar, badge, timing label, and text) is recomputed from the card's own current field values on each recomposition rather than cached from a card's first render — a lazy-list item key is the item id, which stays stable across a mirror refresh even though the `Card` instance behind it is replaced. A resume position, watched flip, or metadata/tag refresh landing after the first render is reflected immediately, not stuck on the value the card first rendered with.
 

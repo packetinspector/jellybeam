@@ -75,7 +75,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
@@ -116,7 +115,6 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import java.util.Locale
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 import tv.jellybeam.ui.music.LoadingDots
 import tv.jellybeam.AppGraph
 import tv.jellybeam.data.runCatchingCancellable
@@ -685,8 +683,18 @@ private const val FLASH_HOLD_UNTIL_MS = 400
 private const val FLASH_FADE_OUT_UNTIL_MS = 720
 private val CENTER_FLASH_DIAMETER = 112.dp
 private val CENTER_FLASH_ICON_SIZE = 48.dp
+private val CENTER_FLASH_CAPTION_GAP = 8.dp
+private val CENTER_FLASH_CAPTION_HEIGHT = 40.dp
+private val CENTER_FLASH_CAPTION_MAX_WIDTH = 560.dp
 
-private data class CenterFlashContent(val text: String? = null, val icon: TransportGlyph? = null, val numeral: String? = null)
+/** docs/12 §10: [numeral] is a short interval drawn inside the circle; [caption] is a chapter name
+ * drawn in a one-line pill under it, since a name never fits the circle. */
+private data class CenterFlashContent(
+    val text: String? = null,
+    val icon: TransportGlyph? = null,
+    val numeral: String? = null,
+    val caption: String? = null,
+)
 
 private val TRACK_PICKER_WIDTH = 320.dp
 private val TRACK_ROW_H_PADDING = 16.dp
@@ -856,20 +864,8 @@ internal fun PlaybackScreen(
         focusedButton = reconcileFocusedButton(focusedButton, visibleButtons)
     }
 
-    fun flash(text: String, numeral: String? = null) {
-        centerFlash = CenterFlashContent(text = text, numeral = numeral)
-        flashJob?.cancel()
-        flashJob = scope.launch {
-            flashAlpha.snapTo(0f)
-            flashAlpha.animateTo(1f, tween(FLASH_FADE_IN_MS))
-            delay((FLASH_HOLD_UNTIL_MS - FLASH_FADE_IN_MS).toLong())
-            flashAlpha.animateTo(0f, tween(FLASH_FADE_OUT_UNTIL_MS - FLASH_HOLD_UNTIL_MS))
-            centerFlash = null
-        }
-    }
-
-    fun flashTransport(icon: TransportGlyph) {
-        centerFlash = CenterFlashContent(icon = icon)
+    fun flash(content: CenterFlashContent) {
+        centerFlash = content
         flashJob?.cancel()
         flashJob = scope.launch {
             flashAlpha.snapTo(0f)
@@ -1254,7 +1250,12 @@ internal fun PlaybackScreen(
                         if (targetTicks != null) {
                             // centerFlash renders independent of osdVisible, so this flashes
                             // whether the OSD is hidden or shown.
-                            flash(if (forward) "⏭" else "⏮", Chapters.nameAt(current.chapters, targetTicks))
+                            flash(
+                                CenterFlashContent(
+                                    text = if (forward) "⏭" else "⏮",
+                                    caption = Chapters.nameAt(current.chapters, targetTicks),
+                                ),
+                            )
                         }
                         return@keyHandler true
                     }
@@ -1276,7 +1277,7 @@ internal fun PlaybackScreen(
                 val result = viewModel.seek(signedMs, resolveTrickplay = showFeedback)
                 if (showFeedback) {
                     val glyph = if (direction == SeekDirection.BACK) "◀◀" else "▶▶"
-                    flash(glyph, strings.get(R.string.player_seek_flash_seconds, baseMs / 1000L))
+                    flash(CenterFlashContent(text = glyph, numeral = strings.get(R.string.player_seek_flash_seconds, baseMs / 1000L)))
                     if (result != null) trickplayPreview.show(result.targetPositionMs, result.tile) else trickplayPreview.clear()
                     trickplayPreviewState = trickplayPreview.preview
                 }
@@ -1513,7 +1514,7 @@ internal fun PlaybackScreen(
                                 ControlButton.PLAY_PAUSE -> {
                                     val wasPlaying = current.isPlaying
                                     viewModel.togglePlayPause()
-                                    flashTransport(if (wasPlaying) TransportGlyph.PAUSE else TransportGlyph.PLAY)
+                                    flash(CenterFlashContent(icon = if (wasPlaying) TransportGlyph.PAUSE else TransportGlyph.PLAY))
                                 }
                                 ControlButton.SKIP_FORWARD -> doSeek(SeekDirection.FORWARD)
                                 ControlButton.NEXT_EPISODE -> viewModel.playNextEpisode()
@@ -1661,6 +1662,27 @@ internal fun PlaybackScreen(
                             style = TextStyle(fontFamily = JellybeamTheme.MartianMono, color = JellybeamTheme.Panna, fontSize = 22.sp),
                         )
                     }
+                }
+            }
+            content.caption?.let {
+                // docs/12 §10: centred on the circle's axis, its top 8dp under the circle, so the circle never moves.
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .offset(y = CENTER_FLASH_DIAMETER / 2 + CENTER_FLASH_CAPTION_GAP + CENTER_FLASH_CAPTION_HEIGHT / 2)
+                        .height(CENTER_FLASH_CAPTION_HEIGHT)
+                        .widthIn(max = CENTER_FLASH_CAPTION_MAX_WIDTH)
+                        .graphicsLayer { alpha = flashAlpha.value }
+                        .background(JellybeamTheme.Notte.copy(alpha = 0xaa / 255f), RoundedCornerShape(percent = 50))
+                        .padding(horizontal = 18.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(
+                        text = it,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Panna, fontSize = 20.sp),
+                    )
                 }
             }
         }
@@ -1836,7 +1858,11 @@ internal fun PlaybackScreen(
             EndOfEpisodeOverlay(
                 nextUp = state.nextUp,
                 stillWatching = state.stillWatching,
-                osdLift = if (osdVisible) controlZoneHeight(state.osdDetail) else 0.dp,
+                cardBottom = endOfEpisodeCardBottom(
+                    osdVisible = osdVisible,
+                    osdTop = with(density) { menuBottomPx(osdBlockHeightPx, state.osdDetail, density).toDp() },
+                    leavePillShown = leaveVisible,
+                ),
                 livePositionTicks = viewModel::livePositionTicks,
                 onCountdownElapsed = viewModel::nextUpCountdownElapsed,
                 accountEpoch = viewModel.accountEpoch,
@@ -2915,22 +2941,30 @@ private val END_OF_EPISODE_THUMB_WIDTH = 128.dp
 private val END_OF_EPISODE_THUMB_HEIGHT = 72.dp
 private val END_OF_EPISODE_THUMB_RADIUS = 2.dp
 private val END_OF_EPISODE_RULE_HEIGHT = 2.dp
-private val END_OF_EPISODE_SCRIM_WIDTH = 550.dp
-private val END_OF_EPISODE_SCRIM_HEIGHT = 310.dp
-private val END_OF_EPISODE_SCRIM_EDGE_FADE = 64.dp
-private val END_OF_EPISODE_CARD_BOTTOM = 96.dp
-private val SQRT2 = sqrt(2f)
+private val END_OF_EPISODE_SCRIM_FEATHER = 24.dp
+private const val END_OF_EPISODE_SCRIM_ALPHA = 0.85f
+private val END_OF_EPISODE_CARD_BOTTOM_HIDDEN = 96.dp
+private val END_OF_EPISODE_CARD_ABOVE_OSD = 24.dp
+private val END_OF_EPISODE_CARD_ABOVE_LEAVE_PILL = 96.dp
 
-/** Renders whichever of [nextUp]/[stillWatching] is non-null (Rust guarantees never both) plus
- * the shared corner scrim beneath it; a no-op with neither. docs/12 §13: the card sits 96dp above
- * the frame's bottom and rides up by [osdLift] (the control zone) while the OSD shows, hard-cut
- * like the OSD itself; the scrim rides with it so the card never leaves its cover.
+/** docs/12 §2/§13: the card's bottom inset -- 96dp with the OSD hidden, else 24dp above [osdTop]
+ * ([menuBottomPx], so a taller block never runs under the card), or 96dp above it while the group
+ * Leave pill holds the slot just above the block. */
+internal fun endOfEpisodeCardBottom(osdVisible: Boolean, osdTop: Dp, leavePillShown: Boolean): Dp = when {
+    !osdVisible -> END_OF_EPISODE_CARD_BOTTOM_HIDDEN
+    leavePillShown -> osdTop + END_OF_EPISODE_CARD_ABOVE_LEAVE_PILL
+    else -> osdTop + END_OF_EPISODE_CARD_ABOVE_OSD
+}
+
+/** Renders whichever of [nextUp]/[stillWatching] is non-null (Rust guarantees never both) over the
+ * scrim that hugs it (docs/12 §13); a no-op with neither. Positioned at [cardBottom] from
+ * [endOfEpisodeCardBottom], hard-cut like the OSD.
  */
 @Composable
 private fun EndOfEpisodeOverlay(
     nextUp: NextUpState?,
     stillWatching: StillWatchingState?,
-    osdLift: Dp,
+    cardBottom: Dp,
     livePositionTicks: () -> Long,
     onCountdownElapsed: () -> Unit,
     accountEpoch: ULong?,
@@ -2938,71 +2972,47 @@ private fun EndOfEpisodeOverlay(
 ) {
     if (nextUp == null && stillWatching == null) return
     Box(modifier = modifier) {
-        EndOfEpisodeScrim(modifier = Modifier.align(Alignment.BottomEnd).padding(bottom = osdLift))
-        val cardModifier = Modifier
-            .align(Alignment.BottomEnd)
-            .padding(end = OSD_MARGIN, bottom = osdLift + END_OF_EPISODE_CARD_BOTTOM)
-        nextUp?.let {
-            NextUpCard(nextUp = it, livePositionTicks = livePositionTicks, onCountdownElapsed = onCountdownElapsed, accountEpoch = accountEpoch, modifier = cardModifier)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = OSD_MARGIN - END_OF_EPISODE_SCRIM_FEATHER, bottom = cardBottom - END_OF_EPISODE_SCRIM_FEATHER),
+        ) {
+            // A sibling, not the card's background: the countdown rule redraws every frame and
+            // must not re-rasterise this offscreen layer with it.
+            EndOfEpisodeScrim(modifier = Modifier.matchParentSize())
+            val cardModifier = Modifier.padding(END_OF_EPISODE_SCRIM_FEATHER)
+            nextUp?.let {
+                NextUpCard(nextUp = it, livePositionTicks = livePositionTicks, onCountdownElapsed = onCountdownElapsed, accountEpoch = accountEpoch, modifier = cardModifier)
+            }
+            stillWatching?.let { StillWatchingCard(stillWatching = it, accountEpoch = accountEpoch, modifier = cardModifier) }
         }
-        stillWatching?.let { StillWatchingCard(stillWatching = it, accountEpoch = accountEpoch, modifier = cardModifier) }
     }
 }
 
-/** Precomputed geometry for [EndOfEpisodeScrim] so the brush is built once per size, not per
- * frame.
- */
-private data class EndOfEpisodeScrimGeometry(val brush: Brush, val centre: Offset, val rx: Float, val ry: Float)
-
 /**
- * docs/12 §13's card scrim: pinned to the frame's own bottom-right corner (no [OSD_MARGIN] inset,
- * unlike the card content drawn over it), present beneath either card and gone the instant neither
- * shows -- never animated on its own. CSS reference: `radial-gradient(ellipse at 88% 88%, Notte
- * 94% at 0, Notte 82% at 38%, Notte 42% at 66%, Notte 0% at 100%)`, reproduced as a circle of
- * radius `rx = sqrt(2) * 0.88 * w` (the CSS farthest-corner ellipse) scaled by `ry/rx` to the
- * box's aspect ratio.
+ * docs/12 §13's card scrim: Notte at [END_OF_EPISODE_SCRIM_ALPHA] over the card's bounds, each
+ * edge multiplied down to nothing across the [END_OF_EPISODE_SCRIM_FEATHER] padding around it, so
+ * all the text sits on the dense part and no hard edge shows. Never animated on its own.
  */
 @Composable
 private fun EndOfEpisodeScrim(modifier: Modifier = Modifier) {
-    val density = LocalDensity.current
-    val geometry = remember(density) {
-        val w = with(density) { END_OF_EPISODE_SCRIM_WIDTH.toPx() }
-        val h = with(density) { END_OF_EPISODE_SCRIM_HEIGHT.toPx() }
-        val centre = Offset(0.88f * w, 0.88f * h)
-        val rx = SQRT2 * 0.88f * w
-        val ry = SQRT2 * 0.88f * h
-        val brush = Brush.radialGradient(
-            0f to JellybeamTheme.Notte.copy(alpha = 0.94f),
-            0.38f to JellybeamTheme.Notte.copy(alpha = 0.82f),
-            0.66f to JellybeamTheme.Notte.copy(alpha = 0.42f),
-            1f to JellybeamTheme.Notte.copy(alpha = 0f),
-            center = centre,
-            radius = rx,
-        )
-        EndOfEpisodeScrimGeometry(brush, centre, rx, ry)
-    }
-    Canvas(
+    Spacer(
         modifier = modifier
-            .size(END_OF_EPISODE_SCRIM_WIDTH, END_OF_EPISODE_SCRIM_HEIGHT)
-            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen),
-    ) {
-        withTransform({ scale(1f, geometry.ry / geometry.rx, pivot = geometry.centre) }) {
-            drawCircle(brush = geometry.brush, radius = geometry.rx, center = geometry.centre)
-        }
-        // The ellipse still carries up to ~35% alpha where the box's top and left edges cut it,
-        // a visible seam over video; multiply those edges down to nothing over the fade width.
-        val fade = END_OF_EPISODE_SCRIM_EDGE_FADE.toPx()
-        drawRect(
-            brush = Brush.verticalGradient(0f to Color.Transparent, 1f to Color.Black, startY = 0f, endY = fade),
-            size = Size(size.width, fade),
-            blendMode = BlendMode.DstIn,
-        )
-        drawRect(
-            brush = Brush.horizontalGradient(0f to Color.Transparent, 1f to Color.Black, startX = 0f, endX = fade),
-            size = Size(fade, size.height),
-            blendMode = BlendMode.DstIn,
-        )
-    }
+            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+            .drawWithCache {
+                val fade = END_OF_EPISODE_SCRIM_FEATHER.toPx()
+                val fill = JellybeamTheme.Notte.copy(alpha = END_OF_EPISODE_SCRIM_ALPHA)
+                val inX = fade / size.width
+                val inY = fade / size.height
+                val across = Brush.horizontalGradient(0f to Color.Transparent, inX to Color.Black, 1f - inX to Color.Black, 1f to Color.Transparent)
+                val down = Brush.verticalGradient(0f to Color.Transparent, inY to Color.Black, 1f - inY to Color.Black, 1f to Color.Transparent)
+                onDrawBehind {
+                    drawRect(color = fill)
+                    drawRect(brush = across, blendMode = BlendMode.DstIn)
+                    drawRect(brush = down, blendMode = BlendMode.DstIn)
+                }
+            },
+    )
 }
 
 /** The countdown rule shared by both cards: a 2dp Panna@16% track, accent-ink fill left-anchored

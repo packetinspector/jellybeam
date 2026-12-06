@@ -549,12 +549,10 @@ async fn fetch_drift(state: &Weak<MirrorState>, input: &mut UserStateInput) -> O
     let pool = state.upgrade()?.read_pool.clone();
     input.local = read_blocking(&pool, "leaves", user_state::read_local_leaves).await?;
     let leaves = user_state::changed_leaves(input);
-    let (leaves, parents) = read_blocking(&pool, "parents", move |c| {
-        let parents = user_state::read_parents(c, &leaves)?;
-        Ok((leaves, parents))
+    let refetch = read_blocking(&pool, "parents", move |c| {
+        user_state::with_parents_of(c, leaves)
     })
     .await?;
-    let refetch = user_state::with_parents(leaves, &parents);
     Some(Drift {
         dtos: refetch_dtos(state, &refetch).await?,
         played: input.server_played.len(),

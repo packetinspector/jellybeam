@@ -17,10 +17,44 @@ use crate::{
 const FAVORITES_FROM_SQL: &str =
     "FROM items WHERE is_favorite = 1 AND item_type IN ('Movie', 'Series', 'Season', 'Episode', 'BoxSet')";
 
-/// An expression here holds no `", "`: [`qualified_card_columns`] splits on it.
-pub(crate) const CARD_COLUMNS: &str =
+/// An episode subquery over `e` matching `$parent`, counting what cards show unwatched, or the
+/// stored server count when no episode is mirrored yet (initial sync, fail open).
+macro_rules! unplayed_episodes_sql {
+    ($parent:literal) => {
+        concat!(
+            "(SELECT CASE WHEN COUNT(*) = 0 THEN items.unplayed_item_count ELSE SUM(e.is_virtual = 0 AND NOT ",
+            crate::watch_grace::watched_sql!("e."),
+            ") END FROM items e WHERE e.item_type = 'Episode' AND ",
+            $parent,
+            ")"
+        )
+    };
+}
+
+/// docs/07 §1: a Series or Season counts its mirrored episodes at read time, since a watch change
+/// arriving by WS or local playback updates the episode row but never the server-stored count.
+macro_rules! unplayed_count_sql {
+    () => {
+        concat!(
+            "CASE items.item_type WHEN 'Series' THEN ",
+            // Episodes share their series' `library_id`: COVERING on `LATEST_WATCHED_INDEX`.
+            unplayed_episodes_sql!("e.library_id = items.library_id AND e.series_id = items.id"),
+            " WHEN 'Season' THEN ",
+            // One season's `idx_items_series` range; an unnumbered season shows the server count.
+            unplayed_episodes_sql!(
+                "e.series_id = items.series_id AND e.parent_index_number = items.index_number"
+            ),
+            " ELSE items.unplayed_item_count END"
+        )
+    };
+}
+
+/// [`qualified_card_columns`] splits this on top-level `", "`; an expression naming `items.` itself starts with `CASE`.
+pub(crate) const CARD_COLUMNS: &str = concat!(
     "id, item_type, name, primary_tag, primary_blurhash, played, \
-     playback_position_ticks, runtime_ticks, unplayed_item_count, production_year, \
+     playback_position_ticks, runtime_ticks, ",
+    unplayed_count_sql!(),
+    ", production_year, \
      index_number, parent_index_number, series_id, series_primary_tag, \
      parent_backdrop_item_id, parent_backdrop_tag, last_played_date, overview, \
      premiere_date, is_virtual, series_name, library_id, backdrop_tag, thumb_tag, \
@@ -30,7 +64,8 @@ pub(crate) const CARD_COLUMNS: &str =
      has_lyrics, album_primary_tag, normalization_gain, album_normalization_gain, play_count, \
      CASE WHEN items.item_type IN ('Audio','MusicAlbum') THEN (SELECT ia.artist_id \
      FROM item_artists ia WHERE ia.item_id = items.id AND ia.role = 0 AND ia.ord = 0) END, \
-     media_type";
+     media_type"
+);
 
 /// Joins `CardRow::artists` in the `CARD_COLUMNS` subquery; a server name never holds it.
 const ARTIST_SEPARATOR: char = '\u{1f}';
@@ -192,7 +227,9 @@ fn append_grid_filters(sql: &mut String, filters: &GridFilters) {
         // docs/07 §1: judged by the card's displayed state, so filter and card agree; a Movie
         // has no Episode rows, so the subquery is vacuously true for it.
         WatchedFilter::Unwatched => sql.push_str(concat!(" AND ", unstarted_sql!())),
-        WatchedFilter::HasUnwatched => sql.push_str(" AND COALESCE(unplayed_item_count, 0) > 0"),
+        WatchedFilter::HasUnwatched => {
+            sql.push_str(concat!(" AND COALESCE(", unplayed_count_sql!(), ", 0) > 0"))
+        }
         // A Series is `played` only when every episode is (server-computed).
         WatchedFilter::Watched => {
             sql.push_str(concat!(" AND ", crate::watch_grace::watched_sql!("")))
@@ -275,7 +312,7 @@ fn grid_query_sql<'a>(
             "CASE items.item_type WHEN 'Series' THEN band.fits ELSE unplayed_item_count END";
         format!(
             "SELECT {} {scope}",
-            select_expr.replacen("unplayed_item_count", count, 1)
+            select_expr.replacen(unplayed_count_sql!(), count, 1)
         )
     } else {
         format!("SELECT {select_expr} {scope}")
@@ -491,9 +528,29 @@ fn sort_clause(sort: Sort) -> &'static str {
 /// Card columns qualified with `items.` for queries that join `items`
 /// against another table (the column list is otherwise ambiguous once a
 /// second table with e.g. its own `id` is in scope).
+/// `columns` split on each `", "` outside parentheses, so a subquery stays one column.
+fn top_level_columns(columns: &str) -> Vec<&str> {
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut cuts = Vec::new();
+    for (i, b) in columns.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 && columns[i + 1..].starts_with(' ') => {
+                cuts.push(&columns[start..i]);
+                start = i + 2;
+            }
+            _ => {}
+        }
+    }
+    cuts.push(&columns[start..]);
+    cuts
+}
+
 fn qualified_card_columns() -> String {
-    CARD_COLUMNS
-        .split(", ")
+    top_level_columns(CARD_COLUMNS)
+        .into_iter()
         // The artists expression already names `items.` itself; only Audio rows pay for it,
         // so video cards on Home/Detail skip the lookup.
         .map(|c| {
@@ -1093,10 +1150,11 @@ pub(crate) fn card_by_id(conn: &Connection, id: &str) -> Option<CardRow> {
 
 pub(crate) fn item(conn: &Connection, id: &str) -> Option<BaseItemDto> {
     let row: Option<ItemUserDataRow> = conn
-        .prepare_cached(
-            "SELECT dto, played, playback_position_ticks, play_count, is_favorite, \
-             unplayed_item_count, last_played_date FROM items WHERE id = ?1",
-        )
+        .prepare_cached(concat!(
+            "SELECT dto, played, playback_position_ticks, play_count, is_favorite, ",
+            unplayed_count_sql!(),
+            ", last_played_date FROM items WHERE id = ?1"
+        ))
         .and_then(|mut stmt| {
             stmt.query_row([id], |row| {
                 Ok((
@@ -1138,8 +1196,9 @@ pub(crate) fn items(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id, dto, played, playback_position_ticks, play_count, is_favorite, \
-             unplayed_item_count, last_played_date FROM items WHERE id IN ({placeholders})"
+            "SELECT id, dto, played, playback_position_ticks, play_count, is_favorite, {}, \
+             last_played_date FROM items WHERE id IN ({placeholders})",
+            unplayed_count_sql!()
         );
         let rows = (|| -> rusqlite::Result<Vec<(String, ItemUserDataRow)>> {
             let mut stmt = conn.prepare(&sql)?;
@@ -4505,6 +4564,153 @@ mod tests {
         filters.watched = WatchedFilter::HasUnwatched;
         let rows = library_grid(&conn, &parent, name_sort(), &filters, 0, 10);
         assert_eq!(names(&rows), vec!["Show With Unwatched"]);
+    }
+
+    /// #55 fixture: Series `uuid_n(base)` in `view` storing server count `stored`, its Season 1
+    /// `uuid_n(base + 1)`, and one episode per `episodes` entry (`Some(played)`, `None` = virtual).
+    fn series_with_episodes(
+        conn: &mut Connection,
+        view: &str,
+        base: u8,
+        stored: i32,
+        episodes: &[Option<bool>],
+    ) -> (String, String, Vec<String>) {
+        let (series, season) = (uuid_n(base), uuid_n(base + 1));
+        let mut show = item_dto(&series, "Show", Some(view), BaseItemKind::Series);
+        show.user_data = Some(unplayed_count_user_data(Some(stored)));
+        let mut season_dto = item_dto(&season, "Season 1", Some(&series), BaseItemKind::Season);
+        season_dto.series_id = Some(uuid::Uuid::parse_str(&series).expect("uuid"));
+        season_dto.index_number = Some(1);
+        season_dto.user_data = Some(unplayed_count_user_data(Some(stored)));
+        let mut dtos = vec![show, season_dto];
+        let mut ids = Vec::new();
+        for (n, ep) in (2u8..).zip(episodes) {
+            let id = uuid_n(base + n);
+            let mut e = episode_dto(&id, "Episode", &series, &season, 1, ep.is_none());
+            e.user_data = Some(played_user_data(ep.unwrap_or(false)));
+            dtos.push(e);
+            ids.push(id);
+        }
+        apply_upsert_items_scoped(conn, &dtos, Some(view)).expect("insert");
+        (series, season, ids)
+    }
+
+    fn count_of(conn: &Connection, id: &str) -> Option<i64> {
+        card_by_id(conn, id).expect("card").unplayed_count
+    }
+
+    /// #55: a watch change reaching only the episode rows (local playback, a WS `UserDataChanged`)
+    /// moves the Series and Season counts on every surface; virtual episodes never count.
+    #[test]
+    fn series_count_follows_its_episodes_not_the_stale_server_count() {
+        let (_dir, mut conn) = open_test_db();
+        let view = uuid_n(1);
+        let (series, season, eps) = series_with_episodes(
+            &mut conn,
+            &view,
+            20,
+            7,
+            &[Some(true), Some(false), Some(false), None],
+        );
+        assert_eq!(
+            (count_of(&conn, &series), count_of(&conn, &season)),
+            (Some(2), Some(2))
+        );
+
+        apply_local_user_data(&mut conn, &eps[1], 0, Some(true)).expect("local stop");
+        assert_eq!(
+            (count_of(&conn, &series), count_of(&conn, &season)),
+            (Some(1), Some(1))
+        );
+
+        crate::writer::apply_user_data(&mut conn, &[(eps[0].clone(), played_user_data(false))])
+            .expect("ws");
+        crate::writer::apply_user_data(&mut conn, &[(eps[1].clone(), played_user_data(false))])
+            .expect("ws");
+        crate::writer::apply_user_data(&mut conn, &[(eps[2].clone(), played_user_data(true))])
+            .expect("ws");
+        assert_eq!(count_of(&conn, &series), Some(2));
+        let grid = library_grid(&conn, &view, name_sort(), &no_filters(), 0, 10);
+        assert_eq!(
+            grid.iter().map(|c| c.unplayed_count).collect::<Vec<_>>(),
+            [Some(2)]
+        );
+        let detail = item(&conn, &series)
+            .and_then(|d| d.user_data)
+            .and_then(|u| u.unplayed_item_count);
+        assert_eq!(detail, Some(2));
+        let batch = items(&conn, std::slice::from_ref(&series));
+        assert_eq!(
+            batch[&series]
+                .user_data
+                .as_ref()
+                .and_then(|u| u.unplayed_item_count),
+            Some(2)
+        );
+
+        for id in &eps[..3] {
+            crate::writer::apply_user_data(&mut conn, &[(id.clone(), played_user_data(true))])
+                .expect("ws");
+        }
+        assert_eq!(
+            count_of(&conn, &series),
+            Some(0),
+            "all real episodes watched"
+        );
+    }
+
+    /// #55: before any episode is mirrored (initial sync), the server's count still shows.
+    #[test]
+    fn series_without_mirrored_episodes_keeps_the_server_count() {
+        let (_dir, mut conn) = open_test_db();
+        let (series, _, _) = series_with_episodes(&mut conn, &uuid_n(1), 20, 5, &[]);
+        assert_eq!(count_of(&conn, &series), Some(5));
+    }
+
+    /// #55: Has Unwatched agrees with the card: stored 0 with an unwatched episode is in, stored 4 with
+    /// every episode watched is out.
+    #[test]
+    fn has_unwatched_filter_reads_the_episode_derived_count() {
+        let (_dir, mut conn) = open_test_db();
+        let view = uuid_n(1);
+        let (in_, _, _) = series_with_episodes(&mut conn, &view, 20, 0, &[Some(true), Some(false)]);
+        series_with_episodes(&mut conn, &view, 40, 4, &[Some(true), Some(true)]);
+        let mut filters = no_filters();
+        filters.watched = WatchedFilter::HasUnwatched;
+        let rows = library_grid(&conn, &view, name_sort(), &filters, 0, 10);
+        assert_eq!(
+            rows.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            [in_.as_str()]
+        );
+    }
+
+    /// #55: a Series count reads the widened Latest index alone; a Season's seeks one season's range.
+    #[test]
+    fn episode_count_walks_stay_on_their_index_ranges() {
+        let (_dir, conn) = open_test_db();
+        crate::schema::IndexGroup::LatestWatched
+            .build(&conn)
+            .expect("build");
+        let plan = explain(
+            &conn,
+            &format!("SELECT {CARD_COLUMNS} FROM items WHERE id = ?1"),
+            params!["x"],
+        );
+        for want in [
+            "COVERING INDEX idx_items_latest_series_watched (library_id=? AND series_id=?)",
+            "INDEX idx_items_series (series_id=? AND parent_index_number=?)",
+        ] {
+            assert!(
+                plan.iter().any(|l| l.contains(want)),
+                "{want} missing; plan: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_level_columns_keep_a_subquery_whole() {
+        let cols = top_level_columns("a, (SELECT MIN(x, y) FROM t), b");
+        assert_eq!(cols, ["a", "(SELECT MIN(x, y) FROM t)", "b"]);
     }
 
     /// §2.2: the Genre filter is an exact-string `EXISTS` match against
