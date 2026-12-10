@@ -15,7 +15,7 @@ import tv.jellybeam.ui.focus.restoreNow
 import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
 
 /**
- * docs/15 §5 for a home surface: the open drawer holds a placement token so nothing records focus while it
+ * docs/15 §5 for a screen with its own [FocusMemory] (Home, QuickView, Settings): the open drawer holds a placement token so nothing records focus while it
  * animates, and closing it without navigating restores [memory], then [fallback]. A no-op outside a drawer host.
  */
 @Composable

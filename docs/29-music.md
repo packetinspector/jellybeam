@@ -211,7 +211,9 @@ transcode's spec line.
   Instant Mix · ♥ · ···; Most played (top 5, hidden when nothing played);
   Albums and Appears on shelves, each absent when empty. A performer with
   no albums shows its songs instead (B2). Provider art draws a circle and a
-  backdrop panel that clears the action row (B3). Opens on Play all.
+  backdrop panel that clears the action row (B3). Most played sits right of
+  the shelves, below the action row and the backdrop; all scroll as one page.
+  Opens on Play all.
 - **C · Album page (C1–C3).** Fixed left column (cover, spec capsule §11,
   verbatim genre chip); right column with `ALBUM │ ADDED {date}`, title, the
   album-artist link, facts and Play · Shuffle · Instant Mix · ♥ · ···. Only

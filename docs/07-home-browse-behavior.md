@@ -134,36 +134,45 @@ Play/Resume plays it.
   state. It never reacts to focus: a first-column "reached" state (wider strip, brighter
   chevron, lighter fill, accent wash) was built and removed the same day, since any change as
   focus moved between the hero buttons read as flicker on the TV. Opening widens the same box to the
-  200dp panel over 220ms ease-out, its fill shifting from `SurfacePanel` to `Surface` (chevron out over the first 80ms, rows in over the last
+  260dp panel over 220ms ease-out, its fill shifting from `SurfacePanel` to `Surface` (chevron out over the first 80ms, rows in over the last
   120ms); closing is the exact reverse over 160ms. The chevron is never accent-coloured, the
   strip is never a focus target, and the feature carries no copy, coach mark, or setting.
   Not on Search or Discover Search (no drawer there) and not during playback.
-- **Open drawer layout.** A fixed header band from 14 to 56dp (the accent's mascot 31dp and the
-  wordmark 19sp, centred at 35dp, not focusable, never scrolls) above the list, whose first row
+- **Open drawer layout.** A fixed header band from 14 to 56dp (the screens' own lockup, mascot 35dp
+  and wordmark 20sp, centred at 35dp, not focusable, never scrolls) above the list, whose first row
   starts at 68dp. Groups, in this order: Home, QuickView, Now playing (while music holds
   playback), Favorites; LIBRARIES (server order); a divider; Discover, Search, Watch together,
   Settings; SERVERS: one row per account, then Manage servers, whose first action is Add server
-  (two presses from the drawer). Labels are 10sp Grigio caps with 12dp above and 4dp below; the
-  divider is a 1px Hairline inset 9dp with 6dp above and below; neither is focusable. The list sits
-  18dp in from the screen edge (12dp from the right of the panel) so overscan never clips the
-  bar, dots or icons. Rows are 26dp, one line, a 13dp line icon (library icons from `collectionType`, folder when null,
-  `mixed` or unknown) then the label at tracking 0. Normal rows are Panna2; the current page is
-  bold Panna with a 4dp accent-ink dot at the row's left edge; focus is one accent bar, no ring,
-  that glides to the next row over 100ms whatever the system animation scale (a jump or a fade
-  let the TV show a half-way frame of both rows). Ink is `onAccent` wherever the bar covers a row
-  and the bar hides the dot. The connected account and, while
-  an update is out, Settings carry a 5dp dot at the row's end. A label that does not fit ends in
-  "…" and scrolls sideways once while focused.
-- **Library fold.** The rows fit the screen with nothing scrolling unless the libraries push
-  them past it: `fit = floor((screenHeight − 68 − 16 − other rows − labels − divider) / 26)` over
-  the rows actually built (`drawerLibraryFit`), so the last row always ends at least 16dp above
-  the bottom edge. More libraries than `fit` show the first `fit − 1` and an "N more libraries"
+  (two presses from the drawer). Labels are Settings' section caps (12sp Grigio SemiBold, 1sp
+  tracking) with 13dp above and 3dp below; the divider is a 1px Hairline inset 16dp in a 10.5dp
+  band; neither is focusable. The list sits 18dp in from the screen edge (12dp from the right of
+  the panel) so overscan never clips the fill, dots or icons. Rows are 36dp, one line, 16dp
+  padding, a 16dp line icon (library icons from `collectionType`, folder when null, `mixed` or
+  unknown) then the 15sp label at tracking 0; the two-line Now playing row is 52dp with a 13sp
+  subline. Normal rows are Panna2; the current page and the connected account are bold Panna with
+  a 6dp accent-ink dot centred in the row's left padding. The Settings rail uses the same menu row (height, type,
+  padding, dot), without icons. Focus is the accent fill behind the
+  row (`focusFill`, shared with the Settings rail), no ring and no motion: the old row clears and
+  the new one fills in the same frame, ink `onAccent` and the dot `onAccent` on it (a gliding bar
+  drifted against the list's own scroll and read as a jump on the TV). While an update is out,
+  Settings carries a 6dp status dot at the row's end. A label that does not fit ends in "…" and
+  scrolls sideways once while focused.
+- **Opening focus.** The drawer opens on the current page's row; on a page with no row of its
+  own (an album, an artist, a title's detail) on Now playing while that row shows, else on Home.
+  A server row never takes it: the connected account's dot marks the server, not the page
+  (`drawerOpenFocus`).
+- **Scrolling.** The list uses Compose's default bring-into-view, like the Settings rail and
+  pane: on a TV (`android.software.leanback`) that is Compose's pivot spec, which keeps the
+  focused row about 30% down the list, so the list scrolls ahead of focus and stops at its end.
+  Its viewport ends 16dp above the bottom edge, so underscan never clips a row, with a 1px
+  Hairline at its top edge only while scrolled.
+- **Library fold.** Up to 4 libraries all show (`DRAWER_LIBRARY_FIT`); with 5 or more the first
+  3 show (typically Movies, TV and Music) then an "N more libraries"
   row in Grigio, which carries the current-page dot when the page is a hidden library (so the
-  drawer opens on it). Down from it reaches Discover, Up the last shown library. OK opens the
+  drawer opens on it). Down from it reaches the row after the libraries, Up the last shown library. OK opens the
   rest in place (focus stays on the slot, now the first revealed library) and adds "Show fewer"
   after the last; OK there folds them back with focus on the fold row. Neither row closes the
-  drawer. While unfolded the list scrolls under the header a row ahead of focus, with a 1px
-  Hairline at its top edge only while scrolled. Every open starts folded.
+  drawer. Every open starts folded.
 - **Favorites entry.** Last in the top group (after QuickView and Now playing), only while the user has at least one favorite
   (`has_favorites`, re-checked on every mirror change; the library list beside it moves only on a views change). It opens the Favorites page: the library grid scoped to every
   favorite (docs/16 §2.7). Settings › Home › Favorites row hides only the Home shelf.

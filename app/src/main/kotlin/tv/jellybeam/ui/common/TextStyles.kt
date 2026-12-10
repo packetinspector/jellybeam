@@ -17,3 +17,12 @@ internal fun monoStyle(color: Color, size: TextUnit, weight: FontWeight = FontWe
     TextStyle(fontFamily = JellybeamTheme.MartianMono, fontWeight = weight, color = color, fontSize = size, letterSpacing = (-0.02).em)
 
 internal fun monoStyle(color: Color, sizeSp: Int, weight: FontWeight = FontWeight.Normal) = monoStyle(color, sizeSp.sp, weight)
+
+/** docs/07 §4: the one-line row label size of Settings' pane rows. */
+internal val ROW_LABEL_SIZE = 16.sp
+
+/** Quiet secondary copy: Settings notes and the nav drawer's Now playing subline. */
+internal val NOTE_SIZE = 13.sp
+
+/** docs/07 §4: a group label above rows (Settings sections, drawer groups): Grigio caps at 12sp SemiBold, 1sp tracking. */
+internal fun groupLabelStyle() = archivo(JellybeamTheme.Grigio, 12.sp, FontWeight.SemiBold, letterSpacing = 1.sp)

@@ -18,30 +18,10 @@ import uniffi.jellybeam_core.ViewSnapshot
  */
 class NavDrawerHostTest {
 
-    // ---- barSpanInRow (docs/07 §5: the focus bar glides; each row inks only the band it covers) ----
+    // ---- drawerRowPaint (docs/07 §5: rest ink on the panel, on-accent on the fill) ----
 
     @Test
-    fun `bar span covers the whole row when the bar sits on it`() {
-        assertEquals(0f to 52f, barSpanInRow(rowTop = 100f, rowHeight = 52f, barTop = 100f, barBottom = 152f))
-    }
-
-    @Test
-    fun `bar span is the covered band while the bar glides across two rows`() {
-        // Bar halfway from the row above (48..100) to this row (100..152).
-        assertEquals(0f to 26f, barSpanInRow(rowTop = 100f, rowHeight = 52f, barTop = 74f, barBottom = 126f))
-        assertEquals(26f to 52f, barSpanInRow(rowTop = 48f, rowHeight = 52f, barTop = 74f, barBottom = 126f))
-    }
-
-    @Test
-    fun `bar span is empty for a row the bar misses or only touches`() {
-        assertEquals(0f to 0f, barSpanInRow(rowTop = 200f, rowHeight = 52f, barTop = 100f, barBottom = 152f))
-        assertEquals(0f to 0f, barSpanInRow(rowTop = 152f, rowHeight = 52f, barTop = 100f, barBottom = 152f))
-    }
-
-    // ---- drawerRowPaint (docs/07 §5: rest ink on the panel, on-accent on the bar) ----
-
-    @Test
-    fun `row paint is the rest ink on the panel and on-accent on the bar, for every accent`() {
+    fun `row paint is the rest ink on the panel and on-accent on the fill, for every accent`() {
         for (accent in AccentSchemes) {
             val rest = drawerRowPaint(focused = false, JellybeamTheme.Panna2, accent)
             assertEquals(JellybeamTheme.Panna2, rest.ink)
@@ -123,7 +103,7 @@ class NavDrawerHostTest {
         assertFalse(matchesCurrentScreen(Screen.Discover, Screen.Home))
     }
 
-    // ---- fold (docs/07 §5; spec rev 2 §6.1 worked example: 1080p is 540dp at density 2) ----
+    // ---- fold (docs/07 §5: up to four libraries all show; more show three plus the fold row) ----
 
     private fun row(label: String, header: String? = null, isCurrent: Boolean = false, divider: Boolean = false) =
         DrawerEntry(label, glyph = {}, isCurrent = isCurrent, header = header, divider = divider) {}
@@ -139,48 +119,35 @@ class NavDrawerHostTest {
     private fun build(libs: List<DrawerEntry>, fit: Int, expanded: Boolean) =
         drawerEntries(top, libs, more, servers, librariesHeader = "Libraries", fit = fit, expanded = expanded, foldRow = foldRow, fewerRow = fewerRow)
 
-    private val fit540 get() = drawerLibraryFit(540, top + more + servers, hasLibraries = true)
+    private val fit = DRAWER_LIBRARY_FIT
 
     @Test
-    fun `three servers and six libraries show three libraries then the fold row at 540dp`() {
-        assertEquals(3, visibleLibraryCount(6, fit540, expanded = false))
-        val labels = build(libraries(6), fit540, expanded = false).map { it.label }
+    fun `five libraries show three then the fold row`() {
+        assertEquals(3, visibleLibraryCount(5, fit, expanded = false))
+        val labels = build(libraries(5), fit, expanded = false).map { it.label }
         assertEquals(listOf("Library 0", "Library 1", "Library 2", "N more libraries", "Discover"), labels.subList(3, 8))
     }
 
     @Test
-    fun `four libraries all fit with no fold row at 540dp`() {
-        assertEquals(4, visibleLibraryCount(4, fit540, expanded = false))
-        assertFalse(build(libraries(4), fit540, expanded = false).any { !it.closes })
+    fun `four libraries all show with no fold row`() {
+        assertEquals(4, visibleLibraryCount(4, fit, expanded = false))
+        assertFalse(build(libraries(4), fit, expanded = false).any { !it.closes })
+    }
+
+    @Test
+    fun `three libraries, the typical Movies TV and Music, all show`() {
+        assertEquals(3, visibleLibraryCount(3, fit, expanded = false))
     }
 
     @Test
     fun `the divider still opens the group after the libraries with no fold row`() {
-        assertTrue(build(libraries(4), fit540, expanded = false).single { it.label == "Discover" }.divider)
-    }
-
-    @Test
-    fun `the fitted list always ends at least 16dp above the bottom edge`() {
-        // docs/07 §5: list top 68 + 11 rows of 26 + 2 labels of 26.5 + divider 13 + fit rows.
-        val bottom = 68f + 11 * 26f + 2 * 26.5f + 13f + fit540 * 26f
-        assertTrue("list ends at $bottom", bottom <= 540f - 16f)
-        assertTrue("one more row would cross the margin", bottom + 26f > 540f - 16f)
+        assertTrue(build(libraries(4), fit, expanded = false).single { it.label == "Discover" }.divider)
     }
 
     @Test
     fun `libraries equal to fit show all with no fold row`() {
         assertEquals(7, visibleLibraryCount(7, 7, expanded = false))
         assertEquals(top.size + 7 + more.size + servers.size, build(libraries(7), fit = 7, expanded = false).size)
-    }
-
-    @Test
-    fun `a screen too short for any row shows no library, only the fold row`() {
-        val fit = drawerLibraryFit(screenHeightDp = 100, otherRowsDp = 11 * DRAWER_ROW_HEIGHT.value, labelCount = 3)
-        assertEquals(0, fit)
-        assertEquals(0, visibleLibraryCount(3, fit, expanded = false))
-        val entries = build(libraries(3), fit, expanded = false)
-        assertEquals("N more libraries", entries[top.size].label)
-        assertEquals("Libraries", entries[top.size].header)
     }
 
     @Test
@@ -233,6 +200,41 @@ class NavDrawerHostTest {
             val labels = build(libraries(8), fit, expanded).map { it.label }.filterNot { it == "N more libraries" || it == "Show fewer" }
             assertEquals(plain.filter { it in labels }, labels)
         }
+    }
+
+    // ---- drawerOpenFocus (docs/07 §5: page row, else Now playing, else the first row; never a server) ----
+
+    private val connected = listOf(row("a@One", header = "Servers", isCurrent = true), row("b@Two"), row("Manage servers"))
+    private val playing = DrawerEntry("Now playing", glyph = {}, isCurrent = false, subline = "Track — Artist") {}
+
+    private fun opens(libs: List<DrawerEntry>, nowPlaying: DrawerEntry?, topRows: List<DrawerEntry> = top): Pair<List<DrawerEntry>, Int> {
+        val t = if (nowPlaying != null) topRows.take(2) + nowPlaying + topRows.drop(2) else topRows
+        val entries = drawerEntries(t, libs, more, connected, "Libraries", fit, expanded = false, foldRow = foldRow, fewerRow = fewerRow)
+        return entries to drawerOpenFocus(entries, connected.size, nowPlaying)
+    }
+
+    @Test
+    fun `on the current library the drawer opens on that library even while music plays`() {
+        val (entries, focus) = opens(libraries(3, currentAt = 2), playing)
+        assertEquals("Library 2", entries[focus].label)
+    }
+
+    @Test
+    fun `on a page with no row of its own while music plays the drawer opens on Now playing, not the connected server`() {
+        val (entries, focus) = opens(libraries(3), playing)
+        assertEquals("Now playing", entries[focus].label)
+    }
+
+    @Test
+    fun `on a page with no row and nothing playing the drawer opens on the first row, not the connected server`() {
+        val (entries, focus) = opens(libraries(3), nowPlaying = null)
+        assertEquals("Home", entries[focus].label)
+    }
+
+    @Test
+    fun `a current library hidden in the fold opens the drawer on the fold row`() {
+        val (entries, focus) = opens(libraries(6, currentAt = 5), playing)
+        assertEquals("N more libraries", entries[focus].label)
     }
 
     // ---- libraryGlyphKey (spec §5.1: the icon follows collectionType, never the name) ----

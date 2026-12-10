@@ -1,9 +1,7 @@
 package tv.jellybeam.ui.nav
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseIn
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -12,7 +10,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,7 +32,6 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,7 +41,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusDirection
@@ -53,10 +48,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -70,20 +63,14 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
-import kotlin.math.floor
 import tv.jellybeam.AppGraph
 import tv.jellybeam.AccentScheme
 import tv.jellybeam.JellybeamTheme
@@ -94,15 +81,20 @@ import tv.jellybeam.nav.Screen
 import tv.jellybeam.nav.screenForView
 import tv.jellybeam.ui.focus.LocalFocusGate
 import tv.jellybeam.ui.focus.LocalFocusSeat
-import tv.jellybeam.ui.focus.ringClearBringIntoViewSpec
 import tv.jellybeam.ui.focus.requestFocusUntilSuccess
 import tv.jellybeam.ui.focus.requestFocusWithRetry
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import tv.jellybeam.ui.common.Glyph
 import tv.jellybeam.ui.common.GlyphIcon
+import tv.jellybeam.ui.common.NOTE_SIZE
 import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.cards.MENU_LABEL_SIZE
+import tv.jellybeam.ui.cards.MENU_ROW_HEIGHT
+import tv.jellybeam.ui.cards.MENU_ROW_PADDING
+import tv.jellybeam.ui.cards.focusFill
+import tv.jellybeam.ui.cards.menuCurrentDot
+import tv.jellybeam.ui.common.groupLabelStyle
 import tv.jellybeam.ui.common.serverHostLabel
 import tv.jellybeam.ui.common.strokePathGlyph
 import tv.jellybeam.ui.library.isFavorites
@@ -113,36 +105,31 @@ import tv.jellybeam.ui.theme.JellybeamHeaderLockup
 import uniffi.jellybeam_core.AccountInfo
 import uniffi.jellybeam_core.ViewSnapshot
 
-internal val DRAWER_WIDTH = 200.dp
-internal val DRAWER_ROW_HEIGHT = 26.dp
+/** docs/07 §5: wide enough for a typical "user@Server Name" row at 15sp beside its icon and dot. */
+internal val DRAWER_WIDTH = 260.dp
 
 /** docs/29 §9 G3: the two-line Now playing row. */
-private val NOW_PLAYING_ROW_HEIGHT = 36.dp
-private val LABEL_HEIGHT = 26.5.dp
-private val DIVIDER_HEIGHT = 13.dp
+private val NOW_PLAYING_ROW_HEIGHT = 52.dp
+/** docs/07 §5: Settings' 12sp section caps, with its 16/4dp spacing scaled to the 36dp rows. */
+private val LABEL_TOP = 13.dp
+private val LABEL_BOTTOM = 3.dp
+private val LABEL_HEIGHT = 28.5.dp
+private val DIVIDER_HEIGHT = 10.5.dp
 private val HEADER_TOP = 14.dp
 private val HEADER_HEIGHT = 42.dp
 
 /** docs/07 §5: the list viewport starts under the fixed header; its 1dp top padding puts the first row at 68dp. */
 private val LIST_VIEWPORT_TOP = 67.dp
 private val LIST_TOP_PADDING = 1.dp
-/** docs/07 §5: the last row always ends at least 16dp above the bottom edge, so underscan never clips it. */
+/** docs/07 §5: the list viewport stops 16dp above the bottom edge, so underscan never clips a focused row. */
 private val LIST_BOTTOM_PADDING = 16.dp
 /** docs/07 §5: the list's left inset; 18dp keeps the bar, dots and icons clear of TV overscan. */
 private val LIST_START = 18.dp
 private val LIST_END = 12.dp
-private val ROW_PADDING = 9.dp
-private val ROW_CORNER = 7.dp
-/** docs/07 §5: the focus bar's glide to the next row; motion, not a jump, so no frame is invented between rows. */
-private const val BAR_SLIDE_MS = 100
-private val CURRENT_DOT = 4.dp
-private val END_DOT = 5.dp
-private val END_DOT_ROOM = 12.dp
-
-/** docs/07 §5: the focus bar's clock ignores the system animator scale, since at 0 the glide would be a jump again. */
-private object FullMotion : MotionDurationScale {
-    override val scaleFactor: Float get() = 1f
-}
+private val ROW_GAP = 10.dp
+private val GLYPH_SIZE = 16.dp
+private val END_DOT = 6.dp
+private val END_DOT_ROOM = END_DOT + ROW_GAP
 
 private val HomeGlyph = strokePathGlyph("M3 11 12 4l9 7v9h-6v-6H9v6H3z")
 private val QuickViewGlyph = strokePathGlyph("M4 5h16v4H4zM4 11h16v4H4zM4 17h10v3H4z")
@@ -189,8 +176,7 @@ internal fun libraryGlyphKey(collectionType: String?): LibraryGlyph = when (coll
  * One drawer row, resolved by the caller ([NavDrawerHost]'s `entries` builder): [onSelect] bakes
  * in navigate-vs-switch-server so the renderer never switches on the target, and [isCurrent]
  * marks a current [Screen] row or the active-account row. [header] is a group label drawn above
- * the row and [divider] a hairline break; [dotAtEnd] draws the right-end dot (the active account, or an update on Settings) in place
- * of the current mark; a row with [closes] false (the library fold rows) keeps the drawer open.
+ * the row and [divider] a hairline break; [dotAtEnd] draws the right-end status dot (an update, on Settings); a row with [closes] false (the library fold rows) keeps the drawer open.
  */
 internal data class DrawerEntry(
     val label: String,
@@ -204,29 +190,27 @@ internal data class DrawerEntry(
     val onSelect: () -> Unit,
 )
 
-private fun drawerRowHeight(entry: DrawerEntry) = if (entry.subline != null) NOW_PLAYING_ROW_HEIGHT else DRAWER_ROW_HEIGHT
+private fun drawerRowHeight(entry: DrawerEntry) = if (entry.subline != null) NOW_PLAYING_ROW_HEIGHT else MENU_ROW_HEIGHT
 
 private fun List<DrawerEntry>.withHeader(header: String) = mapIndexed { i, e -> if (i == 0) e.copy(header = header) else e }
 
 private fun List<DrawerEntry>.withDivider() = mapIndexed { i, e -> if (i == 0) e.copy(divider = true) else e }
 
-/** docs/07 §5: how many library rows fit on a [screenHeightDp] screen beside [otherRowsDp] of other rows, [labelCount] group labels and [dividerCount] dividers. */
-internal fun drawerLibraryFit(screenHeightDp: Int, otherRowsDp: Float, labelCount: Int, dividerCount: Int = 0): Int {
-    val available = screenHeightDp - (LIST_VIEWPORT_TOP + LIST_TOP_PADDING + LIST_BOTTOM_PADDING).value - otherRowsDp -
-        labelCount * LABEL_HEIGHT.value - dividerCount * DIVIDER_HEIGHT.value
-    return floor(available / DRAWER_ROW_HEIGHT.value).toInt().coerceAtLeast(0)
-}
-
-/** [drawerLibraryFit] for the [fixedRows] as built (their heights, headers and dividers), plus the Libraries label when [hasLibraries]. */
-internal fun drawerLibraryFit(screenHeightDp: Int, fixedRows: List<DrawerEntry>, hasLibraries: Boolean): Int = drawerLibraryFit(
-    screenHeightDp,
-    otherRowsDp = fixedRows.fold(0f) { sum, row -> sum + drawerRowHeight(row).value },
-    labelCount = fixedRows.count { it.header != null } + if (hasLibraries) 1 else 0,
-    dividerCount = fixedRows.count { it.divider },
-)
+/** docs/07 §5: up to this many libraries all show; more show one fewer plus the fold row, so Movies, TV and Music always stay in view. */
+internal const val DRAWER_LIBRARY_FIT = 4
 
 /** docs/07 §5: the row to refocus after the list changed under a focused [lastFocused] row; `null` when none was. */
 internal fun refocusIndex(lastFocused: Int, size: Int): Int? = if (lastFocused < 0 || size == 0) null else minOf(lastFocused, size - 1)
+
+/**
+ * docs/07 §5: the row the drawer opens on: the current page's row (the fold row when it hides it), else
+ * [nowPlaying] while it shows, else the first row; the last [serverRows] never take it, so the connected
+ * account's dot cannot pull focus off the page.
+ */
+internal fun drawerOpenFocus(entries: List<DrawerEntry>, serverRows: Int, nowPlaying: DrawerEntry?): Int =
+    entries.take(entries.size - serverRows).indexOfFirst { it.isCurrent }.takeIf { it >= 0 }
+        ?: nowPlaying?.let { entries.indexOf(it) }?.takeIf { it >= 0 }
+        ?: 0
 
 /** docs/07 §5: every library when they fit or the fold is expanded, else `fit - 1` so the fold row takes the last slot. */
 internal fun visibleLibraryCount(libraryCount: Int, fit: Int, expanded: Boolean): Int =
@@ -406,13 +390,17 @@ fun NavDrawerHost(
     }
 
     // docs/07 §5: one list per group, so a library change never rebuilds the server rows and vice versa.
-    val topEntries = remember(libraries, currentScreen, homeLabel, quickViewLabel, nowPlayingLine, onOpenNowPlaying) {
+    // docs/29 §9 G3: only while music holds playback; never current, since Now playing has no drawer.
+    val nowPlayingEntry = remember(nowPlayingLine, onOpenNowPlaying) {
+        nowPlayingLine?.let { DrawerEntry(nowPlayingLabel, LibraryGlyph.MUSIC.glyph, isCurrent = false, subline = it, onSelect = onOpenNowPlaying) }
+    }
+    val topEntries = remember(libraries, currentScreen, homeLabel, quickViewLabel, nowPlayingEntry) {
         buildList {
             add(DrawerEntry(homeLabel, HomeGlyph, matchesCurrentScreen(Screen.Home, currentScreen)) { onNavigate(Screen.Home) })
             // docs/32 §2: the preview's door, directly under Home.
             add(DrawerEntry(quickViewLabel, QuickViewGlyph, matchesCurrentScreen(Screen.QuickView, currentScreen)) { onNavigate(Screen.QuickView) })
-            // docs/29 §9 G3: under QuickView, only while music plays or is paused.
-            if (nowPlayingLine != null) add(DrawerEntry(nowPlayingLabel, LibraryGlyph.MUSIC.glyph, isCurrent = false, subline = nowPlayingLine, onSelect = onOpenNowPlaying))
+            // docs/29 §9 G3: under QuickView.
+            if (nowPlayingEntry != null) add(nowPlayingEntry)
             // docs/07 §5: Favorites, first among the views, stays in the top group.
             libraries.filter { it.isFavorites }.forEach { add(viewEntry(it, FavoritesGlyph)) }
         }
@@ -439,7 +427,7 @@ fun NavDrawerHost(
             accounts.forEachIndexed { index, account ->
                 val active = index.toUInt() == activeAccountIndex
                 add(
-                    DrawerEntry(accountDrawerLabel(account), ServerGlyph, isCurrent = active, dotAtEnd = active) {
+                    DrawerEntry(accountDrawerLabel(account), ServerGlyph, isCurrent = active) {
                         if (shouldSwitchServer(index, activeAccountIndex)) onSwitchServer(index.toUInt())
                     },
                 )
@@ -447,11 +435,7 @@ fun NavDrawerHost(
             add(DrawerEntry(manageServersLabel, ManageGlyph, isCurrent = false, onSelect = onManageServers))
         }.withHeader(serversSectionLabel)
     }
-    // docs/07 §5: the whole window the panel fills; Configuration.screenHeightDp drops the status-bar inset and loses a row.
-    val screenHeightDp = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp().value.toInt() }
-    val fit = remember(topEntries, libraryEntries, moreEntries, serverEntries, screenHeightDp) {
-        drawerLibraryFit(screenHeightDp, topEntries + moreEntries + serverEntries, hasLibraries = libraryEntries.isNotEmpty())
-    }
+    val fit = DRAWER_LIBRARY_FIT
     val folded = libraryEntries.size > fit
     val collapsedCount = visibleLibraryCount(libraryEntries.size, fit, expanded = false)
     val foldLabel = pluralStringResource(R.plurals.drawer_libraries_more, libraryEntries.size - collapsedCount, libraryEntries.size - collapsedCount)
@@ -561,6 +545,7 @@ fun NavDrawerHost(
             isOpen = isOpen,
             foldSlot = if (folded) topEntries.size + collapsedCount else -1,
             foldFocus = foldFocus,
+            openFocus = drawerOpenFocus(entries, serverEntries.size, nowPlayingEntry),
             onSelect = { entry ->
                 // Current rows are no-ops (restore like Back/Right); other rows navigate away; fold rows stay open.
                 if (entry.closes) closeDrawer(navigatingAway = !entry.isCurrent)
@@ -582,6 +567,7 @@ private fun DrawerPanel(
     isOpen: Boolean,
     foldSlot: Int,
     foldFocus: FocusRequester,
+    openFocus: Int,
     onSelect: (DrawerEntry) -> Unit,
 ) {
     val open = animateFloatAsState(
@@ -598,19 +584,13 @@ private fun DrawerPanel(
     val entryFocusRequesters = remember(entries) { entries.map { FocusRequester() } }
     fun requesterAt(index: Int) = if (index == foldSlot) foldFocus else entryFocusRequesters[index]
 
-    // Initial-focus target only, not what drives each row's dot. Two entries can be `isCurrent`
-    // at once (the on-screen row and the active-account row are independent), so `indexOfFirst`
-    // deliberately lands on the nav entry first: the drawer opens from an on-screen section.
-    val currentIndex = remember(entries) { entries.indexOfFirst { it.isCurrent } }
-
     var lastFocused by remember { mutableIntStateOf(-1) }
     var panelHasFocus by remember { mutableStateOf(false) }
     // docs/15 §4: under the layer's gate, so a drawer opened from a page holding no focus still lands a row;
     // each retry reads the newest rows, since a track change can rebuild every requester mid-wait.
     val focusGate = LocalFocusGate.current
     val focusCurrent by rememberUpdatedState {
-        val target = currentIndex.takeIf { it >= 0 } ?: 0
-        target < entries.size && requesterAt(target).requestFocus()
+        openFocus < entries.size && requesterAt(openFocus).requestFocus()
     }
     LaunchedEffect(isOpen) {
         if (isOpen) requestFocusUntilSuccess(focusGate) { focusCurrent() } else lastFocused = -1
@@ -668,92 +648,45 @@ private fun DrawerPanel(
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = drawerContentAlpha(open.value) }) {
             // docs/07 §5: the lockup composes only while the panel shows, so the closed spine costs no image.
             if (isOpen || animating) {
-                // docs/07 §5: the lockup is centred in the 14..56dp header band, so the logo's centre sits at 35dp.
-                Box(Modifier.padding(top = HEADER_TOP, start = LIST_START + 6.dp).height(HEADER_HEIGHT), contentAlignment = Alignment.CenterStart) {
-                    JellybeamHeaderLockup(mascotHeight = 31.dp, wordmarkSize = 19.sp)
+                // docs/07 §5: the screens' own lockup, centred in the 14..56dp header band, so the logo's centre sits at 35dp.
+                Box(Modifier.padding(top = HEADER_TOP, start = LIST_START + MENU_ROW_PADDING).height(HEADER_HEIGHT), contentAlignment = Alignment.CenterStart) {
+                    JellybeamHeaderLockup()
                 }
             }
-            // docs/07 §5: the list scrolls a row ahead and keeps the focused row out of the title-safe strip.
-            val marginPx = with(LocalDensity.current) { (LIST_BOTTOM_PADDING + DRAWER_ROW_HEIGHT).toPx() }
-            val plainSpec = remember(marginPx) { ringClearBringIntoViewSpec(marginPx) }
             val scroll = rememberScrollState()
-            val accent = LocalAccent.current
-            val bar = remember { DrawerBar() }
-            // Each row's (top, bottom) in list content coordinates, written on placement.
-            val rowSpans = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
-            val target = rowSpans[lastFocused]?.takeIf { panelHasFocus }
-            // docs/07 §5: the bar glides from row to row; it appears in place and snaps when the rows themselves move.
-            LaunchedEffect(lastFocused, target) {
-                if (target == null) {
-                    bar.shown = false
-                    return@LaunchedEffect
-                }
-                val (top, bottom) = target
-                val slide = bar.shown && bar.index != lastFocused
-                bar.index = lastFocused
-                bar.shown = true
-                if (slide) {
-                    withContext(FullMotion) {
-                        launch { bar.bottom.animateTo(bottom, tween(BAR_SLIDE_MS, easing = FastOutSlowInEasing)) }
-                        bar.top.animateTo(top, tween(BAR_SLIDE_MS, easing = FastOutSlowInEasing))
+            // docs/07 §5: Compose's default bring-into-view, as on Settings: focus moving down scrolls the list, which stops at its end.
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = LIST_VIEWPORT_TOP, bottom = LIST_BOTTOM_PADDING)
+                    .drawWithContent {
+                        drawContent()
+                        if (scroll.value > 0) drawRect(JellybeamTheme.Hairline, size = Size(size.width, MenuSpine.HAIRLINE.toPx().coerceAtLeast(1f)))
                     }
-                } else {
-                    bar.top.snapTo(top)
-                    bar.bottom.snapTo(bottom)
-                }
-            }
-            CompositionLocalProvider(LocalBringIntoViewSpec provides plainSpec) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(top = LIST_VIEWPORT_TOP)
-                        .drawWithContent {
-                            drawContent()
-                            if (scroll.value > 0) drawRect(JellybeamTheme.Hairline, size = Size(size.width, MenuSpine.HAIRLINE.toPx().coerceAtLeast(1f)))
-                        }
-                        .onFocusChanged { panelHasFocus = it.hasFocus }
-                        .verticalScroll(scroll)
-                        .padding(start = LIST_START, end = LIST_END, top = LIST_TOP_PADDING, bottom = LIST_BOTTOM_PADDING)
-                        .drawBehind {
-                            if (bar.shown) {
-                                val top = bar.top.value
-                                drawRoundRect(
-                                    color = accent.accent,
-                                    topLeft = Offset(0f, top),
-                                    size = Size(size.width, bar.bottom.value - top),
-                                    cornerRadius = CornerRadius(ROW_CORNER.toPx()),
-                                )
-                            }
-                        },
-                ) {
-                    // docs/07 §5: rows compose only while the panel shows, so a closed spine on every layer costs nothing.
-                    // Positional rows: a fold toggle keeps the focused slot's node, so focus stays on it.
-                    if (isOpen || animating) entries.forEachIndexed { index, entry ->
-                        entry.header?.let { DrawerSectionLabel(it) }
-                        if (entry.divider) DrawerDivider()
-                        DrawerRow(
-                            entry = entry,
-                            enabled = isOpen,
-                            bar = bar,
-                            rowTop = { rowSpans[index]?.first ?: 0f },
-                            modifier = Modifier
-                                .focusRequester(requesterAt(index))
-                                .onFocusChanged { if (it.isFocused) lastFocused = index }
-                                .onPlaced {
-                                    val top = it.positionInParent().y
-                                    val span = top to top + it.size.height
-                                    if (rowSpans[index] != span) rowSpans[index] = span
-                                },
-                            onClick = { onSelect(entry) },
-                        )
-                    }
+                    .onFocusChanged { panelHasFocus = it.hasFocus }
+                    .verticalScroll(scroll)
+                    .padding(start = LIST_START, end = LIST_END, top = LIST_TOP_PADDING),
+            ) {
+                // docs/07 §5: rows compose only while the panel shows, so a closed spine on every layer costs nothing.
+                // Positional rows: a fold toggle keeps the focused slot's node, so focus stays on it.
+                if (isOpen || animating) entries.forEachIndexed { index, entry ->
+                    entry.header?.let { DrawerSectionLabel(it) }
+                    if (entry.divider) DrawerDivider()
+                    DrawerRow(
+                        entry = entry,
+                        enabled = isOpen,
+                        modifier = Modifier
+                            .focusRequester(requesterAt(index))
+                            .onFocusChanged { if (it.isFocused) lastFocused = index },
+                        onClick = { onSelect(entry) },
+                    )
                 }
             }
         }
     }
 }
 
-/** A drawer group label (docs/07 §5): Grigio caps, 26.5dp tall with the text on its bottom edge; not focusable. */
+/** A drawer group label (docs/07 §5): Settings' section caps, [LABEL_HEIGHT] tall with the text on its bottom edge; not focusable. */
 @Composable
 private fun DrawerSectionLabel(text: String) {
     BasicText(
@@ -762,33 +695,18 @@ private fun DrawerSectionLabel(text: String) {
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .height(LABEL_HEIGHT)
-            .padding(start = 9.dp, top = 12.dp, bottom = 4.dp)
+            .padding(start = MENU_ROW_PADDING, top = LABEL_TOP, bottom = LABEL_BOTTOM)
             .wrapContentHeight(Alignment.Bottom, unbounded = true),
-        style = archivo(JellybeamTheme.Grigio, 10.sp, FontWeight.SemiBold, letterSpacing = 0.14.em),
+        style = groupLabelStyle(),
     )
 }
 
-/** docs/07 §5: the hairline that opens the group after the libraries; 1px, inset 9dp, 6dp clear above and below. */
+/** docs/07 §5: the hairline that opens the group after the libraries; 1px, inset to the row padding, 6dp clear above and below. */
 @Composable
 private fun DrawerDivider() {
-    Canvas(Modifier.fillMaxWidth().height(DIVIDER_HEIGHT).padding(horizontal = 9.dp)) {
+    Canvas(Modifier.fillMaxWidth().height(DIVIDER_HEIGHT).padding(horizontal = MENU_ROW_PADDING)) {
         drawRect(JellybeamTheme.Hairline, topLeft = Offset(0f, center.y), size = Size(size.width, MenuSpine.HAIRLINE.toPx().coerceAtLeast(1f)))
     }
-}
-
-/** The drawer's one focus bar (docs/07 §5), in list content coordinates; rows read it at draw time only. */
-private class DrawerBar {
-    val top = Animatable(0f)
-    val bottom = Animatable(0f)
-    var shown by mutableStateOf(false)
-    var index by mutableIntStateOf(-1)
-}
-
-/** docs/07 §5: the band of a row the focus bar covers, in row coordinates; (0, 0) when it misses. */
-internal fun barSpanInRow(rowTop: Float, rowHeight: Float, barTop: Float, barBottom: Float): Pair<Float, Float> {
-    val from = (barTop - rowTop).coerceIn(0f, rowHeight)
-    val to = (barBottom - rowTop).coerceIn(0f, rowHeight)
-    return if (to > from) from to to else 0f to 0f
 }
 
 /**
@@ -799,47 +717,33 @@ internal fun barSpanInRow(rowTop: Float, rowHeight: Float, barTop: Float, barBot
 private fun DrawerRow(
     entry: DrawerEntry,
     enabled: Boolean,
-    bar: DrawerBar,
-    rowTop: () -> Float,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    // docs/07 §5: focus read synchronously, so the old row clears and the new one fills in the same frame.
     var focused by remember { mutableStateOf(false) }
     // docs/07 §5: measured while unfocused (the marquee lays out unbounded), so only a cut-off label ever scrolls.
     var labelOverflows by remember(entry.label) { mutableStateOf(false) }
     val accent = LocalAccent.current
-    val marked = entry.isCurrent && !entry.dotAtEnd
+    val marked = entry.isCurrent
     val rest = when {
         !entry.closes -> JellybeamTheme.Grigio
         marked -> JellybeamTheme.Panna
         else -> JellybeamTheme.Panna2
     }
-    val marquee = focused && labelOverflows
-    fun span(height: Float) = if (bar.shown) barSpanInRow(rowTop(), height, bar.top.value, bar.bottom.value) else 0f to 0f
-
+    val paint = drawerRowPaint(focused, rest, accent)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(drawerRowHeight(entry))
             .onFocusChanged { focused = it.isFocused }
+            .focusFill(focused, accent.accent)
             .clickable(interactionSource = null, indication = null, enabled = enabled, onClick = onClick),
     ) {
-        // docs/07 §5: the row drawn twice, rest ink outside the bar and on-accent ink inside it, so text stays crisp as the bar glides.
         DrawerRowContent(
-            entry, drawerRowPaint(focused = false, rest, accent), currentDot = if (marked) accent.accentInk else null, marked, marquee,
+            entry, paint, currentDot = if (marked) paint.endDot else null, marked, marquee = focused && labelOverflows,
             onOverflow = { if (!focused) labelOverflows = it },
-            modifier = Modifier.drawWithContent {
-                val (from, to) = span(size.height)
-                clipRect(top = from, bottom = to, clipOp = ClipOp.Difference) { this@drawWithContent.drawContent() }
-            },
-        )
-        DrawerRowContent(
-            entry, drawerRowPaint(focused = true, rest, accent), currentDot = null, marked, marquee,
-            onOverflow = {},
-            modifier = Modifier.drawWithContent {
-                val (from, to) = span(size.height)
-                if (to > from) clipRect(top = from, bottom = to) { this@drawWithContent.drawContent() }
-            },
+            modifier = Modifier,
         )
     }
 }
@@ -858,18 +762,18 @@ private fun DrawerRowContent(
     Row(
         modifier = modifier
             .fillMaxSize()
+            .menuCurrentDot(currentDot)
             .drawBehind {
-                if (currentDot != null) drawCircle(currentDot, CURRENT_DOT.toPx() / 2f, Offset(CURRENT_DOT.toPx() / 2f, center.y))
                 if (entry.dotAtEnd) {
                     val r = END_DOT.toPx() / 2f
-                    drawCircle(paint.endDot, r, Offset(size.width - ROW_PADDING.toPx() - r, center.y))
+                    drawCircle(paint.endDot, r, Offset(size.width - MENU_ROW_PADDING.toPx() - r, center.y))
                 }
             }
-            .padding(horizontal = ROW_PADDING),
+            .padding(horizontal = MENU_ROW_PADDING),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        horizontalArrangement = Arrangement.spacedBy(ROW_GAP),
     ) {
-        GlyphIcon(entry.glyph, paint.ink, 13.dp)
+        GlyphIcon(entry.glyph, paint.ink, GLYPH_SIZE)
         Column(modifier = Modifier.weight(1f).padding(end = if (entry.dotAtEnd) END_DOT_ROOM else 0.dp)) {
             BasicText(
                 text = entry.label,
@@ -878,24 +782,24 @@ private fun DrawerRowContent(
                 modifier = if (marquee) Modifier.basicMarquee(iterations = 1) else Modifier,
                 onTextLayout = { onOverflow(it.hasVisualOverflow) },
                 // docs/07 §5: tracking 0, not the house -0.01em, which squeezed the drawer's words.
-                style = archivo(paint.ink, 13.sp, if (marked) FontWeight.Bold else FontWeight.Medium, letterSpacing = 0.sp),
+                style = archivo(paint.ink, MENU_LABEL_SIZE, if (marked) FontWeight.Bold else FontWeight.Medium, letterSpacing = 0.sp),
             )
             if (entry.subline != null) {
                 BasicText(
                     text = entry.subline,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    style = archivo(paint.subInk, 11.sp, FontWeight.Normal, letterSpacing = 0.sp),
+                    style = archivo(paint.subInk, NOTE_SIZE, FontWeight.Normal, letterSpacing = 0.sp),
                 )
             }
         }
     }
 }
 
-/** A drawer row's inks on the panel or on the focus bar (docs/07 §5). */
+/** A drawer row's inks on the panel or on the focus fill (docs/07 §5). */
 internal data class DrawerRowPaint(val ink: Color, val subInk: Color, val endDot: Color)
 
-/** docs/07 §5: [rest] ink on the panel, on-accent inks on the bar. */
+/** docs/07 §5: [rest] ink on the panel, on-accent inks on the fill. */
 internal fun drawerRowPaint(focused: Boolean, rest: Color, accent: AccentScheme): DrawerRowPaint =
     if (focused) DrawerRowPaint(accent.onAccent, accent.onAccentMuted, accent.onAccent)
     else DrawerRowPaint(rest, PannaB3, accent.accentInk)

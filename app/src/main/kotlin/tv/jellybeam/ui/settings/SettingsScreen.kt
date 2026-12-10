@@ -49,6 +49,7 @@ import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.R
 import tv.jellybeam.ui.focus.FocusRestorer
+import tv.jellybeam.ui.home.common.DrawerFocusRestore
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.rememberFocusMemory
@@ -159,6 +160,8 @@ fun SettingsScreen(
         fallback = { railFocusRequesters.getValue(activeSection).asFocusTarget() },
         tag = "settings",
     )
+    // docs/15 §5: closing the drawer without navigating puts focus back on the row the viewer left, as Home does.
+    DrawerFocusRestore(memory, tag = "settings-drawer", onOpened = {}, fallback = { railFocusRequesters.getValue(activeSection).asFocusTarget() })
 
     Box(modifier = Modifier.fillMaxSize().background(JellybeamTheme.Notte)) {
         // Blank Notte background only, matching MainActivity's between-screens convention -- state
@@ -253,7 +256,6 @@ fun SettingsScreen(
                             .background(JellybeamTheme.Surface, RoundedCornerShape(12.dp))
                             .verticalScroll(rememberScrollState())
                             .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(ROW_GAP),
                     ) {
                         sections.forEach { section ->
                             SettingsRailRow(

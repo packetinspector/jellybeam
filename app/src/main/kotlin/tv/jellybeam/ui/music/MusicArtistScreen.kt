@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,6 +43,7 @@ import tv.jellybeam.i18n.rememberUiStrings
 import tv.jellybeam.player.music.MusicSource
 import tv.jellybeam.ui.cards.ArtSource
 import tv.jellybeam.ui.cards.CardArtImage
+import tv.jellybeam.ui.cards.FOCUS_RING_EXTENT
 import tv.jellybeam.ui.common.ActiveWhileTop
 import tv.jellybeam.ui.common.archivo
 import tv.jellybeam.ui.common.monoStyle
@@ -61,6 +64,10 @@ private val NAME_WIDTH = 410.dp
 private val WIDE_NAME_WIDTH = 820.dp
 private val RIGHT_COLUMN_START = 490.dp
 private val RIGHT_COLUMN_WIDTH = 438.dp
+private val PAGE_TOP = 40.dp
+private val SHELF_GAP = 28.dp
+private val BACKDROP_HEIGHT = 236.dp
+private val BACKDROP_GAP = 16.dp
 
 /**
  * docs/29 §9 B (B1–B3): an artist is a name, a few numbers and the albums. Focus opens on Play all;
@@ -95,8 +102,9 @@ internal fun MusicArtistScreen(
             MusicLoad.Ready -> if (artist != null) FadeInBlock {
                 val performerOnly = state.albums.isEmpty() && state.songs.isNotEmpty()
                 val backdrop = state.card?.backdropTag?.let { ArtSource.Own(artistId, it, ImageKind.BACKDROP) }
-                Box(Modifier.fillMaxSize()) {
-                    // docs/29 §9 B3: the 16:9 backdrop is a hard-edged panel in the top-right corner (840×472 px), clear of the action row.
+                val rightColumn = state.mostPlayed.isNotEmpty() && !performerOnly
+                // docs/29 §9 B1/B3: one scrolling page, backdrop included, so the TV's pivot scroll moves everything together.
+                Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                     if (backdrop != null) {
                         CardArtImage(
                             source = backdrop,
@@ -104,63 +112,71 @@ internal fun MusicArtistScreen(
                             itemName = artist.name,
                             contentAlpha = 1f,
                             aspect = 16f / 9f,
-                            modifier = Modifier.align(Alignment.TopEnd).size(420.dp, 236.dp),
+                            modifier = Modifier.align(Alignment.TopEnd).size(420.dp, BACKDROP_HEIGHT),
                         )
                     }
-                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = MUSIC_PAGE_START, top = 40.dp, bottom = 24.dp)) {
-                        if (artist.primaryTag != null) {
-                            SquareArt(artistArt(artist), squareUrl, artist.name, Modifier.size(100.dp).clip(CircleShape))
-                            Spacer(Modifier.height(18.dp))
-                        } else {
+                    Column(Modifier.padding(start = MUSIC_PAGE_START, top = PAGE_TOP, bottom = 24.dp)) {
+                        // docs/29 §9 B3: under a backdrop the header holds the lower block clear of the panel's bottom edge.
+                        Column(Modifier.heightIn(min = if (backdrop != null) BACKDROP_HEIGHT + BACKDROP_GAP - PAGE_TOP - SHELF_GAP else 0.dp)) {
+                            if (artist.primaryTag != null) {
+                                SquareArt(artistArt(artist), squareUrl, artist.name, Modifier.size(100.dp).clip(CircleShape))
+                                Spacer(Modifier.height(18.dp))
+                            } else {
+                                Spacer(Modifier.height(8.dp))
+                            }
+                            MonoLine(stringResource(R.string.music_eyebrow_artist), LocalAccent.current.accentInk)
                             Spacer(Modifier.height(8.dp))
+                            PageTitle(artist.name, 34, Modifier.width(if (performerOnly || (state.mostPlayed.isEmpty() && backdrop == null)) WIDE_NAME_WIDTH else NAME_WIDTH))
+                            Spacer(Modifier.height(8.dp))
+                            BasicText(artistHeaderLine(artist, strings), maxLines = 1, style = monoStyle(JellybeamTheme.Panna2, 11))
+                            Spacer(Modifier.height(20.dp))
+                            MusicActionRow(
+                                PageActions(
+                                    playLabel = stringResource(R.string.music_play_all),
+                                    isFavorite = state.isFavorite,
+                                    onPlay = { nav.play(MusicSource.Artist(artistId), 0) },
+                                    onShuffle = { nav.shuffle(MusicSource.Artist(artistId)) },
+                                    onInstantMix = { nav.instantMix(MixSeedFfi.Artist(artistId)) },
+                                    onFavorite = viewModel::toggleFavorite,
+                                    onMore = { state.card?.let { menuModel.open(MusicMenuTarget(it, MusicMenuKind.Artist), KEY_PAGE_MORE) } },
+                                    mix = mix,
+                                    buildingLine = true,
+                                ),
+                                playModifier = Modifier.focusRequester(playRequester),
+                                moreModifier = Modifier.focusKey(memory, KEY_PAGE_MORE),
+                            )
                         }
-                        MonoLine(stringResource(R.string.music_eyebrow_artist), LocalAccent.current.accentInk)
-                        Spacer(Modifier.height(8.dp))
-                        PageTitle(artist.name, 34, Modifier.width(if (performerOnly || (state.mostPlayed.isEmpty() && backdrop == null)) WIDE_NAME_WIDTH else NAME_WIDTH))
-                        Spacer(Modifier.height(8.dp))
-                        BasicText(artistHeaderLine(artist, strings), maxLines = 1, style = monoStyle(JellybeamTheme.Panna2, 11))
-                        Spacer(Modifier.height(20.dp))
-                        MusicActionRow(
-                            PageActions(
-                                playLabel = stringResource(R.string.music_play_all),
-                                isFavorite = state.isFavorite,
-                                onPlay = { nav.play(MusicSource.Artist(artistId), 0) },
-                                onShuffle = { nav.shuffle(MusicSource.Artist(artistId)) },
-                                onInstantMix = { nav.instantMix(MixSeedFfi.Artist(artistId)) },
-                                onFavorite = viewModel::toggleFavorite,
-                                onMore = { state.card?.let { menuModel.open(MusicMenuTarget(it, MusicMenuKind.Artist), KEY_PAGE_MORE) } },
-                                mix = mix,
-                                buildingLine = true,
-                            ),
-                            playModifier = Modifier.focusRequester(playRequester),
-                            moreModifier = Modifier.focusKey(memory, KEY_PAGE_MORE),
-                        )
-                        Spacer(Modifier.height(28.dp))
+                        Spacer(Modifier.height(SHELF_GAP))
                         if (performerOnly) {
                             Row(horizontalArrangement = Arrangement.spacedBy(70.dp)) {
                                 ArtistSongs(state.songs, artistId, memory, playing, thumbUrl, strings, nav, openSong, viewModel::loadMoreSongs, Modifier.width(550.dp))
                                 if (state.appearsOn.isNotEmpty()) Shelf(stringResource(R.string.music_appears_on), state.appearsOn, memory, squareUrl, strings, nav, byYear = false)
                             }
                         } else {
-                            if (state.albums.isNotEmpty()) Shelf(stringResource(R.string.music_tab_albums), state.albums, memory, squareUrl, strings, nav, byYear = true)
-                            if (state.appearsOn.isNotEmpty()) {
-                                Spacer(Modifier.height(24.dp))
-                                Shelf(stringResource(R.string.music_appears_on), state.appearsOn, memory, squareUrl, strings, nav, byYear = false)
+                            // docs/29 §9 B1: Most played starts level with the first shelf, right of it, below the action row.
+                            Row {
+                                Column(if (rightColumn) Modifier.width(RIGHT_COLUMN_START - MUSIC_PAGE_START) else Modifier) {
+                                    if (state.albums.isNotEmpty()) Shelf(stringResource(R.string.music_tab_albums), state.albums, memory, squareUrl, strings, nav, byYear = true)
+                                    if (state.appearsOn.isNotEmpty()) {
+                                        if (state.albums.isNotEmpty()) Spacer(Modifier.height(24.dp))
+                                        Shelf(stringResource(R.string.music_appears_on), state.appearsOn, memory, squareUrl, strings, nav, byYear = false)
+                                    }
+                                }
+                                if (rightColumn) {
+                                    MostPlayed(
+                                        songs = state.mostPlayed,
+                                        artistId = artistId,
+                                        memory = memory,
+                                        playing = playing,
+                                        thumbUrl = thumbUrl,
+                                        strings = strings,
+                                        nav = nav,
+                                        onMore = openSong,
+                                        modifier = Modifier.width(RIGHT_COLUMN_WIDTH),
+                                    )
+                                }
                             }
                         }
-                    }
-                    if (state.mostPlayed.isNotEmpty() && !performerOnly) {
-                        MostPlayed(
-                            songs = state.mostPlayed,
-                            artistId = artistId,
-                            memory = memory,
-                            playing = playing,
-                            thumbUrl = thumbUrl,
-                            strings = strings,
-                            nav = nav,
-                            onMore = openSong,
-                            modifier = Modifier.padding(start = RIGHT_COLUMN_START, top = if (backdrop != null) 290.dp else 56.dp).width(RIGHT_COLUMN_WIDTH),
-                        )
                     }
                 }
             }
@@ -191,7 +207,7 @@ private fun MostPlayed(
     modifier: Modifier,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(1.dp)) {
-        MonoLine(stringResource(R.string.music_most_played), JellybeamTheme.Grigio, 10, Modifier.padding(start = 10.dp, bottom = 8.dp))
+        MonoLine(stringResource(R.string.music_most_played), JellybeamTheme.Grigio, 10, Modifier.padding(start = TRACK_NUMBER_INSET, bottom = 8.dp))
         songs.forEachIndexed { index, card ->
             TrackRow(
                 data = TrackRowData(
@@ -230,7 +246,7 @@ private fun ArtistSongs(
 ) {
     val columns = songColumns(SongSource.Artist(artistId, GridSort(GridSortField.YEAR, descending = false)))
     Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        MonoLine(stringResource(R.string.music_tab_songs), JellybeamTheme.Grigio, 10, Modifier.padding(start = 10.dp, bottom = 8.dp))
+        MonoLine(stringResource(R.string.music_tab_songs), JellybeamTheme.Grigio, 10, Modifier.padding(start = TRACK_NUMBER_INSET, bottom = 8.dp))
         songs.forEachIndexed { index, card ->
             TrackRow(
                 data = songRowData(card, columns, strings, System.currentTimeMillis(), deviceZone(), number = (index + 1).toString()),
@@ -257,8 +273,14 @@ private fun Shelf(title: String, albums: List<Card>, memory: FocusMemory, imageU
             BasicText(title, style = archivo(JellybeamTheme.Panna, 20.sp, FontWeight.SemiBold))
             BasicText(albums.size.toString(), style = archivo(JellybeamTheme.Grigio, 13.sp, FontWeight.Normal))
         }
-        Spacer(Modifier.height(14.dp))
-        LazyRow(contentPadding = PaddingValues(end = MUSIC_PAGE_START), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Spacer(Modifier.height(14.dp - FOCUS_RING_EXTENT))
+        // docs/15 §0.3: the row clips on its own axis and the ring draws FOCUS_RING_EXTENT outside the art; room for it
+        // inside the clip, offset back out so the first card still sits on the page margin (the season chips' pattern).
+        LazyRow(
+            modifier = Modifier.offset(x = -FOCUS_RING_EXTENT),
+            contentPadding = PaddingValues(start = FOCUS_RING_EXTENT, top = FOCUS_RING_EXTENT, end = MUSIC_PAGE_START),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
             items(albums, key = { it.id }, contentType = { "album" }) { card ->
                 SquareCard(
                     title = card.name,

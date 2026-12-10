@@ -55,7 +55,15 @@ import tv.jellybeam.AccentScheme
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
 import tv.jellybeam.i18n.uppercaseUi
+import tv.jellybeam.ui.cards.MENU_LABEL_SIZE
+import tv.jellybeam.ui.cards.MENU_ROW_HEIGHT
+import tv.jellybeam.ui.cards.MENU_ROW_PADDING
+import tv.jellybeam.ui.cards.focusFill
+import tv.jellybeam.ui.cards.menuCurrentDot
 import tv.jellybeam.ui.cards.focusRing
+import tv.jellybeam.ui.common.NOTE_SIZE
+import tv.jellybeam.ui.common.ROW_LABEL_SIZE
+import tv.jellybeam.ui.common.groupLabelStyle
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.bringZoneIntoView
@@ -151,8 +159,7 @@ internal val LocalSettingsSelectedChip = compositionLocalOf<SettingsSelectedChip
 internal fun combineChipKey(rowKey: String?, chipKey: String): String =
     if (rowKey != null) "$rowKey/$chipKey" else chipKey
 
-// docs/07 §4/§6: SURFACE_RAISED fill, no scale, [focusRing] on focus. ROW_HEIGHT matches
-// NavDrawerHost's ENTRY_HEIGHT so one-line rows share one rhythm.
+// docs/07 §4/§6: SURFACE_RAISED fill, no scale, [focusRing] on focus.
 internal val ROW_HEIGHT = 52.dp
 internal val ROW_GAP = 4.dp
 private val ROW_CORNER = 8.dp
@@ -206,13 +213,12 @@ internal fun RowCard(
     )
 }
 
-// 16sp: matches NavDrawerHost's row-label size, and every other row label on this screen.
 @Composable
 internal fun rowLabelStyle() = TextStyle(
     fontFamily = JellybeamTheme.Archivo,
     fontWeight = FontWeight.Medium,
     color = JellybeamTheme.Panna,
-    fontSize = 16.sp,
+    fontSize = ROW_LABEL_SIZE,
 )
 
 /** Group label -- same small-caps treatment as Home's hero eyebrow: uppercase + tight tracking, at
@@ -223,13 +229,7 @@ internal fun SectionHeader(text: String, modifier: Modifier = Modifier.padding(t
     BasicText(
         text = text.uppercaseUi(),
         modifier = modifier,
-        style = TextStyle(
-            fontFamily = JellybeamTheme.Archivo,
-            fontWeight = FontWeight.SemiBold,
-            color = JellybeamTheme.Grigio,
-            fontSize = 12.sp,
-            letterSpacing = 1.sp,
-        ),
+        style = groupLabelStyle(),
     )
 }
 
@@ -591,20 +591,15 @@ internal fun SettingsNoteRow(text: String) {
     BasicText(
         text = text,
         modifier = Modifier.padding(top = 4.dp),
-        style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Grigio, fontSize = 13.sp),
+        style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Grigio, fontSize = NOTE_SIZE),
     )
 }
 
 // -- Section rail (190dp sidebar) ---------------------------------------------
 
 internal val RAIL_WIDTH = 190.dp
-// 44dp: eight rail rows must fit the 1080p/320dpi frame (540dp tall); 52dp overflowed once
-// Troubleshooting made eight and Compose squeezed the last rows.
-private val RAIL_ROW_HEIGHT = 44.dp
-
 /**
- * One rail entry, same SURFACE_RAISED-on-focus + [focusRing] + accent dot recipe as
- * [tv.jellybeam.ui.nav.NavDrawerHost]'s `DrawerRow`. Section switching is driven by the
+ * One rail entry, the nav drawer's menu row (docs/07 §5: [MENU_ROW_HEIGHT], [focusFill], [menuCurrentDot]) without an icon. Section switching is driven by the
  * `Modifier.onFocusChanged` [SettingsScreen] attaches to this row (focus-follows-pane, the
  * standard TV-settings pattern) -- [onSelect] is just an idempotent fallback, since Select always
  * lands after the row is already focused.
@@ -618,38 +613,40 @@ internal fun SettingsRailRow(
     /** The Appearance row's dot follows the focused swatch (docs/09); every other row passes `null`. */
     dotAccent: AccentScheme? = null,
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isFocused by interactionSource.collectIsFocusedAsState()
+    // docs/07 §5: focus read synchronously, so the old row clears and the new one fills in the same frame.
+    var isFocused by remember { mutableStateOf(false) }
     val accent = LocalAccent.current
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(RAIL_ROW_HEIGHT)
-            .background(if (isFocused) JellybeamTheme.SurfaceRaised else Color.Transparent, RoundedCornerShape(ROW_CORNER))
-            .focusRing(isFocused, cornerRadius = ROW_CORNER, color = accent.accentInk)
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onSelect)
-            .padding(horizontal = 16.dp),
+            .height(MENU_ROW_HEIGHT)
+            .onFocusChanged { isFocused = it.isFocused }
+            .focusFill(isFocused, accent.accent)
+            .menuCurrentDot(
+                when {
+                    !isActive -> null
+                    isFocused -> accent.onAccent
+                    else -> (dotAccent ?: accent).accentInk
+                },
+            )
+            .clickable(interactionSource = null, indication = null, onClick = onSelect)
+            .padding(horizontal = MENU_ROW_PADDING),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .background(
-                    if (isActive) (dotAccent ?: accent).accentInk else Color.Transparent,
-                    CircleShape,
-                ),
-        )
         BasicText(
             text = label,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             style = TextStyle(
                 fontFamily = JellybeamTheme.Archivo,
-                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (isFocused) JellybeamTheme.Panna else JellybeamTheme.Panna2,
-                fontSize = 16.sp,
+                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                color = when {
+                    isFocused -> accent.onAccent
+                    isActive -> JellybeamTheme.Panna
+                    else -> JellybeamTheme.Panna2
+                },
+                fontSize = MENU_LABEL_SIZE,
             ),
         )
     }

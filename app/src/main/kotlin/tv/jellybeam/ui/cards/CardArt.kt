@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -247,6 +248,25 @@ fun ArtBox(
                 },
         )
     }
+}
+
+/** docs/07 §5: the list-row focus (nav drawer and Settings rail): a [color] fill behind the row, no ring and no motion. */
+fun Modifier.focusFill(isFocused: Boolean, color: Color, cornerRadius: Dp = FILL_CORNER): Modifier = drawBehind {
+    if (isFocused) drawRoundRect(color, cornerRadius = CornerRadius(cornerRadius.toPx()))
+}
+
+/** The shared corner of a [focusFill] row: Settings' row corner. */
+val FILL_CORNER = 8.dp
+
+/** docs/07 §5: the menu row shared by the nav drawer and the Settings rail: 36dp tall, 15sp label, 16dp side padding. */
+val MENU_ROW_HEIGHT = 36.dp
+val MENU_LABEL_SIZE = 15.sp
+val MENU_ROW_PADDING = 16.dp
+private val MENU_CURRENT_DOT = 6.dp
+
+/** docs/07 §5: a menu row's current mark, a 6dp [color] dot centred in its leading padding; none when [color] is null. */
+fun Modifier.menuCurrentDot(color: Color?): Modifier = drawBehind {
+    if (color != null) drawCircle(color, MENU_CURRENT_DOT.toPx() / 2f, Offset(MENU_ROW_PADDING.toPx() / 2f, center.y))
 }
 
 /**

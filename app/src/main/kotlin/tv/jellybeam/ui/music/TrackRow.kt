@@ -120,6 +120,12 @@ private fun rememberHoldForMore(onClick: () -> Unit, onMore: (() -> Unit)?): Mod
 /** docs/29 §9 A3/D1: the PLAYS column, wide enough for "12,408". */
 internal val PLAYS_WIDTH = 44.dp
 
+private val ROW_START = 10.dp
+private val GUTTER_WIDTH = 20.dp
+
+/** docs/29 §8.1: where a row's number column starts, so a list's label lines up with it. */
+internal val TRACK_NUMBER_INSET = ROW_START + GUTTER_WIDTH
+
 /**
  * docs/29 §8.1: a pill row that fills with accent on focus, every glyph turning onAccent. A one-line
  * row whose title or artist is cut grows to 62 dp with two lines while focused; two-line rows never grow.
@@ -158,10 +164,10 @@ internal fun TrackRow(
             .background(if (focused) accent.accent else Color.Transparent, PILL)
             .then(hold)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(start = 10.dp, end = 18.dp),
+            .padding(start = ROW_START, end = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(20.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.width(GUTTER_WIDTH), contentAlignment = Alignment.Center) {
             if (moving) {
                 Canvas(Modifier.size(12.dp)) { MoveGlyph(if (focused) accent.onAccent else accent.accentInk) }
             } else if (mark != CurrentMark.None) {

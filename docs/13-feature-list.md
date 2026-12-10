@@ -286,12 +286,15 @@ album's facts its play count.
 library; a divider, then Discover when connected, Search, Watch together and Settings;
 SERVERS with Manage servers, whose first action is Add server)
 opens with D-pad Left from the first column of any screen and closes with Right or Back.
-The open drawer is 200dp wide under a fixed logo header: one-line rows with a line icon,
-an accent focus bar that glides from row to row, a dot on the page you are on, and a dot at the end
-of the connected server's row and of Settings when an update is out. Library icons follow
+It opens on the page you are on, or on Now playing from a page with no row of its own, never
+on the connected server.
+The open drawer is 260dp wide under the screens' own logo header: one-line 15sp rows with a
+line icon, the same rows and accent focus fill as the Settings rail, a dot on the page you are on and on
+the connected server, and a dot at the end of Settings when an update is out; the list scrolls
+ahead of focus the way Settings does. Library icons follow
 the library's type (movies, shows, collections, music, music videos, home videos, books;
 anything else a folder), never its name. A long name ends in "…" and scrolls once when
-focused. When the whole list would not fit on screen, the libraries fold into an
+focused. With 5 or more libraries, the first 3 show and the rest fold into an
 "N more libraries" row (Down from it reaches Discover in one press); OK opens them in
 place, "Show fewer" folds them again, and every open starts folded. Its
 closed edge is always visible as a menu spine: a thin non-focusable strip
