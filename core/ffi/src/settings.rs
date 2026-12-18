@@ -177,6 +177,11 @@ fn default_accent_color() -> String {
     "pistacchio".to_owned()
 }
 
+/// [`Settings::background_color`]'s default: the brand ground.
+fn default_background_color() -> String {
+    "notte".to_owned()
+}
+
 /// [`Settings::visualizer_pattern`]'s default: swirl, what a new user sees first (docs/30 §5).
 fn default_visualizer_pattern() -> String {
     "swirl".to_owned()
@@ -524,6 +529,11 @@ pub struct Settings {
     #[serde(default = "default_accent_color")]
     #[uniffi(default = "pistacchio")]
     pub accent_color: String,
+    /// docs/09: Appearance background as a key, like [`Settings::accent_color`]; an unknown key
+    /// shows the default ground.
+    #[serde(default = "default_background_color")]
+    #[uniffi(default = "notte")]
+    pub background_color: String,
     /// Handoff §9 Playback › Normalisation: apply each track's served gain; off by default.
     #[serde(default)]
     #[uniffi(default = false)]
@@ -598,6 +608,7 @@ impl Default for Settings {
             crash_reports_enabled: default_crash_reports_enabled(),
             home_layout: HomeLayout::default(),
             accent_color: default_accent_color(),
+            background_color: default_background_color(),
             normalization_enabled: false,
             visualizer_pattern: default_visualizer_pattern(),
             visualizer_auto_change: default_visualizer_auto_change(),
@@ -764,6 +775,7 @@ mod tests {
             crash_reports_enabled: false,
             home_layout: HomeLayout::Classic,
             accent_color: "oceano".to_owned(),
+            background_color: "nero".to_owned(),
             normalization_enabled: true,
             visualizer_pattern: "fire".to_owned(),
             visualizer_auto_change: false,
@@ -1203,6 +1215,31 @@ mod tests {
         raw.as_object_mut().expect("object").remove("accent_color");
         let loaded = load_from_json(raw);
         assert_eq!(loaded.accent_color, "pistacchio");
+    }
+
+    /// Pins [`Settings::background_color`]'s JSON shape at a non-default value.
+    #[test]
+    fn background_color_round_trips_through_json() {
+        let original = Settings {
+            background_color: "nero".to_owned(),
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&original).expect("serialize");
+        assert_eq!(json["background_color"], "nero");
+
+        let loaded: Settings = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(loaded, original);
+    }
+
+    /// `background_color` absent loads as the brand ground, not an empty key.
+    #[test]
+    fn load_tolerates_a_settings_json_written_before_background_color_existed() {
+        let mut raw = serde_json::to_value(Settings::default()).expect("serialize");
+        raw.as_object_mut()
+            .expect("object")
+            .remove("background_color");
+        let loaded = load_from_json(raw);
+        assert_eq!(loaded.background_color, "notte");
     }
 
     /// docs/32 §1.8: the per-account Shuffle sources round-trip, and a file without them loads

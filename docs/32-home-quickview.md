@@ -260,22 +260,24 @@ the last source is two presses away. The button's label shows the last pick;
 only the source name is shortened when long.
 
 The chooser is a side panel 660 px wide on PANEL with a HAIRLINE left edge:
-"SHUFFLE", "Play a random episode from…", "Your last pick is already selected,
+"SHUFFLE", "Play something random from…", "Your last pick is already selected,
 so it's two presses next time." Then one row per source: a kind label
-(FAVORITES, COLLECTION, GENRE), the name verbatim, and a count of shows ("9
-SHOWS"). Footer "OK PLAYS · BACK CLOSES".
+(FAVORITES, COLLECTION, GENRE), the name verbatim (favourites read "Favorites"),
+and its counts ("4 SHOWS · 3 MOVIES"; a zero part is left out). Footer "OK PLAYS · BACK CLOSES".
 
 - **Sources** are read when the chooser opens, not on every refresh: favourite
-  series (one row, when any); every collection, and every genre, with at least
-  one series that has a non-virtual episode. Counts count only those series.
+  series and movies (one row, when any); every collection, and every genre, with
+  at least one pickable title: a series that has a non-virtual episode, or a
+  non-virtual movie. Counts count only those titles.
   Ordered by kind as listed, then by name. Hidden libraries are excluded.
-- **The pick is uniform over series, then over episodes:** one series
-  uniformly from the source, then one non-virtual episode uniformly from that
-  series, played at its saved position. One core function serves Shuffle and
-  the row's Random episode.
+- **The pick is uniform over titles, then over episodes:** one title
+  uniformly from the source, where a movie is one title like a show. A movie
+  plays from the start, never resumed; for a series, one non-virtual episode
+  uniformly from it, played at its saved position. One core function serves
+  Shuffle and the row's Random episode, which picks from its series only.
 - **One pick at a time.** A second OK while a pick runs does nothing; Back
   closes the chooser and drops the pick.
-- **After a pick** the chooser closes, the episode plays, and the source is
+- **After a pick** the chooser closes, the pick plays, and the source is
   saved for the signed-in account (`QuickViewSettings.shuffle_sources`, keyed
   by the account's mirror key). Each account remembers its own. If the saved
   source no longer exists, the label falls back to "Shuffle" and the chooser
@@ -387,8 +389,8 @@ unindexed for the session rather than a skeleton forever.
 - New: not-started movies and series, newest first, 5 per group (4 shown, the
   fifth decides whether More shows).
 - Ledger: per-library totals and watched counts; three runtime-band counts.
-- Shuffle: sources with series counts; the random pick reads one source's
-  series ids, then one series' non-virtual episode ids.
+- Shuffle: sources with series and movie counts; the random pick reads one
+  source's title ids, then, for a series, its non-virtual episode ids.
 
 ## 4. Verification
 
@@ -401,7 +403,8 @@ Rust (`quickview.rs` and `media-cache`):
 - Caught-up classification and its 30-day window.
 - New membership (a series with one part-played episode is not new).
 - Runtime bands at their boundaries.
-- Shuffle sources and counts; the uniform-over-series pick with a seeded RNG;
+- Shuffle sources and counts; the uniform-over-titles pick with a seeded RNG
+  (a movie from the start);
   the fallback when the saved source is gone.
 - A high `play_count` changes no output.
 - `date_created` reaches no output field; it only orders.

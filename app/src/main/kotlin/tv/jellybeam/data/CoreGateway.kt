@@ -92,6 +92,7 @@ import uniffi.jellybeam_core.SeriesSummary
 import uniffi.jellybeam_core.ServerDetails
 import uniffi.jellybeam_core.ServerInfoSnapshot
 import uniffi.jellybeam_core.Settings
+import uniffi.jellybeam_core.ShufflePick
 import uniffi.jellybeam_core.ShuffleSource
 import uniffi.jellybeam_core.ShuffleSourceRef
 import uniffi.jellybeam_core.SongSource
@@ -212,9 +213,9 @@ interface CoreGateway {
     /** docs/32 §1.8: the Shuffle chooser's sources, read once when it opens; empty before the mirror opens. */
     suspend fun quickViewShuffleSources(): List<ShuffleSource>
 
-    /** docs/32 §1.8: a random episode id from [source], `null` when nothing is pickable; throws before the mirror opens. */
+    /** docs/32 §1.8: a random title from [source] (a movie starts at 0, an episode resumes), `null` when nothing is pickable; throws before the mirror opens. */
     @Throws(CoreException::class)
-    suspend fun quickViewPick(source: ShuffleSourceRef): String?
+    suspend fun quickViewPick(source: ShuffleSourceRef): ShufflePick?
 
     suspend fun isSyncing(): Boolean
 
@@ -1080,7 +1081,7 @@ internal class RealCoreGateway(
     override suspend fun quickViewShuffleSources(): List<ShuffleSource> =
         ffi("ffi.quickviewShuffleSources") { quickviewShuffleSources() }
 
-    override suspend fun quickViewPick(source: ShuffleSourceRef): String? =
+    override suspend fun quickViewPick(source: ShuffleSourceRef): ShufflePick? =
         ffi("ffi.quickviewPick") { quickviewPick(source) }
 
     override suspend fun isSyncing(): Boolean =

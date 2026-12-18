@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -44,7 +45,7 @@ val EPISODE_CARD_WIDTH = 172.dp
 
 /** §3 item 7's watched-tick badge: 19dp circle, `rgba(11,9,8,0.85)` fill, pistachio glyph. */
 private val WATCHED_TICK_SIZE = 19.dp
-private val WATCHED_TICK_FILL = JellybeamTheme.Notte.copy(alpha = 0.85f)
+private val WATCHED_TICK_FILL: Color get() = JellybeamTheme.Notte.copy(alpha = 0.85f)
 
 /** §3 item 7's meta line ("23m · Sep 24, 2007"): one reserved 11sp line below the two-line
  * [CardTitleText] title.

@@ -107,7 +107,7 @@ Play/Resume plays it.
   carries focus, with no dimming of unfocused siblings. No `rowDim` computation exists
   in the source.
 - Edge fades: 48px gradient at strip edges (`STRIP_EDGE_FADE`); left fade only once scrolled >0.5px, right fade only while more content remains. Strips get −12px clip slack (`FOCUS_RING_CLEARANCE`) so rings aren't clipped.
-- Focus recipe (fires as one unit): art scales 1.04× about center (art box only, absolutely positioned so siblings never reflow); 12% brightness lift; 3dp PISTACCHIO ring 3dp clear of the unscaled art edge (total outset 6dp), radius matching art (2dp). No shadow/glow on art, ever. Border-alone focus is banned. List rows: no scale — SURFACE_RAISED fill + the same ring.
+- Focus recipe (fires as one unit): art scales 1.04× about center (art box only, absolutely positioned so siblings never reflow); 12% brightness lift; 3dp PISTACCHIO ring 3dp clear of the unscaled art edge (total outset 6dp), radius matching art (2dp). No shadow/glow on art, ever. Border-alone focus is banned. No other focus overlay: the app root replaces Compose's default indication (a 10% black wash over the whole focused clickable, title included) with none. List rows: no scale — SURFACE_RAISED fill + the same ring.
 
 ## 5. Navigation model
 

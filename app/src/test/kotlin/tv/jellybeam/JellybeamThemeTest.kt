@@ -27,6 +27,47 @@ class JellybeamThemeTest {
     }
 
     @Test
+    fun `the default ground keeps today's exact pixels`() {
+        val n = GroundScheme.Notte
+        assertEquals(listOf(0xFF14100D, 0xFF1D1814, 0xFF261F19, 0xFF322A22, 0xFF4A3E33, 0xFF0B0908, 0xFF241E19, 0xFF100D0B, 0xFF070605).map { Color(it) },
+            listOf(n.ground, n.surface, n.panel, n.hairline, n.hairlineStrong, n.lobby, n.ruleFaint, n.actionPanel, n.actionPanelShadow))
+        assertEquals(n.ground, JellybeamTheme.NotteInk)
+    }
+
+    @Test
+    fun `an unknown null or empty ground key resolves to notte`() {
+        assertSame(GroundScheme.Notte, groundSchemeFor(null))
+        assertSame(GroundScheme.Notte, groundSchemeFor(""))
+        assertSame(GroundScheme.Notte, groundSchemeFor("sepia"))
+        assertSame(GroundScheme.Nero, groundSchemeFor("nero"))
+        assertEquals(GroundScheme.entries.size, GroundScheme.entries.map { it.key }.toSet().size)
+    }
+
+    @Test
+    fun `ground tokens follow the chosen ground and accent ink does not`() {
+        try {
+            JellybeamTheme.ground = GroundScheme.Nero
+            assertEquals(Color(0xFF000000), JellybeamTheme.Notte)
+            assertEquals(GroundScheme.Nero.surface, JellybeamTheme.SurfaceRaised)
+            assertEquals(GroundScheme.Nero.lobby, JellybeamTheme.LobbyGround)
+            assertEquals(Color(0xFF14100D), AccentSchemes.first().onAccent)
+        } finally {
+            JellybeamTheme.ground = GroundScheme.Notte
+        }
+    }
+
+    @Test
+    fun `every ground keeps text and accent ink readable`() {
+        for (g in GroundScheme.entries) {
+            for (bg in listOf(g.ground, g.surface, g.panel, g.lobby, g.actionPanel)) {
+                assertTrue("${g.key} Panna", contrast(JellybeamTheme.Panna, bg) >= 4.5)
+                AccentSchemes.forEach { assertTrue("${g.key} ${it.key} ink", contrast(it.accentInk, bg) >= 4.5) }
+            }
+            assertTrue("${g.key} hairline shows", contrast(g.hairline, g.ground) > 1.2)
+        }
+    }
+
+    @Test
     fun `every flavour has its own mascot`() {
         assertEquals(AccentSchemes.size, AccentSchemes.map { it.mascot }.toSet().size)
     }
@@ -72,7 +113,7 @@ class JellybeamThemeTest {
         AccentSchemes.forEach {
             assertEquals(it.key, if (it.deep) it.accentSheen else it.accent, it.accentInk)
             assertEquals(it.key, it.accentInk.copy(alpha = 0.3f), it.progressTrack)
-            assertEquals(it.key, if (it.deep) JellybeamTheme.Panna else JellybeamTheme.Notte, it.onAccent)
+            assertEquals(it.key, if (it.deep) JellybeamTheme.Panna else JellybeamTheme.NotteInk, it.onAccent)
         }
         assertEquals(6, AccentSchemes.count { it.deep })
     }
@@ -94,7 +135,7 @@ class JellybeamThemeTest {
         assertEquals(JellybeamTheme.Pistacchio, p.accent)
         assertEquals(JellybeamTheme.Pistacchio, p.accentInk)
         assertEquals(JellybeamTheme.Sheen, p.accentSheen)
-        assertEquals(JellybeamTheme.Notte, p.onAccent)
+        assertEquals(JellybeamTheme.NotteInk, p.onAccent)
         assertEquals(Color(0xFFE4EDD0), p.accentTankEmpty)
         assertEquals(Color(0xFF2E3A18), p.onAccentMuted)
         assertEquals(JellybeamTheme.Pistacchio.copy(alpha = 0.3f), p.progressTrack)

@@ -60,6 +60,11 @@ mark and colour rules.
 | PISTACCHIO | `#A8CB6B` — the default accent, and always the launcher's and non-base poses' |
 | SHEEN | `#C6DE9B` |
 
+NOTTE, SURFACE and HAIRLINE are the default ground's values. Settings > Appearance can swap the
+ground (`GroundScheme`: Notte, Grafite, Notte blu, Nero, each with explicit surface, panel and
+hairline values); text, accent and season-chip colours stay as listed. Dark text on light accent
+fills is always `NotteInk` (`#14100D`), whatever the ground.
+
 One accent at a time (Settings > Appearance picks from twelve, `AccentSchemes`
 in `JellybeamTheme.kt`; the base mascot, wordmark and launch dot follow it, while
 launcher art and the other poses stay Pistacchio;

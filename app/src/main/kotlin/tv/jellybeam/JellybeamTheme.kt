@@ -1,35 +1,53 @@
 package tv.jellybeam
 
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.IndicationNodeFactory
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.node.DelegatableNode
 
 /**
  * Single source of truth for Jellybeam's palette and type ramp on Android: no raw color literals or font
  * lookups elsewhere in the Compose UI.
  */
-@Immutable
+@Stable
 object JellybeamTheme {
 
-    // -- Palette -----------------------------------------------------
+    // -- Ground (docs/09 Appearance) -----------------------------------
+
+    /** The chosen background; its tokens below are snapshot reads, so a change recomposes and redraws every reader. */
+    var ground: GroundScheme by mutableStateOf(GroundScheme.Notte)
+        internal set
 
     /** Background. */
-    val Notte = Color(0xFF14100D)
+    val Notte: Color get() = ground.ground
 
     /** Elevated surface, one step up from [Notte]. */
-    val Surface = Color(0xFF1D1814)
+    val Surface: Color get() = ground.surface
 
     /** Thin dividers/borders. */
-    val Hairline = Color(0xFF322A22)
+    val Hairline: Color get() = ground.hairline
+
+    /** Dark ink on light accent fills: the default ground's colour, fixed so no ground choice changes text. */
+    val NotteInk = Color(0xFF14100D)
+
+    // -- Palette -----------------------------------------------------
 
     /** Primary text/foreground. */
     val Panna = Color(0xFFF7E9CE)
@@ -52,10 +70,10 @@ object JellybeamTheme {
     val UpdateError = Color(0xFFEB7C64)
 
     /** One step up from [Surface] -- its own token so call sites name the role, not the value. */
-    val SurfaceRaised = Surface
+    val SurfaceRaised: Color get() = ground.surface
 
     /** One step above [SurfaceRaised] -- floating panels and the no-art placeholder tile. */
-    val SurfacePanel = Color(0xFF261F19)
+    val SurfacePanel: Color get() = ground.panel
 
     /** [Panna2] at 60% opacity -- a resume card's series-name line. */
     val SeriesNameDim = Panna2.copy(alpha = 0.6f)
@@ -73,13 +91,13 @@ object JellybeamTheme {
     val SeasonNoneLabel = Color(0xFF7A7166)
 
     /** Lighter-than-[Hairline] border; the hero secondary button's outline. */
-    val HairlineStrong = Color(0xFF4A3E33)
+    val HairlineStrong: Color get() = ground.hairlineStrong
 
     /** The watch-together lobby's ground and scrim colour, a step below [Notte] (docs/28 §1). */
-    val LobbyGround = Color(0xFF0B0908)
+    val LobbyGround: Color get() = ground.lobby
 
     /** The faint rule between rows of a list on [LobbyGround]. */
-    val RuleFaint = Color(0xFF241E19)
+    val RuleFaint: Color get() = ground.ruleFaint
 
     /** [Panna] at 45% opacity -- eyebrow/label text over artwork, where [Grigio] is invisible. */
     val PannaTertiary = Panna.copy(alpha = 0.45f)
@@ -124,6 +142,42 @@ object JellybeamTheme {
 }
 
 /**
+ * One selectable background (docs/09, docs/brand.md): explicit values per ground, not a formula, so
+ * [Notte] stays pixel-identical. [actionPanel] and [actionPanelShadow] are the Detail action panel's
+ * ground and shadow edge (docs/19). [name] is shown verbatim.
+ */
+@Immutable
+enum class GroundScheme(
+    val key: String,
+    val displayName: String,
+    val ground: Color,
+    val surface: Color,
+    val panel: Color,
+    val hairline: Color,
+    val hairlineStrong: Color,
+    val lobby: Color,
+    val ruleFaint: Color,
+    val actionPanel: Color,
+    val actionPanelShadow: Color,
+) {
+    Notte("notte", "Notte", Color(0xFF14100D), Color(0xFF1D1814), Color(0xFF261F19), Color(0xFF322A22), Color(0xFF4A3E33), Color(0xFF0B0908), Color(0xFF241E19), Color(0xFF100D0B), Color(0xFF070605)),
+    Grafite("grafite", "Grafite", Color(0xFF121212), Color(0xFF1C1C1C), Color(0xFF262626), Color(0xFF2E2E2E), Color(0xFF444444), Color(0xFF0A0A0A), Color(0xFF202020), Color(0xFF0F0F0F), Color(0xFF050505)),
+    NotteBlu("notte_blu", "Notte blu", Color(0xFF0E1219), Color(0xFF171C25), Color(0xFF202634), Color(0xFF2A3140), Color(0xFF3F4859), Color(0xFF080A0E), Color(0xFF1E232D), Color(0xFF0B0E14), Color(0xFF040609)),
+    Nero("nero", "Nero", Color(0xFF000000), Color(0xFF121212), Color(0xFF1C1C1C), Color(0xFF262626), Color(0xFF3A3A3A), Color(0xFF000000), Color(0xFF161616), Color(0xFF0A0A0A), Color(0xFF000000)),
+    ;
+
+    /** Row edge fades (Home and Detail): built once per ground, not per scroll tick. */
+    val edgeFadeLeft: Brush by lazy { Brush.horizontalGradient(listOf(ground, Color.Transparent)) }
+    val edgeFadeRight: Brush by lazy { Brush.horizontalGradient(listOf(Color.Transparent, ground)) }
+
+    /** Home's short top-down wash behind the floating wordmark. */
+    val masthead: Brush by lazy { Brush.verticalGradient(0f to ground.copy(alpha = 0.9f), 1f to Color.Transparent) }
+}
+
+/** The ground for a stored key; `null` or an unknown key is the default (docs/09). */
+fun groundSchemeFor(key: String?): GroundScheme = GroundScheme.entries.firstOrNull { it.key == key } ?: GroundScheme.Notte
+
+/**
  * One selectable accent (docs/brand.md). [deep] flavours fill with a dark [accent] and so take Panna text;
  * on a dark ground they use [accentSheen] for ink. [name] is the flavour's own name, shown verbatim.
  */
@@ -139,7 +193,7 @@ data class AccentScheme(
     @param:DrawableRes val mascot: Int,
     /** Season chip's unfilled tank when a partly-present season is selected (docs/11 §12); [onAccent] stays readable on it. */
     val accentTankEmpty: Color =
-        if (deep) lerp(accent, JellybeamTheme.Notte, 0.5f) else lerp(accentSheen, JellybeamTheme.Panna, 0.5f),
+        if (deep) lerp(accent, JellybeamTheme.NotteInk, 0.5f) else lerp(accentSheen, JellybeamTheme.Panna, 0.5f),
     /** Secondary text on an [accent] fill; stays at 4.5:1 or better. */
     val onAccentMuted: Color = lerp(onAccent, accent, if (deep) 0.05f else 0.2f),
 ) {
@@ -151,13 +205,13 @@ data class AccentScheme(
 }
 
 private fun lightAccent(key: String, name: String, accent: Long, sheen: Long, @DrawableRes mascot: Int) =
-    AccentScheme(key, name, deep = false, Color(accent), Color(sheen), JellybeamTheme.Notte, mascot)
+    AccentScheme(key, name, deep = false, Color(accent), Color(sheen), JellybeamTheme.NotteInk, mascot)
 
 private fun deepAccent(key: String, name: String, accent: Long, sheen: Long, @DrawableRes mascot: Int) =
     AccentScheme(key, name, deep = true, Color(accent), Color(sheen), JellybeamTheme.Panna, mascot)
 
 private val PistacchioScheme = AccentScheme(
-    "pistacchio", "Pistacchio", deep = false, JellybeamTheme.Pistacchio, JellybeamTheme.Sheen, JellybeamTheme.Notte,
+    "pistacchio", "Pistacchio", deep = false, JellybeamTheme.Pistacchio, JellybeamTheme.Sheen, JellybeamTheme.NotteInk,
     R.drawable.jb_mascot_base_pistacchio,
     accentTankEmpty = Color(0xFFE4EDD0),
     onAccentMuted = Color(0xFF2E3A18),
@@ -185,10 +239,20 @@ fun accentSchemeFor(key: String?): AccentScheme = AccentSchemes.firstOrNull { it
 /** Static: the accent changes only when the user confirms one, so reads carry no tracking cost. */
 val LocalAccent = staticCompositionLocalOf { PistacchioScheme }
 
-/** Provides [LocalAccent] from the saved setting; an unrelated settings write re-runs only this body, not [content]. */
+/**
+ * Provides [LocalAccent] from the saved setting, and [NoIndication] so focus is drawn only by our own
+ * visuals (docs/07 §4); an unrelated settings write re-runs only this body, not [content].
+ */
 @Composable
 fun ProvideAccent(content: @Composable () -> Unit) {
     val settings by AppGraph.settingsStore.settings.collectAsState()
     val scheme = accentSchemeFor(settings?.accentColor)
-    CompositionLocalProvider(LocalAccent provides scheme, content = content)
+    CompositionLocalProvider(LocalAccent provides scheme, LocalIndication provides NoIndication, content = content)
+}
+
+/** Replaces Compose's default indication, which darkens a focused clickable by 10% and a pressed one by 30%. */
+internal object NoIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode = object : Modifier.Node() {}
+    override fun equals(other: Any?): Boolean = other === this
+    override fun hashCode(): Int = System.identityHashCode(this)
 }

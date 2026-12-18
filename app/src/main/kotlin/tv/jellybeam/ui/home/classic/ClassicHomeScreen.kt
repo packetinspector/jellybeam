@@ -62,8 +62,6 @@ import androidx.compose.ui.focus.FocusState
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -191,16 +189,6 @@ private val EDGE_FADE_WIDTH = 48.dp
  */
 private val LEFT_GUTTER_FADE_WIDTH = PAGE_MARGIN
 
-/**
- * Hoisted to file scope: these are fixed [JellybeamTheme] colors, so allocating a fresh [Brush] on
- * every recomposition ([EdgeFadedRow]'s edge fades flip on every scroll tick) was pure waste.
- * [tv.jellybeam.ui.theme.BackdropScrim] provides the hero's own two-layer wash;
- * [MASTHEAD_GRADIENT_BRUSH] is a separate, shorter gradient for the floating wordmark.
- */
-private val MASTHEAD_GRADIENT_BRUSH = Brush.verticalGradient(
-    0f to JellybeamTheme.Notte.copy(alpha = 0.9f),
-    1f to Color.Transparent,
-)
 
 /** [HeroBanner]'s art Crossfade duration -- see its own call-site comment (hero-swap flash fix). */
 private const val HERO_ART_CROSSFADE_MS = 300
@@ -211,8 +199,6 @@ private const val HERO_ART_CROSSFADE_MS = 300
  * convention. Read inside the `graphicsLayer` lambda (draw phase), not in composition.
  */
 private const val CONTENT_REVEAL_MS = 220
-private val EDGE_FADE_LEFT_BRUSH = Brush.horizontalGradient(listOf(JellybeamTheme.Notte, Color.Transparent))
-private val EDGE_FADE_RIGHT_BRUSH = Brush.horizontalGradient(listOf(Color.Transparent, JellybeamTheme.Notte))
 
 /**
  * A shelf-shaped skeleton (hero block + pulsing tile rows, geometry borrowed from
@@ -848,7 +834,7 @@ private fun homeRefreshFallback(
 
 /**
  * Replacement for the solid header band: the logo lockup floats directly over the hero on a top
- * gradient. A short top-down [MASTHEAD_GRADIENT_BRUSH] wash (shorter than
+ * gradient. A short top-down [tv.jellybeam.GroundScheme.masthead] wash (shorter than
  * [tv.jellybeam.ui.theme.BackdropScrim]'s hero scrim) keeps [JellybeamHeaderLockup] legible over
  * bright art. Renders outside the [contentRevealAlpha]-gated Column (never blinks) and last among
  * its Box siblings.
@@ -869,7 +855,7 @@ private fun HomeMasthead(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(MASTHEAD_HEIGHT)
-                .background(MASTHEAD_GRADIENT_BRUSH),
+                .background(JellybeamTheme.ground.masthead),
         )
         Row(
             modifier = Modifier
@@ -1395,7 +1381,7 @@ private fun EdgeFadedRow(listState: LazyListState, artHeight: Dp, leftFadeHeight
                     .align(Alignment.TopStart)
                     .width(LEFT_GUTTER_FADE_WIDTH)
                     .height(leftFadeHeight)
-                    .background(EDGE_FADE_LEFT_BRUSH),
+                    .background(JellybeamTheme.ground.edgeFadeLeft),
             )
         }
         if (showRightFade) {
@@ -1404,7 +1390,7 @@ private fun EdgeFadedRow(listState: LazyListState, artHeight: Dp, leftFadeHeight
                     .align(Alignment.TopEnd)
                     .width(EDGE_FADE_WIDTH)
                     .height(artHeight)
-                    .background(EDGE_FADE_RIGHT_BRUSH),
+                    .background(JellybeamTheme.ground.edgeFadeRight),
             )
         }
     }

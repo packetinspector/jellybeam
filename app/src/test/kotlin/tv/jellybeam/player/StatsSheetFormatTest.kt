@@ -69,15 +69,42 @@ class StatsSheetFormatTest {
         bufferedAheadMs: Long,
         droppedFrames: Long,
         allocatedBufferBytes: Long = 0L,
+        bufferCapBytes: Long = 64L * 1024L * 1024L,
+        bufferCeilingBytes: Long = 300L * 1024L * 1024L,
         bandwidthBytesPerSecond: Long = 0L,
         state: PlaybackLiveState = PlaybackLiveState.PLAYING,
     ) = PlaybackLiveStats(
         bufferedAheadMs = bufferedAheadMs,
         allocatedBufferBytes = allocatedBufferBytes,
+        bufferCapBytes = bufferCapBytes,
+        bufferCeilingBytes = bufferCeilingBytes,
         bandwidthBytesPerSecond = bandwidthBytesPerSecond,
         state = state,
         droppedFrames = droppedFrames,
     )
+
+    @Test
+    fun `the buffer row shows the allocated bytes against the current cap`() {
+        val live = liveStats(
+            bufferedAheadMs = 95_000L,
+            droppedFrames = 0L,
+            allocatedBufferBytes = 100L * 1024L * 1024L,
+            bufferCapBytes = 128L * 1024L * 1024L,
+        )
+        assertEquals("95.0s ahead · 100.0 of 128.0 MiB · heap 300.0", StatsSheetFormat.bufferValue(strings, live))
+    }
+
+    /** docs/18 §5.5: under the 15 s minimum only the heap bounds the buffer, so a fast stream can pass the cap. */
+    @Test
+    fun `a high-bitrate minimum past the cap shows the heap that bounds it`() {
+        val live = liveStats(
+            bufferedAheadMs = 15_000L,
+            droppedFrames = 0L,
+            allocatedBufferBytes = 125L * 1024L * 1024L,
+            bufferCeilingBytes = 310L * 1024L * 1024L,
+        )
+        assertEquals("15.0s ahead · 125.0 of 64.0 MiB · heap 310.0", StatsSheetFormat.bufferValue(strings, live))
+    }
 
     @Test
     fun `headline defaults to Direct Play with an accented no-transcode span`() {
@@ -149,7 +176,7 @@ class StatsSheetFormatTest {
                 StatsRow("SUBTITLES", "English SDH · 3 available"),
                 StatsRow("CONTAINER", "MKV · 1.4 GB"),
                 StatsRow("SOURCE", "example-server"),
-                StatsRow("BUFFER", "42.0s ahead · 32.0 MiB"),
+                StatsRow("BUFFER", "42.0s ahead · 32.0 of 64.0 MiB · heap 300.0"),
                 StatsRow("NETWORK", "16.00 Mbit/s"),
                 StatsRow("HEALTH", "Playing · 0 dropped"),
             ),
@@ -307,7 +334,7 @@ class StatsSheetFormatTest {
                 droppedFrames = 12L,
             ),
         )
-        assertEquals("7.3s ahead · 3.0 MiB", content.rows.first { it.label == "BUFFER" }.value)
+        assertEquals("7.3s ahead · 3.0 of 64.0 MiB · heap 300.0", content.rows.first { it.label == "BUFFER" }.value)
         assertEquals("10.00 Mbit/s", content.rows.first { it.label == "NETWORK" }.value)
         assertEquals("Buffering · 12 dropped", content.rows.first { it.label == "HEALTH" }.value)
     }

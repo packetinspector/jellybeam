@@ -31,6 +31,7 @@ import uniffi.jellybeam_core.QuickViewHome
 import uniffi.jellybeam_core.SavedShuffleSource
 import uniffi.jellybeam_core.Settings
 import uniffi.jellybeam_core.ShuffleKind
+import uniffi.jellybeam_core.ShufflePick
 import uniffi.jellybeam_core.ShuffleSource
 import uniffi.jellybeam_core.ShuffleSourceRef
 import uniffi.jellybeam_core.WatchedFilter
@@ -93,14 +94,14 @@ internal class QuickViewViewModel(
     /** docs/32 §1.8: OK on Shuffle reads the sources and opens the chooser on them; none leaves it closed. */
     fun openChooser() = restart { loadSources() }
 
-    /** docs/32 §1.8: one pick at a time; an episode closes the chooser, saves [source] and plays, nothing reloads the list. */
+    /** docs/32 §1.8: one pick at a time; a pick closes the chooser, saves [source] and plays, nothing reloads the list. */
     fun pick(source: ShuffleSourceRef) {
         if (shuffleJob?.isActive == true) return
         restart {
-            val id = pickFrom(source) ?: return@restart loadSources()
+            val pick = pickFrom(source) ?: return@restart loadSources()
             _chooser.value = null
             saveSource(source)
-            launch(id, false)
+            launch(pick.itemId, pick.startFromBeginning)
         }
     }
 
@@ -116,7 +117,8 @@ internal class QuickViewViewModel(
     }
 
     /** docs/32 §1.3: Random episode picks through Shuffle's core function and saves no source. */
-    fun randomEpisode(seriesId: String) = restart { pickFrom(ShuffleSourceRef(ShuffleKind.SERIES, seriesId))?.let { launch(it, false) } }
+    fun randomEpisode(seriesId: String) =
+        restart { pickFrom(ShuffleSourceRef(ShuffleKind.SERIES, seriesId))?.let { launch(it.itemId, it.startFromBeginning) } }
 
     /**
      * docs/32 §1.9: an All page ([viewId], the core's id) opens with [preset] applied to its saved sort and filters;
@@ -143,7 +145,7 @@ internal class QuickViewViewModel(
     }
 
     /** "Nothing pickable" and "failed" are both `null`: either way the chooser reloads (docs/32 §1.8). */
-    private suspend fun pickFrom(source: ShuffleSourceRef): String? = runCatchingCancellable { gateway.quickViewPick(source) }.getOrNull()
+    private suspend fun pickFrom(source: ShuffleSourceRef): ShufflePick? = runCatchingCancellable { gateway.quickViewPick(source) }.getOrNull()
 
     private fun saveSource(source: ShuffleSourceRef) {
         val accountKey = feed.state.value.content.accountKey

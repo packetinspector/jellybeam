@@ -782,6 +782,44 @@ parsing. So the first load of a file stores a compact seek index and later loads
 
 `MatroskaSeekIndexTest`, `SeekIndexStoreTest`.
 
+### 5.5 Buffer budget
+
+The buffer grows on its own after a slow stream runs dry, and never past what the heap can hold.
+There is no setting. `AdaptiveLoadControl` (a `DefaultLoadControl` subclass, one per process with
+the player) decides when to keep loading; `BufferBudget` holds the numbers and the decision as pure
+functions.
+
+- **Level.** Every playback session starts at level 0: a session stop marks the reset and Media3's
+  stop applies it on the playback thread, after any raise in flight; a reload within the session
+  (a transcode commit or a Direct Play fallback) keeps its level, and Media3's own error stops
+  don't reset it: the 15 s floor, 60 s ceiling and 64 MiB byte
+  target, so the time to first frame never pays for a bigger buffer. Each rebuffer raises the
+  level by one, up to 3, and each level doubles the byte target and the seconds held (level 3:
+  512 MiB, 480 s). A rebuffer counts only when Media3 reports a new one
+  (`LoadControl.Parameters.lastRebufferRealtimeMs`) with less than the 2 s resume threshold
+  buffered, so a seek, a first load, a track switch or a stall with a full buffer never counts.
+  The count is taken on both load and start decisions, since a long segment load can span a whole
+  rebuffer without asking whether to keep loading.
+  Each change writes one `player.bufferBudget` diag line (level, target and ceiling in MiB).
+- **Heap ceiling.** The heap limit minus the heap in use outside the buffer (the allocator's
+  in-use and spare segments are not counted as in use), minus a margin of the larger of 8 MiB and
+  an eighth of the heap limit. The byte target never exceeds it, and the 15 s floor is bounded
+  by it too, so a high-bitrate file on a small heap stops loading early instead of running out of
+  memory.
+- **Never stuck.** Below 2 s of playout (scaled by playback speed) loading continues whatever the
+  ceiling says, guarded only by Media3's own 4 %-of-heap-free check.
+- **Hysteresis.** Once loading stops at the seconds ceiling or the byte cap, it resumes only when
+  the buffer falls below the floor, as Media3 does, so `player.isLoading` keeps its meaning for
+  §7's safety net.
+- The allocator's retained target follows the cap, so spare segments above it are trimmed. The
+  buffer can pass the cap by up to one load step (Media3 asks every 1 MiB of a progressive read),
+  which the margin covers; tv28 at a 48 MiB heap held 22–27 MiB caps with at most 1 MiB over.
+- The Stats overlay's buffer line shows the cap and the heap ceiling: "12.3s ahead · 40.1 of 96.0 MiB ·
+  heap 310.0". Under the 15 s minimum only the ceiling bounds loading (as `prioritizeTimeOverSizeThresholds`
+  did before), so a stream above about 34 Mb/s holds more than the level-0 cap at 15 s.
+
+`BufferBudgetTest`.
+
 ## 6. Detail playability
 
 The Movie and Episode detail pages end the spec capsule with one cell that says what pressing

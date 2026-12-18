@@ -9374,7 +9374,12 @@ pub(crate) mod tests {
         );
         let picked = core.quickview_pick(drama.clone()).expect("pick");
         assert!(
-            matches!(picked.as_deref(), Some("a1" | "a2" | "a3")),
+            matches!(
+                picked
+                    .as_ref()
+                    .map(|p| (p.item_id.as_str(), p.start_from_beginning)),
+                Some(("a1" | "a2" | "a3", false))
+            ),
             "{picked:?}"
         );
         let random = core
@@ -9383,7 +9388,15 @@ pub(crate) mod tests {
                 id: "show-b".to_string(),
             })
             .expect("pick");
-        assert!(matches!(random.as_deref(), Some("b1" | "b2")), "{random:?}");
+        assert!(
+            matches!(
+                random
+                    .as_ref()
+                    .map(|p| (p.item_id.as_str(), p.start_from_beginning)),
+                Some(("b1" | "b2", false))
+            ),
+            "{random:?}"
+        );
 
         conn.execute("DELETE FROM item_genres WHERE item_id = 'show-a'", [])
             .expect("drop genre");
@@ -9393,6 +9406,38 @@ pub(crate) mod tests {
             core.quickview_pick(drama).expect("pick"),
             None,
             "the hidden kids show is never picked"
+        );
+    }
+
+    /// docs/32 §1.8: a movie-only genre is a listed source, and its pick is the movie itself,
+    /// from the start.
+    #[test]
+    fn quickview_shuffle_picks_a_movie_from_the_start() {
+        use media_cache::{ShuffleKind, ShuffleSourceRef};
+        let (dir, core) = core_with_open_mirror();
+        let conn = seed_quickview(dir.path(), &core);
+        conn.execute_batch("INSERT INTO item_genres (item_id, genre) VALUES ('film-1', 'Noir');")
+            .expect("genre");
+        let noir = ShuffleSourceRef {
+            kind: ShuffleKind::Genre,
+            id: "Noir".to_string(),
+        };
+        let listed: Vec<_> = core
+            .quickview_shuffle_sources()
+            .into_iter()
+            .map(|s| (s.source, s.series_count, s.movie_count))
+            .collect();
+        let favorites = ShuffleSourceRef {
+            kind: ShuffleKind::Favorites,
+            id: String::new(),
+        };
+        assert_eq!(listed, [(favorites, 2, 0), (noir.clone(), 0, 1)]);
+        assert_eq!(
+            core.quickview_pick(noir).expect("pick"),
+            Some(crate::home::quickview::ShufflePick {
+                item_id: "film-1".to_string(),
+                start_from_beginning: true
+            })
         );
     }
 

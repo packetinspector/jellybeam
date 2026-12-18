@@ -90,6 +90,7 @@ import uniffi.jellybeam_core.SegmentAction
 import uniffi.jellybeam_core.ServerDetails
 import uniffi.jellybeam_core.ServerInfoSnapshot
 import uniffi.jellybeam_core.Settings
+import uniffi.jellybeam_core.ShufflePick
 import uniffi.jellybeam_core.ShuffleSource
 import uniffi.jellybeam_core.ShuffleSourceRef
 import uniffi.jellybeam_core.SongSource
@@ -671,7 +672,7 @@ class FakeCoreGateway(
 
     override suspend fun quickViewShuffleSources(): List<ShuffleSource> = emptyList()
 
-    override suspend fun quickViewPick(source: ShuffleSourceRef): String? = null
+    override suspend fun quickViewPick(source: ShuffleSourceRef): ShufflePick? = null
 
 
     override suspend fun isSyncing(): Boolean = false

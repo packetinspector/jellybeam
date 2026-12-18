@@ -279,7 +279,7 @@ internal object QuickViewFormatting {
 
     /** docs/32 §1.8: favourites have no server name, so Kotlin words it; every other name is verbatim. */
     fun sourceName(strings: UiStrings, source: ShuffleSourceRef, name: String): String =
-        if (source.kind == ShuffleKind.FAVORITES) strings.get(R.string.quickview_shuffle_favorites_name) else name
+        if (source.kind == ShuffleKind.FAVORITES) strings.get(R.string.drawer_favorites) else name
 
     fun sourceKind(strings: UiStrings, source: ShuffleSource): String = strings.get(
         when (source.source.kind) {
@@ -291,8 +291,11 @@ internal object QuickViewFormatting {
         },
     ).uppercaseUi()
 
-    fun sourceCount(strings: UiStrings, source: ShuffleSource): String =
-        strings.plural(R.plurals.quickview_shuffle_shows, source.seriesCount.toInt(), source.seriesCount.toInt()).uppercaseUi()
+    /** docs/32 §1.8: "4 SHOWS · 3 MOVIES", a zero part dropped. */
+    fun sourceCount(strings: UiStrings, source: ShuffleSource): String = listOfNotNull(
+        source.seriesCount.toInt().takeIf { it > 0 }?.let { strings.plural(R.plurals.library_summary_shows, it, it) },
+        source.movieCount.toInt().takeIf { it > 0 }?.let { strings.plural(R.plurals.library_summary_movies, it, it) },
+    ).joinToString(SEPARATOR)
 
     /** docs/32 §1.1: the saved source after "Shuffle ·", worded as the chooser lists it, from the snapshot only; `null` reads plain "Shuffle". */
     fun shuffleSourceName(strings: UiStrings, last: ShuffleSourceRef?, name: String?): String? =

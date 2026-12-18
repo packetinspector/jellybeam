@@ -66,6 +66,9 @@ private val PANE_CONTENT_VERTICAL_PADDING = 24.dp
 // About's pane spans the page height, so this is also the brand mark's distance from the screen top.
 private val ABOUT_PANE_VERTICAL_PADDING = 22.dp
 
+/** docs/09: Appearance is laid out to fit the pane, so it has no scroll range for a focus move or preview to nudge; Updates scrolls its own list. */
+internal fun paneScrolls(section: SettingsSection): Boolean = section != SettingsSection.UPDATES && section != SettingsSection.APPEARANCE
+
 /** docs/15-focus-and-selection.md §5's rail-row key: "rail:<Section.name>". Pure -- shared by
  * [SettingsScreen]'s focus/selectedKey/fallback wiring so all three can't drift apart. */
 internal fun railFocusKey(section: SettingsSection): String = "rail:${section.name}"
@@ -198,7 +201,7 @@ fun SettingsScreen(
                                 }
                             }
                             .focusGroup()
-                            .then(if (activeSection == SettingsSection.UPDATES) Modifier else Modifier.verticalScroll(paneScroll))
+                            .then(if (paneScrolls(activeSection)) Modifier.verticalScroll(paneScroll) else Modifier)
                             .padding(vertical = if (activeSection == SettingsSection.UPDATES) 0.dp else contentPadding),
                     ) {
                         CompositionLocalProvider(
@@ -209,9 +212,11 @@ fun SettingsScreen(
                                 SettingsSection.HOME -> HomeSectionContent(state, viewModel)
                                 SettingsSection.APPEARANCE -> AppearanceSectionContent(
                                     storedKey = state.settings.accentColor,
+                                    storedGroundKey = state.settings.backgroundColor,
                                     focusedScheme = focusedAccent,
                                     onFocusedScheme = { focusedAccent = it },
                                     onApply = viewModel::selectAccent,
+                                    onApplyGround = viewModel::selectBackground,
                                 )
                                 SettingsSection.LIBRARY -> LibrarySectionContent(state, viewModel)
                                 SettingsSection.PLAYBACK -> PlaybackSectionContent(state, viewModel)

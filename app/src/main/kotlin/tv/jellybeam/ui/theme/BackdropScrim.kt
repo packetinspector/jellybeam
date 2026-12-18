@@ -33,10 +33,12 @@ fun BackdropScrim(
     horizontalStops: List<Pair<Float, Float>> = DEFAULT_HORIZONTAL_SCRIM_STOPS,
     verticalStops: List<Pair<Float, Float>> = DEFAULT_VERTICAL_SCRIM_STOPS,
 ) {
-    val horizontalBrush = remember(textColumnSide, horizontalStops) {
+    // The ground is a key: the brushes are tinted with it (docs/09 Appearance).
+    val ground = JellybeamTheme.ground
+    val horizontalBrush = remember(textColumnSide, horizontalStops, ground) {
         buildScrimBrush(horizontal = true, textColumnSide = textColumnSide, stops = horizontalStops)
     }
-    val verticalBrush = remember(verticalStops) {
+    val verticalBrush = remember(verticalStops, ground) {
         buildScrimBrush(horizontal = false, textColumnSide = textColumnSide, stops = verticalStops)
     }
     Box(

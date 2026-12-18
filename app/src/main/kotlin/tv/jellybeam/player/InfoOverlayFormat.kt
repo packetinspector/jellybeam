@@ -20,6 +20,9 @@ enum class PlaybackLiveState(@StringRes val labelRes: Int) {
 data class PlaybackLiveStats(
     val bufferedAheadMs: Long,
     val allocatedBufferBytes: Long,
+    val bufferCapBytes: Long,
+    /** docs/18 §5.5: the heap ceiling, which alone bounds the buffer under the 15 s minimum. */
+    val bufferCeilingBytes: Long,
     val bandwidthBytesPerSecond: Long,
     val state: PlaybackLiveState,
     val droppedFrames: Long,

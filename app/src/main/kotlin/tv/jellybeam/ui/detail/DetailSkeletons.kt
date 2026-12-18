@@ -203,10 +203,13 @@ internal fun CastRowSkeleton(showHeader: Boolean, showRole: Boolean, contentWidt
                     Column(modifier = Modifier.width(CAST_CARD_WIDTH), horizontalAlignment = Alignment.CenterHorizontally) {
                         SkeletonBlock(pulse, CAST_AVATAR_SIZE / 2, Modifier.size(CAST_AVATAR_SIZE))
                         Spacer(modifier = Modifier.height(CAST_NAME_GAP))
-                        SkeletonBar(pulse, CAST_SKELETON_NAME_WIDTH, nameHeight)
-                        if (showRole) {
-                            Spacer(modifier = Modifier.height(CAST_ROLE_GAP))
-                            SkeletonBar(pulse, CAST_SKELETON_ROLE_WIDTH, roleHeight)
+                        // One bar per line, inside the real card's reserved text block.
+                        Column(modifier = Modifier.height(castTextBlockHeight(nameHeight, roleHeight, showRole)), horizontalAlignment = Alignment.CenterHorizontally) {
+                            SkeletonBar(pulse, CAST_SKELETON_NAME_WIDTH, nameHeight)
+                            if (showRole) {
+                                Spacer(modifier = Modifier.height(CAST_ROLE_GAP))
+                                SkeletonBar(pulse, CAST_SKELETON_ROLE_WIDTH, roleHeight)
+                            }
                         }
                     }
                 }

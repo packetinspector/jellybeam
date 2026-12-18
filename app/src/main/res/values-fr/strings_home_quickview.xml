@@ -88,14 +88,8 @@
     <string name="quickview_lib_unwatched">Non vus\u00A0: %1$s</string>
 
     <!-- Shuffle chooser (docs/32 §1.8). -->
-    <string name="quickview_shuffle_favorites_name">Séries favorites</string>
     <string name="quickview_shuffle_kind_collection">Collection</string>
-    <plurals name="quickview_shuffle_shows">
-        <item quantity="one">%1$d série</item>
-        <item quantity="many">%1$d séries</item>
-        <item quantity="other">%1$d séries</item>
-    </plurals>
-    <string name="quickview_shuffle_panel_title">Lire un épisode au hasard parmi…</string>
+    <string name="quickview_shuffle_panel_title">Lire quelque chose au hasard parmi…</string>
     <string name="quickview_shuffle_panel_hint">Votre dernier choix est déjà sélectionné\u00A0: deux pressions suffiront la prochaine fois.</string>
     <string name="quickview_shuffle_panel_footer">OK pour lire · Retour pour fermer</string>
 </resources>

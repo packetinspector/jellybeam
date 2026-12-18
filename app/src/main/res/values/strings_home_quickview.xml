@@ -87,13 +87,8 @@
     <string name="quickview_lib_unwatched">%1$s unwatched</string>
 
     <!-- Shuffle chooser (docs/32 §1.8). -->
-    <string name="quickview_shuffle_favorites_name">Favorite shows</string>
     <string name="quickview_shuffle_kind_collection">Collection</string>
-    <plurals name="quickview_shuffle_shows">
-        <item quantity="one">%1$d show</item>
-        <item quantity="other">%1$d shows</item>
-    </plurals>
-    <string name="quickview_shuffle_panel_title">Play a random episode from…</string>
+    <string name="quickview_shuffle_panel_title">Play something random from…</string>
     <string name="quickview_shuffle_panel_hint">Your last pick is already selected, so it\'s two presses next time.</string>
     <string name="quickview_shuffle_panel_footer">OK plays · Back closes</string>
 </resources>

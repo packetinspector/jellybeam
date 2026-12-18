@@ -1061,7 +1061,7 @@ impl Mirror {
         query::collection_names(&self.inner.read_pool.acquire(), view_id, limit)
     }
 
-    /// docs/32 §1.8: every source with a pickable series: favourites, collections, genres.
+    /// docs/32 §1.8: every source with a pickable series or movie: favourites, collections, genres.
     pub fn series_sets(&self, hidden: &[String]) -> Vec<ShuffleSource> {
         query::series_sets(&self.inner.read_pool.acquire(), hidden)
     }
@@ -1076,9 +1076,13 @@ impl Mirror {
         query::listed_set_name(&self.inner.read_pool.acquire(), source, hidden)
     }
 
-    /// The pickable series ids of `source`, in id order.
-    pub fn series_in_set(&self, source: &ShuffleSourceRef, hidden: &[String]) -> Vec<String> {
-        query::series_in_set(&self.inner.read_pool.acquire(), source, hidden)
+    /// docs/32 §1.8: the pickable `(id, is_movie)` slots of `source`, one per series or movie, in id order.
+    pub fn titles_in_set(
+        &self,
+        source: &ShuffleSourceRef,
+        hidden: &[String],
+    ) -> Vec<(String, bool)> {
+        query::titles_in_set(&self.inner.read_pool.acquire(), source, hidden)
     }
 
     /// The non-virtual episode ids of `series_id`, in season and episode order.
@@ -1330,12 +1334,14 @@ pub struct ShuffleSourceRef {
     pub id: String,
 }
 
-/// docs/32 §1.8: one listed source: its verbatim name (empty for favourites) and pickable series.
+/// docs/32 §1.8: one listed source: its verbatim name (empty for favourites) and its pickable
+/// series and movies, one draw slot each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShuffleSource {
     pub source: ShuffleSourceRef,
     pub name: String,
     pub series_count: u32,
+    pub movie_count: u32,
 }
 
 /// An RFC 3339 instant as stored in the mirror; `None` when it doesn't parse.

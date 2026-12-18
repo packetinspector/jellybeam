@@ -1720,17 +1720,24 @@ pub(crate) fn collection_names(conn: &Connection, view_id: &str, limit: u32) -> 
     )
 }
 
-/// docs/32 §1.8: the one predicate for a series Shuffle may pick (alias `s`): outside every
-/// hidden library, with at least one non-virtual episode.
-fn pickable_series_sql(hidden: usize) -> String {
-    format!(
-        "s.item_type = 'Series'{} AND EXISTS (SELECT 1 FROM items e WHERE e.series_id = s.id \
-         AND e.item_type = 'Episode' AND e.is_virtual = 0)",
-        not_hidden_sql("s.library_id", hidden)
-    )
+/// docs/32 §1.8: the one predicate for what Shuffle may pick (alias `s`), outside every hidden
+/// library: a series with a non-virtual episode, and, except for the one-series kind, a
+/// non-virtual movie.
+fn pickable_sql(kind: ShuffleKind, hidden: usize) -> String {
+    let episodes = "EXISTS (SELECT 1 FROM items e WHERE e.series_id = s.id \
+                    AND e.item_type = 'Episode' AND e.is_virtual = 0)";
+    let not_hidden = not_hidden_sql("s.library_id", hidden);
+    if kind == ShuffleKind::Series {
+        format!("s.item_type = 'Series'{not_hidden} AND {episodes}")
+    } else {
+        format!(
+            "s.item_type IN ('Movie', 'Series'){not_hidden} \
+             AND ((s.item_type = 'Movie' AND s.is_virtual = 0) OR {episodes})"
+        )
+    }
 }
 
-/// `FROM ... WHERE` over the pickable series of every `kind` source; `CROSS JOIN` keeps the
+/// `FROM ... WHERE` over the pickable titles of every `kind` source; `CROSS JOIN` keeps the
 /// membership table outer, so `items` is only read by primary key, and a BoxSet `c` in a hidden
 /// library holds none. Binds [`sets_params`].
 fn sets_from(kind: ShuffleKind, hidden: usize) -> String {
@@ -1747,10 +1754,7 @@ fn sets_from(kind: ShuffleKind, hidden: usize) -> String {
         ),
         ShuffleKind::Series => ("items s", String::new()),
     };
-    format!(
-        "FROM {tables} WHERE {}{narrow}",
-        pickable_series_sql(hidden)
-    )
+    format!("FROM {tables} WHERE {}{narrow}", pickable_sql(kind, hidden))
 }
 
 /// [`sets_from`]'s bound values: the hidden libraries, again for a collection's BoxSet.
@@ -1786,29 +1790,34 @@ fn one_set<'a>(
     (from, params)
 }
 
-/// [`series_sets`]' listing of every `kind` source by name, with its pickable series count;
+/// docs/32 §1.8: a set's pickable series and movie counts, over [`sets_from`]'s rows.
+const SET_COUNTS_SQL: &str = "COALESCE(SUM(s.item_type = 'Series'), 0), \
+     COALESCE(SUM(s.item_type = 'Movie'), 0)";
+
+/// [`series_sets`]' listing of every `kind` source by name, with its pickable title counts;
 /// `None` for favourites.
 fn sets_sql(kind: ShuffleKind, hidden: usize) -> Option<String> {
     let (id, name) = set_columns(kind)?;
     Some(format!(
-        "SELECT {id}, COALESCE({name}, ''), COUNT(*) {} GROUP BY {id}, {name} \
+        "SELECT {id}, COALESCE({name}, ''), {SET_COUNTS_SQL} {} GROUP BY {id}, {name} \
          ORDER BY {name} COLLATE NOCASE, {id}",
         sets_from(kind, hidden)
     ))
 }
 
-pub(crate) fn series_in_set(
+/// docs/32 §1.8: `source`'s pickable `(id, is_movie)` slots, one per series or movie, in id order.
+pub(crate) fn titles_in_set(
     conn: &Connection,
     source: &ShuffleSourceRef,
     hidden: &[String],
-) -> Vec<String> {
+) -> Vec<(String, bool)> {
     let (from, params) = one_set(source, hidden);
     read_rows(
         conn,
-        &format!("SELECT s.id {from} ORDER BY s.id"),
+        &format!("SELECT s.id, s.item_type = 'Movie' {from} ORDER BY s.id"),
         params.as_slice(),
-        "series_in_set",
-        |row| row.get(0),
+        "titles_in_set",
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
 }
 
@@ -1837,16 +1846,20 @@ pub(crate) fn series_set(
 ) -> Option<ShuffleSource> {
     let name = set_name(conn, source)?;
     let (from, params) = one_set(source, hidden);
-    let count: i64 = read_value(
+    let (series, movies): (i64, i64) = read_rows::<_, Vec<_>>(
         conn,
-        &format!("SELECT COUNT(*) {from}"),
+        &format!("SELECT {SET_COUNTS_SQL} {from}"),
         params.as_slice(),
         "series_set",
-    );
-    (count > 0).then(|| ShuffleSource {
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .pop()
+    .unwrap_or_default();
+    (series + movies > 0).then(|| ShuffleSource {
         source: source.clone(),
         name,
-        series_count: crate::count_u32(count),
+        series_count: crate::count_u32(series),
+        movie_count: crate::count_u32(movies),
     })
 }
 
@@ -1893,6 +1906,7 @@ pub(crate) fn series_sets(conn: &Connection, hidden: &[String]) -> Vec<ShuffleSo
                     },
                     name: row.get(1)?,
                     series_count: crate::count_u32(row.get::<_, i64>(2)?),
+                    movie_count: crate::count_u32(row.get::<_, i64>(3)?),
                 })
             },
         ));
@@ -5290,7 +5304,7 @@ mod tests {
         ] {
             let (from, params) = one_set(&set, &hidden);
             let sql = format!("SELECT s.id {from} ORDER BY s.id");
-            assert_items_never_scanned("series_in_set", &explain(&conn, &sql, &params));
+            assert_items_never_scanned("titles_in_set", &explain(&conn, &sql, &params));
             let probe = format!("SELECT EXISTS(SELECT 1 {from})");
             assert_items_never_scanned("listed_set_name", &explain(&conn, &probe, &params));
         }
@@ -6429,6 +6443,10 @@ mod tests {
         );
     }
 
+    fn slot_ids(titles: Vec<(String, bool)>) -> Vec<String> {
+        titles.into_iter().map(|(id, _)| id).collect()
+    }
+
     /// docs/32 §1.8: favourites, collections and genres each list only pickable series (one
     /// non-virtual episode, outside hidden libraries), and the existence probe agrees.
     #[test]
@@ -6481,6 +6499,7 @@ mod tests {
                 Seed {
                     id: "movie",
                     item_type: "Movie",
+                    is_virtual: true,
                     ..Seed::default()
                 },
             ],
@@ -6500,6 +6519,7 @@ mod tests {
             source,
             name: name.to_string(),
             series_count,
+            movie_count: 0,
         };
         assert_eq!(
             series_sets(&conn, &hidden),
@@ -6516,7 +6536,11 @@ mod tests {
             "unhidden, the kids show adds Apple and Kids"
         );
         assert_eq!(
-            series_in_set(&conn, &set_of(ShuffleKind::Collection, "set-b"), &hidden),
+            slot_ids(titles_in_set(
+                &conn,
+                &set_of(ShuffleKind::Collection, "set-b"),
+                &hidden
+            )),
             ["fav", "plain"]
         );
         assert_eq!(
@@ -6524,9 +6548,12 @@ mod tests {
             None
         );
         let one = |id| set_of(ShuffleKind::Series, id);
-        assert_eq!(series_in_set(&conn, &one("fav"), &hidden), ["fav"]);
-        assert!(series_in_set(&conn, &one("unaired"), &hidden).is_empty());
-        assert!(series_in_set(&conn, &one("kids-show"), &hidden).is_empty());
+        assert_eq!(
+            slot_ids(titles_in_set(&conn, &one("fav"), &hidden)),
+            ["fav"]
+        );
+        assert!(titles_in_set(&conn, &one("unaired"), &hidden).is_empty());
+        assert!(titles_in_set(&conn, &one("kids-show"), &hidden).is_empty());
         assert_eq!(
             series_set(&conn, &one("fav"), &[]),
             None,
@@ -6563,6 +6590,88 @@ mod tests {
             .expect("clear");
         probe_agrees(&conn, &hidden);
         assert!(!has_series_sets(&conn, &hidden));
+    }
+
+    /// docs/32 §1.8: a non-virtual movie outside the hidden libraries is one draw slot like a
+    /// series, in favourites, a collection or a genre; the one-series kind never returns one.
+    #[test]
+    fn shuffle_sets_hold_visible_movies_as_one_slot_each() {
+        let (_dir, conn) = open_test_db();
+        let row = |id, item_type, library, is_virtual, is_favorite| Seed {
+            id,
+            item_type,
+            library_id: Some(library),
+            is_virtual,
+            is_favorite,
+            ..Seed::default()
+        };
+        seed(
+            &conn,
+            &[
+                row("fav-show", "Series", "shows", false, true),
+                Seed {
+                    id: "fav-show-e1",
+                    item_type: "Episode",
+                    series_id: Some("fav-show"),
+                    ..Seed::default()
+                },
+                row("fav-film", "Movie", "movies", false, true),
+                row("virtual-film", "Movie", "movies", true, true),
+                row("kids-film", "Movie", "kids", false, true),
+                row("set-film", "Movie", "movies", false, false),
+                row("set", "BoxSet", "sets", false, false),
+                row("genre-film", "Movie", "movies", false, false),
+            ],
+        );
+        conn.execute_batch(
+            "UPDATE items SET name = 'Films' WHERE id = 'set'; \
+             INSERT INTO collection_members (collection_id, item_id, sort_index) VALUES \
+             ('set', 'set-film', 0), ('set', 'virtual-film', 1), ('set', 'kids-film', 2); \
+             INSERT INTO item_genres (item_id, genre) VALUES ('genre-film', 'Noir'), \
+             ('virtual-film', 'Noir'), ('kids-film', 'Kids');",
+        )
+        .expect("membership");
+        let hidden = ["kids".to_string()];
+        let summary = |kind, id: &str, name: &str, series_count, movie_count| ShuffleSource {
+            source: set_of(kind, id),
+            name: name.to_string(),
+            series_count,
+            movie_count,
+        };
+        assert_eq!(
+            series_sets(&conn, &hidden),
+            [
+                summary(ShuffleKind::Favorites, "", "", 1, 1),
+                summary(ShuffleKind::Collection, "set", "Films", 0, 1),
+                summary(ShuffleKind::Genre, "Noir", "Noir", 0, 1),
+            ]
+        );
+        assert_eq!(
+            titles_in_set(&conn, &set_of(ShuffleKind::Favorites, ""), &hidden),
+            [
+                ("fav-film".to_string(), true),
+                ("fav-show".to_string(), false)
+            ]
+        );
+        assert_eq!(
+            titles_in_set(&conn, &set_of(ShuffleKind::Genre, "Noir"), &hidden),
+            [("genre-film".to_string(), true)]
+        );
+        assert!(
+            series_set(&conn, &set_of(ShuffleKind::Genre, "Kids"), &hidden).is_none(),
+            "a genre of only a hidden-library movie is no source"
+        );
+        assert!(titles_in_set(&conn, &set_of(ShuffleKind::Series, "fav-film"), &[]).is_empty());
+        assert_eq!(
+            titles_in_set(&conn, &set_of(ShuffleKind::Series, "fav-show"), &hidden),
+            [("fav-show".to_string(), false)]
+        );
+        conn.execute_batch("DELETE FROM items WHERE item_type = 'Series';")
+            .expect("clear");
+        assert!(
+            has_series_sets(&conn, &hidden),
+            "movies alone keep the button"
+        );
     }
 
     /// docs/32 §1.8: a collection whose BoxSet sits in a hidden library is no source, even
@@ -6609,7 +6718,7 @@ mod tests {
             series_set(&conn, &set, &[]).map(|s| s.name).as_deref(),
             Some("set")
         );
-        assert!(series_in_set(&conn, &set, &hidden).is_empty());
+        assert!(titles_in_set(&conn, &set, &hidden).is_empty());
     }
 
     #[test]

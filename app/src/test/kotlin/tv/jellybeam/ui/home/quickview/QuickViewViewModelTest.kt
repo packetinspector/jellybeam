@@ -32,6 +32,7 @@ import uniffi.jellybeam_core.LibraryGridPrefs
 import uniffi.jellybeam_core.SavedShuffleSource
 import uniffi.jellybeam_core.Settings
 import uniffi.jellybeam_core.ShuffleKind
+import uniffi.jellybeam_core.ShufflePick
 import uniffi.jellybeam_core.ShuffleSource
 import uniffi.jellybeam_core.ShuffleSourceRef
 import uniffi.jellybeam_core.StatusFilter
@@ -50,7 +51,7 @@ private class QuickViewGateway(val fake: FakeCoreGateway = FakeCoreGateway()) : 
     val calls = mutableListOf<String>()
     val picks = mutableListOf<ShuffleSourceRef>()
     val writes = mutableListOf<Settings>()
-    var pickGate = CompletableDeferred<String?>()
+    var pickGate = CompletableDeferred<ShufflePick?>()
     var sourcesGate: CompletableDeferred<Unit>? = null
     var settings: Settings = defaultTestSettings().let { it.copy(quickview = it.quickview.copy(shuffleSources = listOf(otherAccountEntry))) }
     val events = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 8)
@@ -65,10 +66,10 @@ private class QuickViewGateway(val fake: FakeCoreGateway = FakeCoreGateway()) : 
     override suspend fun quickViewShuffleSources(): List<ShuffleSource> {
         calls += "shuffleSources"
         sourcesGate?.await()
-        return listOf(ShuffleSource(source, "Alpha", 2u))
+        return listOf(ShuffleSource(source, "Alpha", 2u, 0u))
     }
 
-    override suspend fun quickViewPick(source: ShuffleSourceRef): String? {
+    override suspend fun quickViewPick(source: ShuffleSourceRef): ShufflePick? {
         calls += "pick"
         picks += source
         return pickGate.await()
@@ -114,7 +115,7 @@ class QuickViewViewModelTest {
         withViewModel {
             vm.openChooser()
             runCurrent()
-            assertEquals(listOf(ShuffleSource(source, "Alpha", 2u)), vm.state.value.chooser)
+            assertEquals(listOf(ShuffleSource(source, "Alpha", 2u, 0u)), vm.state.value.chooser)
 
             vm.pick(source)
             vm.pick(source)
@@ -122,7 +123,7 @@ class QuickViewViewModelTest {
             assertEquals("one pick for a double OK", listOf(source), gateway.picks)
             assertEquals(emptyList<Pair<String, Boolean>>(), launches)
 
-            gateway.pickGate.complete("ep-1")
+            gateway.pickGate.complete(ShufflePick("ep-1", false))
             runCurrent()
             assertEquals(listOf("ep-1" to false), launches)
             assertEquals(
@@ -146,7 +147,7 @@ class QuickViewViewModelTest {
             vm.pick(source)
             runCurrent()
             vm.setActive(false)
-            gateway.pickGate.complete("ep-1")
+            gateway.pickGate.complete(ShufflePick("ep-1", false))
             runCurrent()
             assertEquals(emptyList<Pair<String, Boolean>>(), launches)
             assertEquals(emptyList<Settings>(), gateway.writes)
@@ -162,7 +163,7 @@ class QuickViewViewModelTest {
             vm.pick(source)
             runCurrent()
             vm.closeChooser()
-            gateway.pickGate.complete("ep-1")
+            gateway.pickGate.complete(ShufflePick("ep-1", false))
             runCurrent()
             assertEquals(emptyList<Pair<String, Boolean>>(), launches)
             assertEquals(emptyList<Settings>(), gateway.writes)
@@ -179,7 +180,7 @@ class QuickViewViewModelTest {
             gateway.pickGate.complete(null)
             runCurrent()
             assertEquals(listOf("shuffleSources", "pick", "shuffleSources"), gateway.calls.filter { it != "homeSnapshot" && it != "setSettings" })
-            assertEquals(listOf(ShuffleSource(source, "Alpha", 2u)), vm.state.value.chooser)
+            assertEquals(listOf(ShuffleSource(source, "Alpha", 2u, 0u)), vm.state.value.chooser)
             assertEquals(emptyList<Pair<String, Boolean>>(), launches)
             assertEquals(emptyList<Settings>(), gateway.writes)
         }
@@ -199,12 +200,41 @@ class QuickViewViewModelTest {
     }
 
     @Test
+    fun `a movie pick plays from the beginning and an episode pick resumes`() = runTest {
+        withViewModel {
+            vm.pick(source)
+            runCurrent()
+            gateway.pickGate.complete(ShufflePick("film-1", true))
+            runCurrent()
+            assertEquals(listOf("film-1" to true), launches)
+        }
+        withViewModel {
+            vm.pick(source)
+            runCurrent()
+            gateway.pickGate.complete(ShufflePick("ep-1", false))
+            runCurrent()
+            assertEquals(listOf("ep-1" to false), launches)
+        }
+    }
+
+    @Test
+    fun `Random episode passes the pick's start flag through`() = runTest {
+        withViewModel {
+            vm.randomEpisode("series-s")
+            runCurrent()
+            gateway.pickGate.complete(ShufflePick("film-r", true))
+            runCurrent()
+            assertEquals(listOf("film-r" to true), launches)
+        }
+    }
+
+    @Test
     fun `a row's Random episode picks from its series and plays without saving a source`() = runTest {
         withViewModel {
             vm.randomEpisode("series-s")
             runCurrent()
             assertEquals(listOf(ShuffleSourceRef(ShuffleKind.SERIES, "series-s")), gateway.picks)
-            gateway.pickGate.complete("ep-r")
+            gateway.pickGate.complete(ShufflePick("ep-r", false))
             runCurrent()
             assertEquals(listOf("ep-r" to false), launches)
             assertEquals(emptyList<Settings>(), gateway.writes)
@@ -217,10 +247,10 @@ class QuickViewViewModelTest {
             vm.randomEpisode("series-s")
             runCurrent()
             vm.openChooser()
-            gateway.pickGate.complete("ep-r")
+            gateway.pickGate.complete(ShufflePick("ep-r", false))
             runCurrent()
             assertEquals(emptyList<Pair<String, Boolean>>(), launches)
-            assertEquals(listOf(ShuffleSource(source, "Alpha", 2u)), vm.state.value.chooser)
+            assertEquals(listOf(ShuffleSource(source, "Alpha", 2u, 0u)), vm.state.value.chooser)
         }
     }
 
@@ -271,7 +301,7 @@ class QuickViewViewModelTest {
             vm.randomEpisode("series-s")
             runCurrent()
             vm.play("ep-2", fromStart = true)
-            gateway.pickGate.complete("ep-r")
+            gateway.pickGate.complete(ShufflePick("ep-r", false))
             runCurrent()
             assertEquals(listOf("ep-2" to true), launches)
         }

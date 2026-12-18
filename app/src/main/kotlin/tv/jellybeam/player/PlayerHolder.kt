@@ -17,7 +17,6 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -454,6 +453,9 @@ class PlayerHolder(
         C.DEFAULT_BUFFER_SEGMENT_SIZE,
     )
 
+    /** docs/18 §5.5: the automatic buffer over [playbackAllocator]; [load] resets its level for each new video. */
+    private val loadControl = AdaptiveLoadControl(playbackAllocator)
+
     /**
      * Backing value for [JellybeamRenderersFactory]'s `tolerateMislabeledLevels` supplier. [player] is
      * built once for the process lifetime, so [buildPlayer] hands a supplier lambda reading this
@@ -632,27 +634,10 @@ class PlayerHolder(
                 .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
         }
 
-        // Media3's default bufferForPlaybackMs=2500 makes every Direct Play wait 2.5s regardless of
-        // LAN speed; lowering it (and bufferForPlaybackAfterRebufferMs) cuts that. minBufferMs/
-        // maxBufferMs are widened to ride out an observed Wi-Fi stall (15s floor, 60s ceiling).
-        // setTargetBufferBytes is a soft heap target: time is prioritized over it.
-        val loadControl = DefaultLoadControl.Builder()
-            .setAllocator(playbackAllocator)
-            .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 60_000,
-                // Sourced from BufferingInfo's constants so the load control and the OSD's percent
-                // toward resume can never silently drift apart.
-                /* bufferForPlaybackMs = */ BufferingInfo.INITIAL_RESUME_THRESHOLD_MS.toInt(),
-                /* bufferForPlaybackAfterRebufferMs = */ BufferingInfo.REBUFFER_RESUME_THRESHOLD_MS.toInt(),
-            )
-            .setTargetBufferBytes(64 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build()
-
         return ExoPlayer.Builder(appContext)
             .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
+            // docs/18 §5.5: short start thresholds for LAN starts, 15 s to 60 s ahead at level 0, raised after each rebuffer.
             .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -1244,6 +1229,8 @@ class PlayerHolder(
         return PlaybackLiveStats(
             bufferedAheadMs = player.totalBufferedDuration.coerceAtLeast(0L),
             allocatedBufferBytes = playbackAllocator.totalBytesAllocated.toLong().coerceAtLeast(0L),
+            bufferCapBytes = loadControl.capBytes(),
+            bufferCeilingBytes = loadControl.ceilingBytes(),
             bandwidthBytesPerSecond = bandwidthBytesPerSecond(),
             state = state,
             droppedFrames = droppedVideoFrames.get(),
@@ -1352,6 +1339,7 @@ class PlayerHolder(
         resetSeeks("stop")
         // docs/18 §5.2: clearMediaItems' transition must not reserve a resume this stop abandons.
         resumeSeekGate.reset()
+        loadControl.reset()
         player.stop()
         player.clearMediaItems()
     }

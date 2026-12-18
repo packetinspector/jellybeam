@@ -3130,6 +3130,8 @@ class PlaybackViewModelTest {
             livePlaybackStatsValue = PlaybackLiveStats(
                 bufferedAheadMs = 8_500L,
                 allocatedBufferBytes = 4L * 1024L * 1024L,
+                bufferCapBytes = 64L * 1024L * 1024L,
+                bufferCeilingBytes = 300L * 1024L * 1024L,
                 bandwidthBytesPerSecond = 2_000_000L,
                 state = PlaybackLiveState.PLAYING,
                 droppedFrames = 2L,

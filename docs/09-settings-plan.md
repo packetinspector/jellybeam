@@ -28,6 +28,13 @@ the in-memory state and mirror side effects.
   media-cache `NextUpOptions` via `set_next_up_options` on apply.
 - `accent_color: String` (default `pistacchio`) → the Appearance accent, stored as a
   key; Kotlin resolves it (`accentSchemeFor`) and an unknown key shows the default.
+- `background_color: String` (default `notte`) → the Appearance background (Notte, Grafite,
+  Notte blu, Nero), a key resolved by `groundSchemeFor`. It recolours the page, cards, panels,
+  hairlines and scrims, the player's skip pills and toasts included; video, the OSD's own
+  near-black scrims (docs/12 §0) and the ambient screen stay as they are; text, accent and
+  season-chip state colours (filled, dashed, label) do not change; chip fills and borders follow the ground. The picker's third row; OK applies, Back keeps. Settings
+  are device-wide, so an account switch keeps it. A cold start shows the Notte splash, then the
+  saved ground once settings load.
 - `visualizer_pattern: String` (default `swirl`), `visualizer_auto_change:
   bool` (default true) and `ambient_style: String` (`cover` default /
   `visualizer`) → the music visualizer's last chosen pattern, whether it

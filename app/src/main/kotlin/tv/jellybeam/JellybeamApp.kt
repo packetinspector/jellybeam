@@ -126,8 +126,14 @@ object AppGraph {
     var launchWarmup: LaunchWarmup? = null
         private set
 
-    /** docs/09: the one holder and writer of the settings record. */
-    val settingsStore: SettingsStore by lazy { SettingsStore(gateway, processScope) }
+    /** docs/09: the one holder and writer of the settings record; [JellybeamTheme.ground]'s one writer follows it. */
+    val settingsStore: SettingsStore by lazy {
+        SettingsStore(gateway, processScope).also { store ->
+            // Seeded before the first frame when the record is already loaded, so a saved ground doesn't step from Notte.
+            JellybeamTheme.ground = groundSchemeFor(store.settings.value?.backgroundColor)
+            processScope.launch { store.settings.collect { JellybeamTheme.ground = groundSchemeFor(it?.backgroundColor) } }
+        }
+    }
 
     /** docs/21 §2.2: created before [gateway] so every early diag call, including tests that
      * never call [init], has somewhere to record into; [DiagLog.event] is a no-op while disabled.

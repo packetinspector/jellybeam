@@ -33,4 +33,13 @@ class SettingsSectionsTest {
     fun `Home is the seed section SettingsScreen focuses on first mount`() {
         assertEquals(SettingsSection.HOME, settingsSectionOrder().first())
     }
+
+    /** docs/09: a scroll range in Appearance lets a swatch move or a preview swap slide the pane. */
+    @Test
+    fun `Appearance and Updates never scroll the pane, every other section does`() {
+        assertEquals(false, paneScrolls(SettingsSection.APPEARANCE))
+        assertEquals(false, paneScrolls(SettingsSection.UPDATES))
+        SettingsSection.entries.filter { it != SettingsSection.APPEARANCE && it != SettingsSection.UPDATES }
+            .forEach { assertEquals(it.name, true, paneScrolls(it)) }
+    }
 }

@@ -165,7 +165,7 @@ class QuickViewFocusTest {
     fun `the chooser opens on the saved source, else the first row`() {
         val srcA = ShuffleSourceRef(ShuffleKind.COLLECTION, "a")
         val srcB = ShuffleSourceRef(ShuffleKind.GENRE, "b")
-        val sources = listOf(ShuffleSource(srcA, "Alpha", 2u), ShuffleSource(srcB, "Beta", 3u))
+        val sources = listOf(ShuffleSource(srcA, "Alpha", 2u, 0u), ShuffleSource(srcB, "Beta", 3u, 0u))
         // The snapshot carries only the saved ref; the chooser's row matches by it, whatever its current name or count.
         assertEquals(1, chooserStart(sources, srcB))
         assertEquals(0, chooserStart(sources, null))

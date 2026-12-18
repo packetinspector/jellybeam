@@ -412,16 +412,18 @@ class QuickViewFormattingTest {
 
     @Test
     fun `shuffle source words favourites and keeps other names verbatim`() {
-        val fav = ShuffleSource(ShuffleSourceRef(ShuffleKind.FAVORITES, ""), "", 3u)
-        val genre = ShuffleSource(ShuffleSourceRef(ShuffleKind.GENRE, "Comedy"), "Comedy", 31u)
-        val one = ShuffleSource(ShuffleSourceRef(ShuffleKind.COLLECTION, "c1"), "Slow Burners", 1u)
-        assertEquals("Favorite shows", QuickViewFormatting.sourceName(strings, fav.source, fav.name))
+        val fav = ShuffleSource(ShuffleSourceRef(ShuffleKind.FAVORITES, ""), "", 3u, 0u)
+        val genre = ShuffleSource(ShuffleSourceRef(ShuffleKind.GENRE, "Comedy"), "Comedy", 31u, 0u)
+        val one = ShuffleSource(ShuffleSourceRef(ShuffleKind.COLLECTION, "c1"), "Slow Burners", 1u, 0u)
+        assertEquals("Favorites", QuickViewFormatting.sourceName(strings, fav.source, fav.name))
         assertEquals("Comedy", QuickViewFormatting.sourceName(strings, genre.source, genre.name))
         assertEquals("FAVORITES", QuickViewFormatting.sourceKind(strings, fav))
         assertEquals("COLLECTION", QuickViewFormatting.sourceKind(strings, one))
         assertEquals("GENRE", QuickViewFormatting.sourceKind(strings, genre))
         assertEquals("31 SHOWS", QuickViewFormatting.sourceCount(strings, genre))
         assertEquals("1 SHOW", QuickViewFormatting.sourceCount(strings, one))
+        assertEquals("2 SHOWS · 1 MOVIE", QuickViewFormatting.sourceCount(strings, one.copy(seriesCount = 2u, movieCount = 1u)))
+        assertEquals("3 MOVIES", QuickViewFormatting.sourceCount(strings, one.copy(seriesCount = 0u, movieCount = 3u)))
     }
 
     @Test
@@ -429,7 +431,7 @@ class QuickViewFormattingTest {
         fun ref(kind: ShuffleKind) = ShuffleSourceRef(kind, "id")
         assertNull(QuickViewFormatting.shuffleSourceName(strings, null, null))
         assertEquals("Slow Burners", QuickViewFormatting.shuffleSourceName(strings, ref(ShuffleKind.COLLECTION), "Slow Burners"))
-        assertEquals("Favorite shows", QuickViewFormatting.shuffleSourceName(strings, ref(ShuffleKind.FAVORITES), null))
+        assertEquals("Favorites", QuickViewFormatting.shuffleSourceName(strings, ref(ShuffleKind.FAVORITES), null))
         assertNull(QuickViewFormatting.shuffleSourceName(strings, ref(ShuffleKind.GENRE), ""))
     }
 }

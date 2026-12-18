@@ -57,6 +57,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -211,7 +212,7 @@ internal val GENRE_CHIP_VPAD = 4.dp
 internal val CREDITS_LABEL_STYLE = TextStyle(fontFamily = JellybeamTheme.MartianMono, color = JellybeamTheme.Grigio, fontSize = 8.5.sp, letterSpacing = (-0.02).em)
 internal val CREDITS_NAMES_STYLE = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Panna, fontSize = 11.sp)
 private val CREDITS_STUDIO_STYLE = TextStyle(fontFamily = JellybeamTheme.MartianMono, color = JellybeamTheme.Grigio, fontSize = 8.5.sp)
-internal val CREDITS_SEPARATOR_STYLE = TextStyle(fontFamily = JellybeamTheme.MartianMono, color = JellybeamTheme.Hairline, fontSize = 9.sp)
+internal val CREDITS_SEPARATOR_STYLE: TextStyle get() = TextStyle(fontFamily = JellybeamTheme.MartianMono, color = JellybeamTheme.Hairline, fontSize = 9.sp)
 /** The box-drawing bar (as rendered) the credits and spec rows join their cells with. */
 internal const val BOX_SEPARATOR = " │ "
 internal val SPEC_TEXT_STYLE = TextStyle(fontFamily = JellybeamTheme.MartianMono, fontSize = 9.sp)
@@ -224,6 +225,13 @@ internal val CAST_ROLE_STYLE = TextStyle(fontFamily = JellybeamTheme.Archivo, co
 internal val CAST_HEADER_GAP = 12.dp
 internal val CAST_NAME_GAP = 8.dp
 internal val CAST_ROLE_GAP = 2.dp
+
+/** docs/23 Rule 5: a cast card's text block, reserved on every card: two name lines, then the role's gap and one role line. */
+internal fun castTextBlockHeight(nameLine: Dp, roleLine: Dp, showRole: Boolean): Dp =
+    nameLine * 2 + if (showRole) CAST_ROLE_GAP + roleLine else 0.dp
+
+/** docs/23 Rule 5: the role takes the lines a one-line name leaves free, so the block's three lines are shared. */
+internal fun castRoleMaxLines(nameLines: Int): Int = if (nameLines <= 1) 2 else 1
 internal val SEASON_CHIP_STYLE = TextStyle(fontFamily = JellybeamTheme.Archivo, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
 internal val SEASON_CHIP_VPAD = 4.5.dp
 internal val SEASON_ROW_GAP = 14.dp
@@ -2799,8 +2807,6 @@ private fun SpecStripRow(fields: List<DetailFormatting.SpecField>, modifier: Mod
 }
 
 private val EDGE_FADE_WIDTH = 48.dp
-private val EDGE_FADE_LEFT_BRUSH = androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(JellybeamTheme.Notte, Color.Transparent))
-private val EDGE_FADE_RIGHT_BRUSH = androidx.compose.ui.graphics.Brush.horizontalGradient(listOf(Color.Transparent, JellybeamTheme.Notte))
 
 @Composable
 internal fun EdgeFadedLazyRow(listState: LazyListState, height: Dp, content: @Composable () -> Unit) {
@@ -2810,10 +2816,10 @@ internal fun EdgeFadedLazyRow(listState: LazyListState, height: Dp, content: @Co
     Box(modifier = Modifier.fillMaxWidth()) {
         content()
         if (showLeftFade) {
-            Box(modifier = Modifier.align(Alignment.CenterStart).width(EDGE_FADE_WIDTH).height(height).background(EDGE_FADE_LEFT_BRUSH))
+            Box(modifier = Modifier.align(Alignment.CenterStart).width(EDGE_FADE_WIDTH).height(height).background(JellybeamTheme.ground.edgeFadeLeft))
         }
         if (showRightFade) {
-            Box(modifier = Modifier.align(Alignment.CenterEnd).width(EDGE_FADE_WIDTH).height(height).background(EDGE_FADE_RIGHT_BRUSH))
+            Box(modifier = Modifier.align(Alignment.CenterEnd).width(EDGE_FADE_WIDTH).height(height).background(JellybeamTheme.ground.edgeFadeRight))
         }
     }
 }
@@ -2836,7 +2842,7 @@ internal val CAST_ROW_GAP = 22.dp
 
 /**
  * The Cast row: one treatment for all three screens (docs/23-detail-layout-rules.md Rule 5's
- * fixed-size, truncating cards). [showHeader] is Series/Movie's "CAST" label; [showRole] is
+ * fixed-size cards, text wrapping to its reserved block, then truncating). [showHeader] is Series/Movie's "CAST" label; [showRole] is
  * Series/Movie's role line (Episode has neither).
  */
 @OptIn(ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
@@ -2860,14 +2866,11 @@ private fun CastRow(
     // reads [listState] in that same space.
     val window = rememberCardWindow(members, listState, contentWidth, CAST_CARD_WIDTH, CAST_ROW_GAP, active)
 
-    // docs/11 §Loading state: the role line's height is reserved on every card of a role-showing
-    // row, so the row's height does not depend on which portraits are composed.
+    // docs/11 §Loading state: the text block is reserved on every card, so the row's height does
+    // not depend on which portraits are composed; the edge fades are sized to it (docs/23 Rule 5).
     val lines = rememberLineHeights()
-    val roleLineHeight = lines.of(CAST_ROLE_STYLE)
-    // The row's own height (docs/23 Rule 5): the edge fades are sized to it, so showing one can
-    // never make the row taller than its skeleton.
-    val rowHeight = CAST_AVATAR_SIZE + CAST_NAME_GAP + lines.of(CAST_NAME_STYLE) +
-        if (showRole) CAST_ROLE_GAP + roleLineHeight else 0.dp
+    val textBlockHeight = castTextBlockHeight(lines.of(CAST_NAME_STYLE), lines.of(CAST_ROLE_STYLE), showRole)
+    val rowHeight = CAST_AVATAR_SIZE + CAST_NAME_GAP + textBlockHeight
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(CAST_HEADER_GAP)) {
         if (showHeader) {
@@ -2897,7 +2900,7 @@ private fun CastRow(
                             memory = memory,
                             key = "person:${person.id}",
                             showRole = showRole,
-                            roleLineHeight = roleLineHeight,
+                            textBlockHeight = textBlockHeight,
                             focusRequester = requester,
                             onClick = { onOpenPerson(person) },
                         )
@@ -2914,7 +2917,7 @@ private fun CastPortrait(
     memory: FocusMemory,
     key: String,
     showRole: Boolean,
-    roleLineHeight: Dp,
+    textBlockHeight: Dp,
     focusRequester: FocusRequester,
     onClick: () -> Unit,
 ) {
@@ -2953,25 +2956,26 @@ private fun CastPortrait(
             )
         }
         Box(modifier = Modifier.height(CAST_NAME_GAP))
-        BasicText(
-            text = person.name.orEmpty(),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth(),
-            style = CAST_NAME_STYLE,
-        )
-        if (showRole) {
-            Box(modifier = Modifier.height(CAST_ROLE_GAP))
-            Box(modifier = Modifier.fillMaxWidth().height(roleLineHeight)) {
-                person.role?.takeIf { it.isNotBlank() }?.let { role ->
-                    BasicText(
-                        text = role,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.fillMaxWidth(),
-                        style = CAST_ROLE_STYLE,
-                    )
-                }
+        Column(modifier = Modifier.fillMaxWidth().height(textBlockHeight)) {
+            var nameLines by remember { mutableIntStateOf(1) }
+            BasicText(
+                text = person.name.orEmpty(),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { nameLines = it.lineCount },
+                modifier = Modifier.fillMaxWidth(),
+                style = CAST_NAME_STYLE,
+            )
+            val role = person.role?.takeIf { showRole && it.isNotBlank() }
+            if (role != null) {
+                Box(modifier = Modifier.height(CAST_ROLE_GAP))
+                BasicText(
+                    text = role,
+                    maxLines = castRoleMaxLines(nameLines),
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = CAST_ROLE_STYLE,
+                )
             }
         }
     }

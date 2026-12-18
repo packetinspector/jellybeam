@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Test
 import tv.jellybeam.AccentSchemes
+import tv.jellybeam.GroundScheme
 import tv.jellybeam.accentSchemeFor
 
 /** docs/09 Appearance: the swatch grid's navigation, entry and preview rules as pure functions. */
@@ -40,11 +41,28 @@ class AppearanceSectionTest {
     }
 
     @Test
-    fun `up from light and down from deep stay`() {
+    fun `up from light stays`() {
+        for (col in 0 until ACCENT_COLUMNS) assertEquals(AccentStep.Stay, accentStep(col, AccentDir.Up))
+    }
+
+    @Test
+    fun `down from deep reaches the ground under it, or stays where no ground is`() {
+        val grounds = GroundScheme.entries.size
+        assertEquals(4, grounds)
         for (col in 0 until ACCENT_COLUMNS) {
-            assertEquals(AccentStep.Stay, accentStep(col, AccentDir.Up))
-            assertEquals(AccentStep.Stay, accentStep(col + ACCENT_COLUMNS, AccentDir.Down))
+            val expected = if (col < grounds) AccentStep.To(AccentSchemes.size + col) else AccentStep.Stay
+            assertEquals(expected, accentStep(col + ACCENT_COLUMNS, AccentDir.Down))
         }
+    }
+
+    @Test
+    fun `the ground row goes up to deep, stops at its last swatch and its bottom, and leaves left to the rail`() {
+        val first = AccentSchemes.size
+        val lastGround = SWATCH_COUNT - 1
+        assertEquals(AccentStep.To(ACCENT_COLUMNS), accentStep(first, AccentDir.Up))
+        assertEquals(AccentStep.Rail, accentStep(first, AccentDir.Left))
+        assertEquals(AccentStep.Stay, accentStep(lastGround, AccentDir.Right))
+        assertEquals(AccentStep.Stay, accentStep(first, AccentDir.Down))
     }
 
     @Test

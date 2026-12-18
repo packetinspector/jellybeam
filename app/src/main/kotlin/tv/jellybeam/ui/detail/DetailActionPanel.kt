@@ -105,14 +105,9 @@ private val PANEL_SHADOW_WIDTH = 70.dp
 private val PANEL_GUTTER = 14.dp
 private const val PANEL_ANIMATION_MS = 250
 
-/** `#100D0B` -- panel ground; no [JellybeamTheme] token matches. */
-private val PanelGround = Color(0xFF100D0B)
-
 /** `#6B6157` -- unfocused row/heading-label state text. */
 private val PanelMuted = Color(0xFF6B6157)
 
-/** `rgba(7,6,5,0.9)` -- the shadow gradient's edge stop, adjacent to the panel. */
-private val PanelShadowEdge = Color(0xFF070605).copy(alpha = 0.9f)
 
 /** §1 rule 1: the round `···` door pill, second on every page, right of the primary pill. */
 @Composable
@@ -391,13 +386,13 @@ internal fun ActionPanelFrame(
             modifier = Modifier
                 .width(PANEL_SHADOW_WIDTH)
                 .fillMaxHeight()
-                .background(Brush.horizontalGradient(listOf(Color.Transparent, PanelShadowEdge))),
+                .background(Brush.horizontalGradient(listOf(Color.Transparent, JellybeamTheme.ground.actionPanelShadow.copy(alpha = 0.9f)))),
         )
         Box(
             modifier = Modifier
                 .width(PANEL_WIDTH)
                 .fillMaxHeight()
-                .background(PanelGround)
+                .background(JellybeamTheme.ground.actionPanel)
                 .drawBehind {
                     drawLine(JellybeamTheme.Hairline, Offset(0f, 0f), Offset(0f, size.height), strokeWidth = 0.5.dp.toPx())
                 }
@@ -440,7 +435,7 @@ private fun PanelHeader(itemName: String, seasonNumber: Int?, level: MenuLevel) 
     val collectionsLabel = stringResource(R.string.detail_menu_collections_header).uppercaseUi()
     val extrasLabel = stringResource(R.string.detail_menu_extras).uppercaseUi()
     val ink = LocalAccent.current.accentInk
-    val kicker = remember(level, actionsLabel, seasonLabel, collectionsLabel, extrasLabel, ink) {
+    val kicker = remember(level, actionsLabel, seasonLabel, collectionsLabel, extrasLabel, ink, JellybeamTheme.ground) {
         buildAnnotatedString {
             if (level != MenuLevel.FIRST) {
                 withStyle(SpanStyle(color = JellybeamTheme.HairlineStrong)) { append("◂ ") }
@@ -570,7 +565,7 @@ private fun footerText(level: MenuLevel, confirmVisible: Boolean, actionRowCount
     val backForActions = stringResource(R.string.detail_menu_footer_back_for_actions).uppercaseUi()
     val backToClose = stringResource(R.string.detail_menu_footer_close).uppercaseUi()
     val actionsCount = pluralStringResource(R.plurals.detail_menu_footer_actions_count, actionRowCount, actionRowCount).uppercaseUi()
-    return remember(level, confirmVisible, actionRowCount, backToCancel, backForActions, backToClose, actionsCount) {
+    return remember(level, confirmVisible, actionRowCount, backToCancel, backForActions, backToClose, actionsCount, JellybeamTheme.ground) {
         when {
             confirmVisible -> panelFooterText(backToCancel, null)
             level != MenuLevel.FIRST -> panelFooterText(backForActions, null)

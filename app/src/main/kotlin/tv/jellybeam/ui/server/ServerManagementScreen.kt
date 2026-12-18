@@ -379,7 +379,7 @@ internal fun ServerAction(
         else -> JellybeamTheme.Surface
     }
     val foreground = when {
-        focused -> if (destructive) JellybeamTheme.Notte else accent.onAccent
+        focused -> if (destructive) JellybeamTheme.NotteInk else accent.onAccent
         inert -> JellybeamTheme.Grigio
         else -> JellybeamTheme.Panna
     }

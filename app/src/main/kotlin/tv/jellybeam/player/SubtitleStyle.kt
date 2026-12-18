@@ -1,5 +1,7 @@
 package tv.jellybeam.player
 
+import androidx.media3.common.C
+import androidx.media3.common.Tracks
 import uniffi.jellybeam_core.Settings
 import uniffi.jellybeam_core.SubtitleColorPreset
 import uniffi.jellybeam_core.SubtitlePositionPreset
@@ -47,4 +49,19 @@ fun subtitlePositionBottomFraction(position: SubtitlePositionPreset): Float = wh
     SubtitlePositionPreset.RAISED -> 0.16f
     SubtitlePositionPreset.HIGHER -> 0.24f
     SubtitlePositionPreset.HIGHEST -> 0.32f
+}
+
+/** docs/12 §16: text reflows beside an open sheet; a bitmap cue keeps its authored size and place, since a narrower view squeezes it. */
+fun subtitleSheetMarginPx(sheetPx: Int, bitmapCues: Boolean): Int = if (bitmapCues) 0 else sheetPx
+
+private val BITMAP_SUBTITLE_FORMATS = setOf("PGS", "VobSub", "DVB")
+
+/** Media3 keeps the source MIME in `codecs` once it parses subtitles during extraction. */
+fun isBitmapSubtitle(sampleMimeType: String?, codecs: String?): Boolean =
+    (TrackChoiceText.subtitleFormat(sampleMimeType) ?: TrackChoiceText.subtitleFormat(codecs)) in BITMAP_SUBTITLE_FORMATS
+
+/** docs/12 §16: whether the selected text track draws bitmap cues. */
+fun selectedBitmapText(tracks: Tracks): Boolean = tracks.groups.any { group ->
+    group.type == C.TRACK_TYPE_TEXT &&
+        (0 until group.length).any { group.isTrackSelected(it) && group.getTrackFormat(it).let { f -> isBitmapSubtitle(f.sampleMimeType, f.codecs) } }
 }

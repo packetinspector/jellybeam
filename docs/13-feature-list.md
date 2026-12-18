@@ -42,8 +42,9 @@ each library's size and how much is watched, with two length chips (Under
 episode count, newest added first, and a Movie night chip ("ends by 11:00") that
 opens All movies, unwatched and finishing by then, with an Ends by filter; an
 info line says what the focused chip lists; Shuffle plays a
-random episode from favourite shows, a collection or a genre, uniform over
-shows, and remembers the pick per account. No added-on dates or counts are
+random movie (from the start) or episode from your favourites, a collection or
+a genre, uniform over titles (a movie weighs as one show), and remembers the
+pick per account. No added-on dates or counts are
 shown anywhere, and nothing runs until the screen is opened.
 <!-- verified: core/ffi/src/home/quickview.rs; app/src/main/kotlin/tv/jellybeam/ui/home/quickview/; app/src/main/kotlin/tv/jellybeam/ui/library/LibraryViewKind.kt; app/src/main/kotlin/tv/jellybeam/ui/nav/NavDrawerHost.kt -->
 
@@ -98,7 +99,8 @@ stream profile, from there; its last cell says what Play will do on this TV:
 DIRECT PLAY, WILL TRANSCODE (with the reason, e.g. AV1) or, in amber, WON'T
 PLAY (AV1) when the Quality mode is Direct Play or the server doesn't allow
 this user to transcode, judged against the same device profile the server is
-sent, any version counting, docs/18 §6 -- and a fixed-width cast row --
+sent, any version counting, docs/18 §6 -- and a fixed-width cast row whose
+names and characters wrap to two lines before they truncate --
 nothing overlaps however long the title, synopsis, or a cast name runs, and
 nothing moves while the page loads: each region still waiting on its data -- eyebrow,
 genre chips, credits, spec capsule, cast, Up Next, season chips, episode shelf --
@@ -452,7 +454,7 @@ player.
 
 **Fast start** — container metadata is read through a small buffer, so a long MKV whose seek index sits at the end of the file reaches its first frame up to ~0.4 s sooner on a TV (docs/18 §5.3); after the first play, such a file's seek index is kept on the device, so later starts skip reading it entirely (docs/18 §5.4).
 **Resilience** — passthrough audio no longer jumps ahead after a seek (Media3 with the upstream position fix, docs/06), so a skip never parks playback in an endless buffering state and the next item never stutters; an observe-only audio clock check logs any position that still runs ahead of what has played, the clock's drift rate once a minute and any change in passthrough support (numbers only, docs/18 §5.1); network-aware load retry policy riding out Wi-Fi radio stalls
-(60s / 64MB buffer, up to 90s of retries before surfacing an error); transcodes are bounded on the server's side (docs/18 §7): a failing server conversion is retried once and then reported, a burst of skips restarts the server's encode at most twice, a file whose streams end early stops asking the server once it runs dry and ends at the real end as a normal, watched end, a video that freezes with nothing loading gets one automatic re-seek and, if it is still frozen, stops with a message instead of spinning, video the TV can't decode ends with a message naming the codec instead of a black picture, and a software decoder's transcode is scaled to the size it can decode;
+(up to 90s of retries before surfacing an error); an automatic buffer that starts each video at 15–60 s / 64 MB for a fast start, holds more after every time a slow stream runs dry (up to 8x), and never grows past what the TV's memory can hold, shown on the stats sheet as the buffer's cap (docs/18 §5.5); transcodes are bounded on the server's side (docs/18 §7): a failing server conversion is retried once and then reported, a burst of skips restarts the server's encode at most twice, a file whose streams end early stops asking the server once it runs dry and ends at the real end as a normal, watched end, a video that freezes with nothing loading gets one automatic re-seek and, if it is still frozen, stops with a message instead of spinning, video the TV can't decode ends with a message naming the codec instead of a black picture, and a software decoder's transcode is scaled to the size it can decode;
 reconnect with backoff on transient network errors, frozen resume position
 preserved across the interlock; transactional sync/sign-in (add-server and
 view-snapshot writes are all-or-nothing, revoked-library cleanup on
@@ -529,8 +531,9 @@ payload.
 **Settings** — whole-record Rust-owned settings store (`get_settings`/
 `set_settings`, tolerant load/migration, atomic file replacement and ordered
 Settings-screen saves); Appearance section (twelve accent colours in light and
-deep shades with a live preview; OK applies across the app at once, Back keeps
-the current one; the header mascot and wordmark follow the accent and appear in
+deep shades, and four backgrounds -- Notte, Grafite, Notte blu and pure-black
+Nero -- that recolour pages, cards, panels and scrims, each with a live preview;
+OK applies across the app at once, Back keeps the current one; the header mascot and wordmark follow the accent and appear in
 the preview, while launcher art, the launch screen and other mascot poses stay Pistacchio); Home section (Next Up cutoff
 presets + rewatching toggle, per-library Home visibility, shelf size (10/20/30,
 default 20, every Home row), Resume art chips for Continue Watching and Next Up (Episode / Series thumb / Poster), Favorites row toggle, hide-watched-in-Latest,

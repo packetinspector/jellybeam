@@ -156,7 +156,7 @@
     <string name="settings_appearance_accent_label">Couleur d\'accent</string>
     <string name="settings_appearance_light">Clair</string>
     <string name="settings_appearance_deep">Foncé</string>
-    <string name="settings_appearance_preview">Aperçu</string>
+    <string name="settings_appearance_background">Fond</string>
     <string name="settings_appearance_sample_title">Le Long Week-end</string>
     <string name="settings_appearance_sample_count">3 spectateurs</string>
     <string name="settings_appearance_sample_start">Démarrer</string>

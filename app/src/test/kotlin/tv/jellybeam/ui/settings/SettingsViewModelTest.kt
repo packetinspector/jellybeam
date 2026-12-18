@@ -217,6 +217,18 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun `selecting a background writes its key and nothing else`() = runTest {
+        val seeded = defaultTestSettings()
+        val gateway = FakeCoreGateway(settings = seeded)
+        val viewModel = SettingsViewModel(gateway, SettingsStore(gateway, backgroundScope), ioDispatcher = Dispatchers.Main)
+
+        viewModel.selectBackground("nero")
+
+        assertEquals(seeded.copy(backgroundColor = "nero"), gateway.setSettingsCalls.single())
+        assertEquals("nero", viewModel.state.value.settings.backgroundColor)
+    }
+
+    @Test
     fun `selecting an accent writes its key and nothing else, and no write happens before it`() = runTest {
         val seeded = defaultTestSettings().copy(accentColor = "pistacchio")
         val gateway = FakeCoreGateway(settings = seeded)

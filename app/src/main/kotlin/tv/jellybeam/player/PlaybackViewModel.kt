@@ -282,6 +282,8 @@ data class PlaybackUiState internal constructor(
     val skipForwardMs: Long = SeekMath.SKIP_MS,
     /** Read once per session in [start]; PlaybackScreen's `AndroidView` update block applies it. */
     val subtitleStyle: SubtitleStyle = SubtitleStyle(),
+    /** docs/12 §16: the selected text track draws bitmap cues (PGS, VobSub, DVB), so an open sheet leaves it unmoved instead of narrowing it. */
+    val bitmapSubtitle: Boolean = false,
     /** docs/12 §12: the one menu or sheet open over the OSD, if any -- opening one replaces the
      * last, so no two are ever up together. The per-surface reads below ([speedMenuOpen],
      * [trackPicker], ...) all derive from it.
@@ -2334,7 +2336,7 @@ class PlaybackViewModel internal constructor(
             val dot = if (tracks.isEmpty) state.nonDefaultTrackActive else selected.nonDefault
             // docs/18 §3.2: derived once per dispatch, so a load's clear and the cached file's return publish as one frame.
             val cues = trackChoice.shownSidecar?.let(sidecarCache::get)
-            state.copy(nonDefaultTrackActive = dot, sidecarCues = cues).withTrackPicker { pickerState(rows, selected) }
+            state.copy(nonDefaultTrackActive = dot, sidecarCues = cues, bitmapSubtitle = selectedBitmapText(tracks)).withTrackPicker { pickerState(rows, selected) }
         }
         // docs/12 §16: a delay means something only while a real subtitle (embedded or sidecar, never burn-in) is selected.
         if (!tracks.isEmpty && selected.text < 0) closeSubtitleDelay()

@@ -27,7 +27,7 @@
         <item quantity="one">%1$s · %2$d available</item>
         <item quantity="other">%1$s · %2$d available</item>
     </plurals>
-    <string name="player_stats_buffer_value">%1$.1fs ahead · %2$.1f MiB</string>
+    <string name="player_stats_buffer_value">%1$.1fs ahead · %2$.1f of %3$.1f MiB · heap %4$.1f</string>
     <string name="player_stats_network_value">%1$.2f Mbit/s</string>
     <plurals name="player_stats_health_value">
         <item quantity="one">%1$s · %2$d dropped</item>

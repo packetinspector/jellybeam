@@ -1,7 +1,13 @@
 package tv.jellybeam.player
 
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.Tracks
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import tv.jellybeam.data.defaultTestSettings
 import uniffi.jellybeam_core.SubtitleColorPreset
@@ -49,5 +55,49 @@ class SubtitleStyleTest {
         val fractions = SubtitlePositionPreset.entries.map(::subtitlePositionBottomFraction)
         assertEquals(0.08f, fractions.first())
         assertEquals(fractions.sorted(), fractions)
+    }
+
+    @Test
+    fun `no sheet leaves the subtitle layer alone`() {
+        assertEquals(0, subtitleSheetMarginPx(sheetPx = 0, bitmapCues = false))
+    }
+
+    @Test
+    fun `text reflows beside the sheet`() {
+        assertEquals(900, subtitleSheetMarginPx(sheetPx = 900, bitmapCues = false))
+    }
+
+    /** UAT: a narrowed view squeezes a bitmap cue and a scaled one is too small, so it stays full size, unmoved. */
+    @Test
+    fun `a bitmap subtitle keeps its full size and place under the sheet`() {
+        assertEquals(0, subtitleSheetMarginPx(sheetPx = 900, bitmapCues = true))
+    }
+
+    @Test
+    fun `PGS, VobSub and DVB are bitmaps whether or not Media3 parsed them during extraction`() {
+        assertTrue(isBitmapSubtitle("application/pgs", null))
+        assertTrue(isBitmapSubtitle("application/x-media3-cues", "application/vobsub"))
+        assertTrue(isBitmapSubtitle("application/dvbsubs", null))
+        assertFalse(isBitmapSubtitle("application/x-media3-cues", "application/x-subrip"))
+        assertFalse(isBitmapSubtitle("text/x-ssa", null))
+    }
+
+    private fun textTracks(mime: String, selected: Boolean) = Tracks(
+        listOf(
+            Tracks.Group(
+                TrackGroup(Format.Builder().setSampleMimeType(mime).build()),
+                false,
+                intArrayOf(C.FORMAT_HANDLED),
+                booleanArrayOf(selected),
+            ),
+        ),
+    )
+
+    @Test
+    fun `only a selected bitmap text track counts as bitmap`() {
+        assertTrue(selectedBitmapText(textTracks("application/pgs", selected = true)))
+        assertFalse(selectedBitmapText(textTracks("application/pgs", selected = false)))
+        assertFalse(selectedBitmapText(textTracks("application/x-subrip", selected = true)))
+        assertFalse(selectedBitmapText(Tracks.EMPTY))
     }
 }

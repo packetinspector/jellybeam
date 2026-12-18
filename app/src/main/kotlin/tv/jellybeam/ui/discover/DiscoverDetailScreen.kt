@@ -864,10 +864,14 @@ private fun RequestOptionsDialog(
                     }
                     state.seasons.forEach { season ->
                         val checked = !season.requestable || state.seasonSelection[season.seasonNumber] == true
+                        // docs/07 §4: the row's own ring is its only focus cue (the app provides no indication).
+                        var rowFocused by remember(season.seasonNumber) { mutableStateOf(false) }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .let { if (season.requestable) it.seedFocusIfFirst() else it }
+                                .onFocusChanged { rowFocused = it.isFocused }
+                                .focusRing(rowFocused, cornerRadius = 6.dp, color = LocalAccent.current.accentInk)
                                 .clickable(enabled = season.requestable) { viewModel.toggleSeason(season) }
                                 .padding(vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),

@@ -1607,19 +1607,18 @@ internal fun PlaybackScreen(
                 }
             },
             update = { playerView ->
-                // docs/12 §16: SubtitleView lays out cues within its own measured bounds, ignoring
-                // the sheet drawn over it. Shrinking the view's right margin by the sheet width
-                // reflows cues into the remaining left column; reset to 0 when no sheet is open.
+                // docs/12 §16: SubtitleView lays out cues within its own bounds, ignoring the sheet drawn over it.
                 val sheetOpen = state.statsSheetLive != null || state.libraryInfoOverlay != null
-                val sheetMarginPx = if (sheetOpen) with(density) { Osd.SHEET_WIDTH.roundToPx() } else 0
+                val sheetPx = if (sheetOpen) with(density) { Osd.SHEET_WIDTH.roundToPx() } else 0
+                val marginPx = subtitleSheetMarginPx(sheetPx, state.bitmapSubtitle)
                 val osdFraction = if (osdVisible) SUBTITLE_BOTTOM_FRACTION_OSD else SUBTITLE_BOTTOM_FRACTION_DEFAULT
                 val positionFraction = subtitlePositionBottomFraction(state.subtitleStyle.position)
                 listOfNotNull(playerView.subtitleView, sidecarView).forEach { view ->
                     view.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * state.subtitleStyle.scale)
                     view.setStyle(captionStyleCompat(state.subtitleStyle, captioningManager))
                     (view.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { params ->
-                        if (params.rightMargin != sheetMarginPx) {
-                            params.rightMargin = sheetMarginPx
+                        if (params.rightMargin != marginPx) {
+                            params.rightMargin = marginPx
                             view.layoutParams = params
                         }
                     }

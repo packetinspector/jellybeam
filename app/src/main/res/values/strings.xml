@@ -233,7 +233,7 @@
     <string name="settings_appearance_accent_label">Accent colour</string>
     <string name="settings_appearance_light">Light</string>
     <string name="settings_appearance_deep">Deep</string>
-    <string name="settings_appearance_preview">Preview</string>
+    <string name="settings_appearance_background">Background</string>
     <string name="settings_appearance_sample_title">The Long Weekend</string>
     <string name="settings_appearance_sample_count">3 watching</string>
     <string name="settings_appearance_sample_start">Start</string>

@@ -358,6 +358,7 @@ class SettingsViewModel(
 
     /** docs/09: only an OK on a swatch writes; browsing is screen-local. */
     fun selectAccent(key: String) = updateSettings { it.copy(accentColor = key) }
+    fun selectBackground(key: String) = updateSettings { it.copy(backgroundColor = key) }
 
     fun selectNextUpCutoff(days: UInt?) = updateSettings { it.copy(nextUpCutoffDays = days) }
 

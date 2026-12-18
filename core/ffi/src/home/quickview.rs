@@ -280,6 +280,7 @@ pub struct ShuffleSource {
     pub source: ShuffleSourceRef,
     pub name: String,
     pub series_count: u32,
+    pub movie_count: u32,
 }
 
 /// docs/32 §1.8: one account's saved Shuffle source.
@@ -965,40 +966,61 @@ fn draw_index(draw: u64, len: usize) -> Option<usize> {
     usize::try_from((u128::from(draw) * len) >> 64).ok()
 }
 
-/// docs/32 §1.8: one series uniformly from `series`, then one of its episodes uniformly, both
-/// drawn from `seed`; `None` when there is no series or the drawn one has no episode.
+/// docs/32 §1.8: one pick of Shuffle or a row's Random episode: the item to play, and whether
+/// it starts at 0 (a movie) rather than at its saved position (an episode).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct ShufflePick {
+    pub item_id: String,
+    pub start_from_beginning: bool,
+}
+
+/// docs/32 §1.8: one slot uniformly from `titles` (`(id, is_movie)`), both draws from `seed`: a
+/// movie is the pick itself, a series yields one of its episodes uniformly; `None` when there
+/// is no slot or the drawn series has no episode.
 fn pick(
     seed: u64,
-    series: &[String],
+    titles: &[(String, bool)],
     episodes_of: impl FnOnce(&str) -> Vec<String>,
-) -> Option<String> {
-    let chosen = series.get(draw_index(
+) -> Option<ShufflePick> {
+    let (chosen, is_movie) = titles.get(draw_index(
         jellyfin_core::splitmix64(seed, 1),
-        series.len(),
+        titles.len(),
     )?)?;
+    if *is_movie {
+        return Some(ShufflePick {
+            item_id: chosen.clone(),
+            start_from_beginning: true,
+        });
+    }
     let episodes = episodes_of(chosen);
     let index = draw_index(jellyfin_core::splitmix64(seed, 2), episodes.len())?;
-    episodes.into_iter().nth(index)
+    episodes.into_iter().nth(index).map(|item_id| ShufflePick {
+        item_id,
+        start_from_beginning: false,
+    })
 }
 
 #[uniffi::export]
 impl JellybeamCore {
     /// docs/32 §1.8: the chooser's sources, read once when it opens: favourites, collections, then
-    /// genres, each by name. Empty before the mirror opens.
+    /// genres, each by name with its series and movie counts. Empty before the mirror opens.
     pub fn quickview_shuffle_sources(&self) -> Vec<ShuffleSource> {
         let (mirror, settings, _) = self.home_inputs();
         mirror.map_or_else(Vec::new, |m| m.series_sets(&settings.hidden_library_ids))
     }
 
-    /// docs/32 §1.8: a random non-virtual episode id of `source` (a chooser source, or one
-    /// series for a row's Random episode), uniform over its series first; `None` when nothing is
+    /// docs/32 §1.8: a random pick of `source` (a chooser source, or one series for a row's
+    /// Random episode), uniform over its series and movies first; `None` when nothing is
     /// pickable or the source is gone. Saves nothing: Kotlin stores the source through
     /// `SettingsStore`, the settings' single writer.
-    pub fn quickview_pick(&self, source: ShuffleSourceRef) -> Result<Option<String>, CoreError> {
+    pub fn quickview_pick(
+        &self,
+        source: ShuffleSourceRef,
+    ) -> Result<Option<ShufflePick>, CoreError> {
         let (mirror, settings, _) = self.home_inputs();
         let mirror = mirror.ok_or(CoreError::MirrorNotOpen)?;
-        let series = mirror.series_in_set(&source, &settings.hidden_library_ids);
-        Ok(pick(jellyfin_core::random_u64(), &series, |id| {
+        let titles = mirror.titles_in_set(&source, &settings.hidden_library_ids);
+        Ok(pick(jellyfin_core::random_u64(), &titles, |id| {
             mirror.playable_episode_ids(id)
         }))
     }
@@ -1864,9 +1886,13 @@ mod tests {
         assert_eq!(settings.source_for("mirror-c"), None);
     }
 
+    fn series_slots(ids: &[&str]) -> Vec<(String, bool)> {
+        ids.iter().map(|id| (id.to_string(), false)).collect()
+    }
+
     #[test]
     fn the_pick_is_uniform_over_series_then_over_episodes() {
-        let series = vec!["one".to_string(), "hundred".to_string()];
+        let series = series_slots(&["one", "hundred"]);
         let episodes = |id: &str| -> Vec<String> {
             let n = if id == "one" { 1 } else { 100 };
             (0..n).map(|i| format!("{id}-{i}")).collect()
@@ -1874,11 +1900,12 @@ mod tests {
         let mut from_one = 0;
         let mut hundred_seen = HashSet::new();
         for seed in 0..2000 {
-            let id = pick(seed, &series, episodes).expect("a pick");
-            if id == "one-0" {
+            let pick = pick(seed, &series, episodes).expect("a pick");
+            assert!(!pick.start_from_beginning, "an episode resumes");
+            if pick.item_id == "one-0" {
                 from_one += 1;
             } else {
-                hundred_seen.insert(id);
+                hundred_seen.insert(pick.item_id);
             }
         }
         assert!(
@@ -1893,9 +1920,33 @@ mod tests {
         assert_eq!(pick(7, &series, episodes), pick(7, &series, episodes));
     }
 
+    /// docs/32 §1.8: a movie is one slot like a series, and a drawn one is the pick itself, from
+    /// the start, without reading any episodes.
+    #[test]
+    fn a_drawn_movie_is_the_pick_from_the_start_and_weighs_as_one_series() {
+        let only_movie = [("film".to_string(), true)];
+        let unreachable = |id: &str| -> Vec<String> { panic!("episodes read for {id}") };
+        assert_eq!(
+            pick(3, &only_movie, unreachable),
+            Some(ShufflePick {
+                item_id: "film".to_string(),
+                start_from_beginning: true
+            })
+        );
+        let mixed = [("film".to_string(), true), ("hundred".to_string(), false)];
+        let episodes = |_: &str| -> Vec<String> { (0..100).map(|i| format!("e{i}")).collect() };
+        let movies = (0..2000)
+            .filter(|&seed| pick(seed, &mixed, episodes).is_some_and(|p| p.start_from_beginning))
+            .count();
+        assert!(
+            (850..=1150).contains(&movies),
+            "the movie drew {movies} of 2000 against a 100-episode show"
+        );
+    }
+
     #[test]
     fn nothing_is_picked_without_a_series_or_an_episode() {
         assert_eq!(pick(1, &[], |_| vec!["e".to_string()]), None);
-        assert_eq!(pick(1, &["s".to_string()], |_| Vec::new()), None);
+        assert_eq!(pick(1, &series_slots(&["s"]), |_| Vec::new()), None);
     }
 }

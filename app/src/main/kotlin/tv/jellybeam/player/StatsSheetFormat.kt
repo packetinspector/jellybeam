@@ -135,6 +135,8 @@ object StatsSheetFormat {
         R.string.player_stats_buffer_value,
         live.bufferedAheadMs.coerceAtLeast(0L) / 1_000.0,
         live.allocatedBufferBytes.coerceAtLeast(0L) / (1024.0 * 1024.0),
+        live.bufferCapBytes.coerceAtLeast(0L) / (1024.0 * 1024.0),
+        live.bufferCeilingBytes.coerceAtLeast(0L) / (1024.0 * 1024.0),
     )
 
     internal fun networkValue(strings: UiStrings, live: PlaybackLiveStats): String =

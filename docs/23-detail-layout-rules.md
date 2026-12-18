@@ -66,9 +66,9 @@ The technical strip stays where it always was: its own line between the credits 
 
 It is doing structural work, not just reporting: it is the rule that separates the reading half of the page from the browsing half, and it always sits the same distance under the content, whatever follows it.
 
-## Rule 5 — Cast items are fixed-size and truncate
+## Rule 5 — Cast items are fixed-size, wrap, then truncate
 
-Cards are `168px` wide, `flex: 0 0 168px`, gap 44px, 128px round avatars. Name and role are both `white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 168px`. A long name truncates instead of widening its card and knocking the row out of alignment.
+Cards are `168px` wide, `flex: 0 0 168px`, gap 44px, 128px round avatars. Every card reserves one text block of three lines: the name wraps to two lines, and the role takes the lines the name leaves free (two under a one-line name, one under a two-line name); past that both end in an ellipsis within `max-width: 168px`. A long name wraps or truncates instead of widening its card, and the reserved block keeps the row aligned. Episode cards (no role) reserve the two name lines.
 
 ## Acceptance tests
 
@@ -76,7 +76,7 @@ Ship none of this until all five pass on a 1920×1080 frame with `overflow: hidd
 
 1. **Long everything.** Two-line title + 9-line synopsis + 3 genre chips: no region overlaps another, content bottom ≤ 1080.
 2. **Short everything.** One-line title, one-line synopsis: the spec capsule follows the content and the cast band stays at the bottom.
-3. **Long names.** A 40-character cast name and a 4-name writer list: both truncate, neither reflows its neighbours.
+3. **Long names.** A 40-character cast name and a 4-name writer list: the name wraps then truncates, the list truncates, neither reflows its neighbours.
 4. **No cast.** Cast band absent entirely: nothing else moves out of position.
 5. **Series and Episode.** Same three checks — they inherit the same structure.
 

@@ -96,6 +96,8 @@ class FakePlaybackPlayer : PlaybackPlayer {
     var livePlaybackStatsValue = PlaybackLiveStats(
         bufferedAheadMs = 0L,
         allocatedBufferBytes = 0L,
+        bufferCapBytes = 0L,
+        bufferCeilingBytes = 0L,
         bandwidthBytesPerSecond = 0L,
         state = PlaybackLiveState.IDLE,
         droppedFrames = 0L,
