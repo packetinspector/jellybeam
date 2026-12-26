@@ -139,11 +139,13 @@ class InstallerPolicyTest {
         assertEquals(SLOW_POLL_MS, pollIntervalMs("Idle", resumed = true, playback = false))
         assertEquals(SLOW_POLL_MS, pollIntervalMs("Current", resumed = true, playback = false))
     }
-    @Test fun `snapshots publish only when generation or revision moved`() {
-        assertTrue(shouldPublish(null, null, 1u, 1u))
-        assertFalse(shouldPublish(1u, 7u, 1u, 7u))
-        assertTrue(shouldPublish(1u, 7u, 1u, 8u))
-        assertTrue(shouldPublish(1u, 7u, 2u, 7u))
+    @Test fun `snapshots publish only when generation, revision or the notice moved`() {
+        assertTrue(shouldPublish(null, null, 1u, 1u, false, false))
+        assertFalse(shouldPublish(1u, 7u, 1u, 7u, false, false))
+        assertTrue(shouldPublish(1u, 7u, 1u, 8u, false, false))
+        assertTrue(shouldPublish(1u, 7u, 2u, 7u, false, false))
+        // Later ran out: the clock alone brings the notice back.
+        assertTrue(shouldPublish(1u, 7u, 1u, 7u, seenNotice = false, notice = true))
     }
     @Test fun `second install press neither overlaps work nor targets a stale generation`() {
         assertTrue(mayContinueInstall(false, 3u, 3u))

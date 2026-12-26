@@ -59,19 +59,13 @@ ROOTS = [
     "NewGroupRequestDto",
     "JoinGroupRequestDto",
     "PlayRequestDto",
-    "SetPlaylistItemRequestDto",
-    "RemoveFromPlaylistRequestDto",
-    "MovePlaylistItemRequestDto",
     "QueueRequestDto",
     "SeekRequestDto",
     "BufferRequestDto",
     "ReadyRequestDto",
-    "IgnoreWaitRequestDto",
     "NextItemRequestDto",
     "PreviousItemRequestDto",
     "PingRequestDto",
-    "SetRepeatModeRequestDto",
-    "SetShuffleModeRequestDto",
 ]
 
 # Response-side fields the spec marks `required` that a real server can omit

@@ -177,7 +177,7 @@ private fun CollectionNames(lib: LibrarySummary) {
     val measurer = rememberTextMeasurer()
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val width = constraints.maxWidth
-        val text = remember(lib, width, style) {
+        val text = remember(lib, width, style, measurer) {
             QuickViewFormatting.libraryNames(lib) { candidate ->
                 !measurer.measure(candidate, style, maxLines = 1, softWrap = false, constraints = Constraints(maxWidth = width)).hasVisualOverflow
             }

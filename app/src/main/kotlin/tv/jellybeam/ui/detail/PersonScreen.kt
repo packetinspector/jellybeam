@@ -76,6 +76,7 @@ import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.placeByKeys
 import tv.jellybeam.ui.focus.rememberFocusMemory
+import tv.jellybeam.ui.focus.scrollToKey
 import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.ImageKind
 import uniffi.jellybeam_core.PersonPage
@@ -101,7 +102,7 @@ fun PersonScreen(
     onOpenDetail: (Card) -> Unit,
     onOpenDiscoverDetail: (mediaType: SeerrMediaType, tmdbId: Long) -> Unit,
     isTop: Boolean = true,
-    viewModel: PersonViewModel = viewModel(factory = PersonViewModelFactory(AppGraph.gateway, AppGraph.strings, personId)),
+    viewModel: PersonViewModel = viewModel { PersonViewModel(AppGraph.gateway, AppGraph.strings, personId) },
 ) {
     val focusGate = LocalFocusGate.current
     val state by viewModel.state.collectAsState()
@@ -117,6 +118,7 @@ fun PersonScreen(
     val headerFocus = remember { FocusRequester() }
     val posterWidthPx = rememberPosterWidthPx()
     var synopsisOpen by remember { mutableStateOf(false) }
+    val synopsisRequester = remember { FocusRequester() }
     // docs/15 §2: the header (portrait, name, biography) has no focus stop of its own once a poster
     // row exists, so the first row counts as its end: focusing it while scrolled brings the page
     // back to the top instead of leaving the name clipped above the row.
@@ -125,20 +127,8 @@ fun PersonScreen(
     val firstRowModifier = Modifier.onGloballyPositioned { headerBottomPx = it.boundsInRoot().bottom + scrollState.value }
 
     memory.scrollTo = { key ->
-        when {
-            key.startsWith(LIBRARY_KEY_PREFIX) -> {
-                val index = page?.library?.indexOfFirst { it.id == key.removePrefix(LIBRARY_KEY_PREFIX) } ?: -1
-                if (index >= 0) libraryListState.scrollToItem(index)
-                index >= 0
-            }
-            key.startsWith(DISCOVER_KEY_PREFIX) -> {
-                val cardKey = key.removePrefix(DISCOVER_KEY_PREFIX)
-                val index = state.discover.indexOfFirst { seerrCardKey(it.mediaType, it.tmdbId) == cardKey }
-                if (index >= 0) discoverListState.scrollToItem(index)
-                index >= 0
-            }
-            else -> false
-        }
+        libraryListState.scrollToKey(key, LIBRARY_KEY_PREFIX, page?.library.orEmpty()) { it.id } ||
+            discoverListState.scrollToKey(key, DISCOVER_KEY_PREFIX, state.discover) { seerrCardKey(it.mediaType, it.tmdbId) }
     }
 
     // A title opened from here may come back played: its badge is re-read on return, and mirror
@@ -170,6 +160,7 @@ fun PersonScreen(
                     emptyPageTarget(memory, hasOverview = !page?.overview.isNullOrBlank(), header = headerFocus.asFocusTarget())
             }
         },
+        modal = { if (synopsisOpen) synopsisRequester.asFocusTarget() else null },
         tag = "person",
         reloadKey = state.loadGeneration,
     )
@@ -230,18 +221,12 @@ fun PersonScreen(
                             modifier = if (page.library.isEmpty()) firstRowModifier else Modifier,
                         ) {
                             itemsIndexed(state.discover, key = { _, card -> seerrCardKey(card.mediaType, card.tmdbId) }) { index, card ->
-                                var isFocused by remember(card.tmdbId) { mutableStateOf(false) }
                                 SeerrPosterCard(
-                                    posterUrl = card.posterUrl,
-                                    title = card.title,
-                                    year = card.year,
-                                    availability = card.availability,
-                                    isFocused = isFocused,
+                                    card = card,
                                     onClick = { onOpenDiscoverDetail(card.mediaType, card.tmdbId) },
                                     modifier = Modifier
                                         .focusKey(memory, "$DISCOVER_KEY_PREFIX${seerrCardKey(card.mediaType, card.tmdbId)}")
-                                        .then(if (index == 0) Modifier.focusRequester(discoverFirst) else Modifier)
-                                        .onFocusChanged { isFocused = it.isFocused },
+                                        .then(if (index == 0) Modifier.focusRequester(discoverFirst) else Modifier),
                                 )
                             }
                         }
@@ -261,6 +246,7 @@ fun PersonScreen(
                     scope.launch { memory.placeByKeys(listOf(OVERVIEW_MORE_KEY), focusGate) }
                 },
                 isTop = isTop,
+                requester = synopsisRequester,
             )
         }
     }

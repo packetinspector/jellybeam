@@ -5,39 +5,30 @@ use serde::{Deserialize, Serialize};
 
 /// `#/components/schemas/User` (subset); returned by the login endpoints and `/auth/me`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct User {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub username: Option<String>,
-    #[serde(default)]
     pub email: Option<String>,
 }
 
 /// `#/components/schemas/PublicSettings` (subset), `GET /settings/public`.
 /// `partial_requests_enabled`/`application_title` aren't in the vendored spec but are kept.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct PublicSettings {
-    #[serde(default)]
     pub movie4k_enabled: bool,
-    #[serde(default)]
     pub series4k_enabled: bool,
-    #[serde(default)]
     pub cache_images: bool,
-    #[serde(default)]
     pub partial_requests_enabled: bool,
-    #[serde(default)]
     pub application_title: Option<String>,
 }
 
 /// `#/components/schemas/Genre` (subset).
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Genre {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub name: Option<String>,
 }
 
@@ -45,25 +36,20 @@ pub struct Genre {
 /// nested in [`MediaRequest::seasons`] it's the per-season request status
 /// ([`MediaRequest::is4k`] covers 4k). See `docs/14-seerr-discover.md`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Season {
-    #[serde(default)]
     pub season_number: Option<i32>,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub episode_count: Option<i32>,
-    #[serde(default)]
     pub status: Option<i64>,
 }
 
 /// `#/components/schemas/User` embedded in `MediaRequest.requestedBy`;
 /// `id` drives POST-vs-PUT in `core/ffi/src/seerr.rs`, `username` is display-only.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct RequestUser {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub username: Option<String>,
 }
 
@@ -73,22 +59,16 @@ pub struct RequestUser {
 /// scale). `media`/`kind` are populated only on `GET /request`, used by
 /// `seerr_my_requests` to look up each request's title/poster.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct MediaRequest {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub status: i64,
-    #[serde(default)]
     pub is4k: bool,
-    #[serde(default)]
     pub seasons: Vec<Season>,
-    #[serde(default)]
     pub requested_by: Option<RequestUser>,
-    #[serde(default)]
     pub media: Option<MediaInfo>,
     /// The spec's `type` property (`"movie"`/`"tv"`); renamed since `type` is a Rust keyword.
-    #[serde(default, rename = "type")]
+    #[serde(rename = "type")]
     pub kind: Option<String>,
 }
 
@@ -96,19 +76,13 @@ pub struct MediaRequest {
 /// PENDING, 3 = PROCESSING, 4 = PARTIALLY_AVAILABLE, 5 = AVAILABLE, 6 =
 /// DELETED`; absent, `None`, and `Some(1)` are equivalent -- see `availability_from_status`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct MediaInfo {
-    #[serde(default)]
     pub tmdb_id: Option<i64>,
-    #[serde(default)]
     pub status: Option<i64>,
-    #[serde(default)]
     pub seasons: Vec<Season>,
-    #[serde(default)]
     pub requests: Vec<MediaRequest>,
-    #[serde(default)]
     pub jellyfin_media_id: Option<String>,
-    #[serde(default)]
     pub jellyfin_media_id4k: Option<String>,
 }
 
@@ -136,42 +110,30 @@ pub struct ResultPage<T> {
 /// and `Deref` to it, so a caller field-accesses `credit.id`/`credit.title`/etc. the same way
 /// regardless of which of the three it holds.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct MediaResult {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub media_type: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub overview: Option<String>,
-    #[serde(default)]
     pub poster_path: Option<String>,
-    #[serde(default)]
     pub profile_path: Option<String>,
-    #[serde(default)]
     pub backdrop_path: Option<String>,
-    #[serde(default)]
     pub release_date: Option<String>,
-    #[serde(default)]
     pub first_air_date: Option<String>,
-    #[serde(default)]
     pub media_info: Option<MediaInfo>,
 }
 
 /// `#/components/schemas/RelatedVideo` (subset); only `kind == "Trailer"` entries are consumed.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct RelatedVideo {
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub name: Option<String>,
     /// The spec's `type` property (`"Trailer"`, `"Teaser"`, ...); renamed since `type` is a Rust
     /// keyword.
-    #[serde(default, rename = "type")]
+    #[serde(rename = "type")]
     pub kind: Option<String>,
 }
 
@@ -180,11 +142,10 @@ pub struct RelatedVideo {
 /// `Deref`s to the shared fields so `credit.id`/`credit.title`/etc. keep working as plain field
 /// access at every call site.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CreditCast {
     #[serde(flatten)]
     pub common: MediaResult,
-    #[serde(default)]
     pub character: Option<String>,
 }
 
@@ -199,13 +160,11 @@ impl std::ops::Deref for CreditCast {
 /// `#/components/schemas/CreditCrew` (subset): [`MediaResult`]'s fields (flattened) plus
 /// `job`/`department`. `Deref`s to the shared fields, same as [`CreditCast`].
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CreditCrew {
     #[serde(flatten)]
     pub common: MediaResult,
-    #[serde(default)]
     pub job: Option<String>,
-    #[serde(default)]
     pub department: Option<String>,
 }
 
@@ -219,210 +178,147 @@ impl std::ops::Deref for CreditCrew {
 
 /// `MovieDetails.credits` / `TvDetails.credits` (subset).
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Credits {
-    #[serde(default)]
     pub cast: Vec<CreditCast>,
-    #[serde(default)]
     pub crew: Vec<CreditCrew>,
 }
 
 /// `#/components/schemas/MovieDetails` (subset), `GET /movie/{id}`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct MovieDetails {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub overview: Option<String>,
-    #[serde(default)]
     pub poster_path: Option<String>,
-    #[serde(default)]
     pub backdrop_path: Option<String>,
-    #[serde(default)]
     pub release_date: Option<String>,
-    #[serde(default)]
     pub runtime: Option<f64>,
-    #[serde(default)]
     pub genres: Vec<Genre>,
-    #[serde(default)]
     pub related_videos: Vec<RelatedVideo>,
-    #[serde(default)]
     pub credits: Option<Credits>,
-    #[serde(default)]
     pub media_info: Option<MediaInfo>,
     /// Per-user: under `API_KEY` this is the key owner's flag (docs/14 Watchlist).
-    #[serde(default)]
     pub on_user_watchlist: bool,
 }
 
 /// `#/components/schemas/TvDetails` (subset), `GET /tv/{id}`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct TvDetails {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub overview: Option<String>,
-    #[serde(default)]
     pub poster_path: Option<String>,
-    #[serde(default)]
     pub backdrop_path: Option<String>,
-    #[serde(default)]
     pub first_air_date: Option<String>,
-    #[serde(default)]
     pub genres: Vec<Genre>,
-    #[serde(default)]
     pub seasons: Vec<Season>,
-    #[serde(default)]
     pub related_videos: Vec<RelatedVideo>,
-    #[serde(default)]
     pub credits: Option<Credits>,
-    #[serde(default)]
     pub media_info: Option<MediaInfo>,
     /// Same per-user meaning as [`MovieDetails::on_user_watchlist`].
-    #[serde(default)]
     pub on_user_watchlist: bool,
 }
 
 /// `#/components/schemas/PersonDetails` (subset), `GET /person/{id}`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct PersonDetails {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub profile_path: Option<String>,
-    #[serde(default)]
     pub biography: Option<String>,
 }
 
 /// `GET /person/{id}/combined_credits` response shape.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct CombinedCredits {
-    #[serde(default)]
     pub cast: Vec<CreditCast>,
-    #[serde(default)]
     pub crew: Vec<CreditCrew>,
 }
 
 /// `GET /movie|tv/{id}/ratings` response (TV never populates `audience_score`);
 /// a 404 means "no score," returned as `Ok(None)`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Ratings {
-    #[serde(default)]
     pub critics_score: Option<i64>,
-    #[serde(default)]
     pub audience_score: Option<i64>,
 }
 
 /// `RadarrSettings`/`SonarrSettings` (subset); one shape covers both `GET /service/radarr` and `GET
 /// /service/sonarr`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ServarrInstance {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub is4k: bool,
-    #[serde(default)]
     pub is_default: bool,
-    #[serde(default)]
     pub active_profile_id: Option<i64>,
-    #[serde(default)]
     pub active_directory: Option<String>,
 }
 
 /// `#/components/schemas/ServiceProfile` (subset).
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct ServiceProfile {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub name: Option<String>,
 }
 
 /// `#/components/schemas/RootFolder` (subset).
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct RootFolder {
-    #[serde(default)]
     pub id: i64,
-    #[serde(default)]
     pub path: Option<String>,
 }
 
 /// `GET /service/radarr|sonarr/{id}` response; `server.active_profile_id`/`active_directory` mark
 /// the current default profile/root folder.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ServiceDetail {
-    #[serde(default)]
     pub server: Option<ServarrInstance>,
-    #[serde(default)]
     pub profiles: Vec<ServiceProfile>,
-    #[serde(default)]
     pub root_folders: Vec<RootFolder>,
 }
 
 /// `GET /request` response shape (`seerr_my_requests`).
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct RequestsPage {
-    #[serde(default)]
     pub results: Vec<MediaRequest>,
 }
 
 /// `GET /discover/watchlist` (subset): only the fields the core resolves a card from; the
 /// server's titles are client-supplied and carry no art (docs/14 Watchlist).
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct WatchlistPage {
-    #[serde(default)]
     pub total_pages: i64,
-    #[serde(default)]
     pub results: Vec<WatchlistItem>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct WatchlistItem {
-    #[serde(default)]
     pub tmdb_id: Option<i64>,
-    #[serde(default)]
     pub media_type: Option<String>,
 }
 
-/// `POST /request` request body (subset of the spec's writable fields).
+/// `POST /request` and `PUT /request/{id}` request body (subset of the spec's writable fields).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RequestCreateBody {
+pub struct RequestBody {
     pub media_type: &'static str,
-    pub media_id: i64,
+    /// `POST` only: a `PUT` already names its request.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub seasons: Option<Vec<i32>>,
-    pub is4k: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub root_folder: Option<String>,
-}
-
-/// `PUT /request/{id}` request body (subset of the spec's writable fields).
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RequestUpdateBody {
-    pub media_type: &'static str,
+    pub media_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seasons: Option<Vec<i32>>,
     pub is4k: bool,
@@ -450,6 +346,25 @@ mod tests {
         assert_eq!(credit.name.as_deref(), Some("Jane Doe"));
         assert_eq!(credit.title.as_deref(), Some("A Film"));
         assert_eq!(credit.character.as_deref(), Some("Detective"));
+    }
+
+    /// Every field is optional on the wire: an empty object is each type's default.
+    #[test]
+    fn a_missing_key_never_fails_a_decode() {
+        macro_rules! empty_is_default {
+            ($($t:ty),*) => {$(
+                let empty: $t = serde_json::from_str("{}").expect(stringify!($t));
+                assert_eq!(format!("{empty:?}"), format!("{:?}", <$t>::default()));
+            )*};
+        }
+        empty_is_default! {
+            User, PublicSettings, Genre, Season, RequestUser, MediaRequest, MediaInfo,
+            MediaResult, RelatedVideo, CreditCast, CreditCrew, Credits, MovieDetails, TvDetails,
+            PersonDetails, CombinedCredits, Ratings, ServarrInstance, ServiceProfile, RootFolder,
+            ServiceDetail, RequestsPage, WatchlistPage, WatchlistItem
+        }
+        let page: ResultPage<MediaResult> = serde_json::from_str("{}").expect("page");
+        assert_eq!((page.page, page.total_pages, page.results.len()), (0, 0, 0));
     }
 
     /// Same shape, `CreditCrew`'s own extra fields (`job`/`department`).

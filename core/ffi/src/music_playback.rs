@@ -239,6 +239,7 @@ impl JellybeamCore {
             AudioStream::Unplayable { detail } => return Err(CoreError::Api { detail }),
         };
         let ctx = ReportContext {
+            start_ticks: 0,
             item_id: track.item_id.clone(),
             media_source_id: track.media_source_id,
             play_session_id: track.play_session_id.clone(),
@@ -266,9 +267,15 @@ impl JellybeamCore {
             let installed = Self::install_claimed_session_locked(
                 &mut state,
                 &claim,
-                || {
+                |last_stop| {
                     let _runtime_guard = self.runtime().enter();
-                    ReportingSession::start_after(client, ctx, successor_rx)
+                    // docs/18 §2.1: behind the track it ends here, else the last playback's Stopped.
+                    let before = if ended.is_some() {
+                        Some(successor_rx)
+                    } else {
+                        last_stop
+                    };
+                    ReportingSession::start_after(client, ctx, before)
                 },
                 None,
             )
@@ -605,6 +612,27 @@ mod tests {
         assert_eq!(stops[0]["PlaySessionId"], "ps-a1");
         assert_eq!(stops[0]["PositionTicks"], 3 * MINUTE);
         assert_eq!(starts(&mock)[1]["PlaySessionId"], second);
+    }
+
+    /// docs/18 §2.1: a track that ends none itself still waits for the last playback's Stopped.
+    #[test]
+    fn a_track_after_a_stopped_playback_waits_for_its_stopped() {
+        let (_dir, core, mock) = core_signed_in_against_routes();
+        let epoch = core.account_epoch();
+        let start = |item: &str, session: &str| {
+            let queue = vec![item.to_string()];
+            core.start_audio_track(plan(item, session), queue, request(&core, epoch), None)
+                .expect("starts")
+        };
+        let first = start(SONG_1, "ps-a1");
+        wait_until(|| starts(&mock).len() == 1, "the first Start");
+        let held = mock.gate("POST", "/Sessions/Playing/Stopped", 0);
+        core.stop_playback(first, MINUTE);
+        start(SONG_2, "ps-a2");
+        settle();
+        assert_eq!(started_items(&mock), vec![SONG_1]);
+        held.open();
+        wait_until(|| starts(&mock).len() == 2, "the second Start");
     }
 
     /// docs/18 §2.1: a queue playing across an account switch goes on on its parked account,

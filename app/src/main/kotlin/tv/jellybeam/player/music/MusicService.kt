@@ -41,6 +41,7 @@ import tv.jellybeam.player.NetworkAwareLoadErrorHandlingPolicy
 import tv.jellybeam.player.ReconnectPolicy
 import tv.jellybeam.player.TrackingCallFactory
 import tv.jellybeam.player.allowedCommands
+import tv.jellybeam.player.causes
 import tv.jellybeam.player.grantedCommands
 import uniffi.jellybeam_core.AudioStream
 import uniffi.jellybeam_core.Card
@@ -73,7 +74,7 @@ internal class AndroidMusicServiceHost(private val context: Context) : MusicServ
 
 /**
  * Music brief §1.3: plays a music queue in the background with its own player, apart from the video
- * player. Each instance attaches to the owner at its create as instance `g`; the owner decides every
+ * player. Each instance attaches to the owner at its first start as instance `g`; the owner decides every
  * transition and this only executes them and reports what the player did, tagged with the session it plays.
  */
 class MusicService : MediaSessionService() {
@@ -91,16 +92,17 @@ class MusicService : MediaSessionService() {
     @Volatile
     private var epoch = 0uL
 
-    override fun onCreate() {
-        super.onCreate()
-        // An unused feature costs nothing: a controller binding before any music played finds no owner.
-        val owner = AppGraph.musicOwnerIfStarted() ?: return stopSelf()
-        this.owner = owner
-        g = owner.attach(port)
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // An unused feature costs nothing: a media key before any music played finds no owner.
+        if (owner == null) {
+            AppGraph.musicOwnerIfStarted()?.let {
+                owner = it
+                g = it.attach(port)
+            }
+        }
+        // Never stopped before this: a media key starts the service with a foreground promise, which Media3 keeps here.
         super.onStartCommand(intent, flags, startId)
+        if (owner == null) stopSelf(startId)
         val ticket = intent?.getLongExtra(EXTRA_TICKET, 0L) ?: 0L
         if (ticket > 0) owner?.send(MusicEvent.ServiceReady(g, ticket))
         return START_NOT_STICKY
@@ -190,6 +192,7 @@ class MusicService : MediaSessionService() {
                 TransportOp.Next -> exo.seekToNext()
                 TransportOp.Previous -> exo.seekToPrevious()
                 is TransportOp.SeekTo -> exo.seekTo(op.ms)
+                is TransportOp.SeekBy -> exo.seekTo(skipTargetMs(exo.currentPosition, op.deltaMs, exo.duration))
                 is TransportOp.PlayAt -> exo.seekTo(op.index, 0L)
                 is TransportOp.Shuffle -> shuffle(exo, op.on)
                 is TransportOp.Repeat -> exo.repeatMode = op.mode.playerMode
@@ -202,11 +205,12 @@ class MusicService : MediaSessionService() {
 
         override fun positionTicks(): Long = (player?.currentPosition ?: 0L) * TICKS_PER_MS
 
-        // Posted: a Stop from the session's own controller arrives inside a session callback.
+        // Posted: a Stop from the session's own controller arrives inside a session callback. Stops first: once the
+        // session is gone a media key starts the service again, and a stop after that start breaks its foreground promise.
         override fun release() {
             mainHandler.post {
-                releasePlayer()
                 stopSelf()
+                releasePlayer()
             }
         }
     }
@@ -252,7 +256,7 @@ class MusicService : MediaSessionService() {
                     durationMs = player.duration.coerceAtLeast(0L),
                     shuffle = player.shuffleModeEnabled,
                     repeat = repeatModeOf(player.repeatMode),
-                    paused = !player.playWhenReady && player.playbackState != Player.STATE_IDLE && player.playbackState != Player.STATE_ENDED,
+                    paused = !player.playWhenReady && player.playbackState != Player.STATE_ENDED,
                 ),
             )
         }
@@ -439,11 +443,11 @@ internal class HlsTranscode(val item: String, val url: String) : IOException()
 
 /** The HLS transcode a load failed on, if that is why it failed. */
 internal fun hlsTranscodeOf(error: Throwable?): HlsTranscode? =
-    generateSequence(error) { it.cause.takeIf { cause -> cause !== it } }.take(16).filterIsInstance<HlsTranscode>().firstOrNull()
+    causes(error).filterIsInstance<HlsTranscode>().firstOrNull()
 
 /** A failure that pauses for the network (Play retries) rather than skipping the track. */
 internal fun waitsForNetwork(error: Throwable?): Boolean =
-    ReconnectPolicy.isRecoverable(error) || generateSequence(error) { it.cause.takeIf { cause -> cause !== it } }.take(16).any { it is PlanUnavailable }
+    ReconnectPolicy.isRecoverable(error) || causes(error).any { it is PlanUnavailable }
 
 /**
  * Handoff §9: the volume for a track's served gain in dB, the song's own before its album's. A positive gain is

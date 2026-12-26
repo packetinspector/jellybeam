@@ -84,20 +84,20 @@ class SearchLogicTest {
 
     @Test
     fun `no matches waits for a pending Discover answer`() {
-        assertFalse(showNoMatches("q", librarySearching = false, library = emptyList(), discover = DiscoverSection.Searching))
-        assertTrue(showNoMatches("q", librarySearching = false, library = emptyList(), discover = DiscoverSection.Hidden))
+        assertFalse(showNoMatches("q", answered = "q", library = emptyList(), discover = DiscoverSection.Searching))
+        assertTrue(showNoMatches("q", answered = "q", library = emptyList(), discover = DiscoverSection.Hidden))
     }
 
     @Test
     fun `an unreachable Seerr shows its own line, not no matches`() {
-        assertFalse(showNoMatches("q", librarySearching = false, library = emptyList(), discover = DiscoverSection.Unavailable))
+        assertFalse(showNoMatches("q", answered = "q", library = emptyList(), discover = DiscoverSection.Unavailable))
     }
 
     @Test
     fun `library results or a blank query never show no matches`() {
-        assertFalse(showNoMatches("q", librarySearching = false, library = listOf(testCard()), discover = DiscoverSection.Hidden))
-        assertFalse(showNoMatches("", librarySearching = false, library = emptyList(), discover = DiscoverSection.Hidden))
-        assertFalse(showNoMatches("q", librarySearching = true, library = emptyList(), discover = DiscoverSection.Hidden))
+        assertFalse(showNoMatches("q", answered = "q", library = listOf(testCard()), discover = DiscoverSection.Hidden))
+        assertFalse(showNoMatches("", answered = "", library = emptyList(), discover = DiscoverSection.Hidden))
+        assertFalse(showNoMatches("q", answered = null, library = emptyList(), discover = DiscoverSection.Hidden))
     }
 
     @Test

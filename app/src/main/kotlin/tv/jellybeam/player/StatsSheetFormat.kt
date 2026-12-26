@@ -30,6 +30,12 @@ data class StatsSheetContent(
     val fileName: String?,
 )
 
+/** docs/12 §5, §17: the audio stream that plays, [index]; where that is unknown, the default one, else the first. */
+internal fun playingAudio(detail: PlaybackOsdDetail, index: Int?): MediaStreamInfo? {
+    val audio = detail.mediaStreams.filter { it.streamType == MediaStreamKind.AUDIO }
+    return audio.firstOrNull { index != null && it.index == index } ?: audio.firstOrNull { it.isDefault } ?: audio.firstOrNull()
+}
+
 /** Builds [StatsSheetContent] from [PlaybackOsdDetail] plus the sheet's live/selection state. */
 object StatsSheetFormat {
     /**
@@ -48,11 +54,11 @@ object StatsSheetFormat {
         playMethod: PlayMethodFfi = PlayMethodFfi.DIRECT_PLAY,
         transcodeReason: String? = null,
         subtitleDelayMs: Long = 0L,
+        audioStreamIndex: Int? = null,
         locale: Locale = AppLocale.format,
     ): StatsSheetContent {
         val video = detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.VIDEO }
-        val audio = detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.AUDIO && it.isDefault }
-            ?: detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.AUDIO }
+        val audio = playingAudio(detail, audioStreamIndex)
 
         // docs/18 §3: "Transcoding · <reason>" once playMethod flips; reason is the accented run.
         val headline = if (playMethod == PlayMethodFfi.TRANSCODE) {
@@ -160,7 +166,7 @@ object StatsSheetFormat {
     }
 
     /** A coarse width -> height ladder (16:9-ish), consulted only when the server omits height. */
-    private fun heightFromWidthFallback(width: Int?): Int? {
+    internal fun heightFromWidthFallback(width: Int?): Int? {
         val w = width?.takeIf { it > 0 } ?: return null
         return when {
             w >= 3800 -> 2160
@@ -187,7 +193,7 @@ object StatsSheetFormat {
     }
 
     /** `"AC3 5.1"` -- codec uppercased plus a channel-count label; `null` if there's no codec. */
-    private fun codecChannelLabel(strings: UiStrings, codec: String?, channels: Int?): String? {
+    internal fun codecChannelLabel(strings: UiStrings, codec: String?, channels: Int?): String? {
         val name = codec?.takeIf { it.isNotBlank() }?.uppercase(Locale.US) ?: return null
         val channelPart = channels?.let { channelLabel(strings, it) }
         return if (channelPart != null) "$name $channelPart" else name

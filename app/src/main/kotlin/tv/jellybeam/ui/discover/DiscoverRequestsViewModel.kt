@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.discover
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.data.CoreGateway
 import tv.jellybeam.data.displayMessage
@@ -64,12 +63,4 @@ class DiscoverRequestsViewModel(private val gateway: CoreGateway, private val st
     }
 
     fun retry() = refresh()
-}
-
-class DiscoverRequestsViewModelFactory(private val gateway: CoreGateway, private val strings: UiStrings) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(DiscoverRequestsViewModel::class.java))
-        return DiscoverRequestsViewModel(gateway, strings) as T
-    }
 }

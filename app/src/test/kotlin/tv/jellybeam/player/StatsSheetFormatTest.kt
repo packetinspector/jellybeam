@@ -112,6 +112,16 @@ class StatsSheetFormatTest {
         assertEquals(listOf(StatsSpan("Direct Play · "), StatsSpan("no transcode", accent = true)), content.headline)
     }
 
+    /** docs/12 §5, §17: the picked or delivered audio stream, not the file's default. */
+    @Test
+    fun `the playing audio stream is named, the default only while it is unknown`() {
+        val streams = listOf(1 to true, 2 to false).map { (i, default) ->
+            stream(MediaStreamKind.AUDIO, isDefault = default).copy(index = i)
+        }
+        val d = detail(mediaStreams = streams)
+        assertEquals(listOf(2, 1, 1), listOf(2, null, 9).map { playingAudio(d, it)?.index })
+    }
+
     // docs/18-playback-quality.md §3: "Transcoding · <transcode_reason>" once playMethod flips.
     @Test
     fun `headline reads Transcoding with the reason accented once playMethod is TRANSCODE`() {

@@ -12,6 +12,8 @@ class EmptyStateFormatTest {
     fun host_label_keeps_non_default_port_and_drops_default_port() {
         assertEquals("jellyfin.example.test:8096", serverHostLabel("http://jellyfin.example.test:8096/"))
         assertEquals("jellyfin.example.test", serverHostLabel("https://jellyfin.example.test:443"))
+        assertEquals("jellyfin.example.test", serverHostLabel("http://jellyfin.example.test:80"))
+        assertEquals("jellyfin.example.test", serverHostLabel("https://jellyfin.example.test/web/index.html"))
         assertEquals("192.0.2.10", serverHostLabel("http://192.0.2.10"))
     }
 
@@ -19,6 +21,7 @@ class EmptyStateFormatTest {
     fun host_label_is_null_without_a_host() {
         assertNull(serverHostLabel(null))
         assertNull(serverHostLabel("not a url"))
+        assertNull(serverHostLabel("jellyfin.example.test"))
     }
 
     @Test

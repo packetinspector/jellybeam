@@ -95,26 +95,8 @@ object CardFormatting {
         }
     }
 
-    /** Resume/next-up card's third line: season/episode + (remaining time, or virtual-status for a
-     * virtual episode), joined with " · "; `null` when neither applies.
-     */
-    fun resumeMetaLine(strings: UiStrings, card: Card, locale: Locale = AppLocale.format): String? {
-        val se = seasonEpisodeLabel(strings, card.parentIndexNumber, card.indexNumber)
-        val timePart = if (card.isVirtual) {
-            virtualStatusLabel(strings, card.premiereDate, locale = locale)
-        } else {
-            remainingLabel(strings, card.runtimeTicks, card.positionTicks)
-        }
-        return when {
-            se != null && timePart != null -> "$se · $timePart"
-            se != null -> se
-            timePart != null -> timePart
-            else -> null
-        }
-    }
-
-    /** §7: the timing half of [resumeMetaLine], shown on the card's art ([TimingPill]) rather than
-     * the text block below it.
+    /** §7: remaining time, or the virtual status of a virtual episode, shown on the card's art
+     * ([TimingPill]) rather than the text block below it.
      */
     fun resumeTimingLabel(strings: UiStrings, card: Card, locale: Locale = AppLocale.format): String? =
         if (card.isVirtual) {
@@ -202,13 +184,13 @@ object CardFormatting {
      */
     fun railArtSource(card: Card): ArtSource {
         card.primaryTag?.let { return ArtSource.Own(card.id, it, ImageKind.PRIMARY) }
-        val parentId = card.parentBackdropItemId
-        val parentTag = card.parentBackdropTag
-        return if (parentId != null && parentTag != null) {
-            ArtSource.Fallback(parentId, parentTag, ImageKind.BACKDROP)
-        } else {
-            ArtSource.None
-        }
+        return parentBackdrop(card) ?: ArtSource.None
+    }
+
+    private fun parentBackdrop(card: Card): ArtSource? {
+        val parentId = card.parentBackdropItemId ?: return null
+        val parentTag = card.parentBackdropTag ?: return null
+        return ArtSource.Fallback(parentId, parentTag, ImageKind.BACKDROP)
     }
 
     /**
@@ -218,11 +200,7 @@ object CardFormatting {
      */
     fun backdropArtSource(card: Card): ArtSource {
         card.backdropTag?.let { return ArtSource.Own(card.id, it, ImageKind.BACKDROP) }
-        val parentId = card.parentBackdropItemId
-        val parentTag = card.parentBackdropTag
-        if (parentId != null && parentTag != null) {
-            return ArtSource.Fallback(parentId, parentTag, ImageKind.BACKDROP)
-        }
+        parentBackdrop(card)?.let { return it }
         if (card.itemType == "Episode") {
             card.primaryTag?.let { return ArtSource.Own(card.id, it, ImageKind.PRIMARY) }
         }
@@ -241,13 +219,7 @@ object CardFormatting {
             if (thumbId != null && thumbTag != null) {
                 return ArtSource.Fallback(thumbId, thumbTag, ImageKind.THUMB)
             }
-            val backdropId = card.parentBackdropItemId
-            val backdropTag = card.parentBackdropTag
-            return if (backdropId != null && backdropTag != null) {
-                ArtSource.Fallback(backdropId, backdropTag, ImageKind.BACKDROP)
-            } else {
-                ArtSource.None
-            }
+            return parentBackdrop(card) ?: ArtSource.None
         }
         card.thumbTag?.let { return ArtSource.Own(card.id, it, ImageKind.THUMB) }
         return backdropArtSource(card)
@@ -324,29 +296,6 @@ object CardFormatting {
      * -- `positionTicks > 0`, without requiring a known runtime.
      */
     fun heroIsResumable(card: Card): Boolean = card.positionTicks > 0
-
-    /** Detail Play button state: disabled with [virtualStatusLabel] for a virtual item, otherwise
-     * playable.
-     */
-    fun playButtonState(
-        strings: UiStrings,
-        card: Card,
-        now: Instant = Instant.now(),
-        locale: Locale = AppLocale.format,
-    ): PlayButtonState =
-        if (card.isVirtual) {
-            PlayButtonState.Unavailable(virtualStatusLabel(strings, card.premiereDate, now, locale))
-        } else {
-            PlayButtonState.Playable
-        }
-}
-
-/** [CardFormatting.playButtonState]'s result: whether/why a Detail screen's Play button is
- * disabled.
- */
-sealed interface PlayButtonState {
-    data object Playable : PlayButtonState
-    data class Unavailable(val label: String) : PlayButtonState
 }
 
 /**

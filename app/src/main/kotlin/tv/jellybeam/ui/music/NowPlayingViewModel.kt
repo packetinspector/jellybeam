@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.music
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,7 +16,6 @@ import tv.jellybeam.data.CoreGateway
 import tv.jellybeam.data.runCatchingCancellable
 import tv.jellybeam.player.music.MusicFlow
 import tv.jellybeam.player.music.MusicPlaybackOwner
-import tv.jellybeam.player.music.MusicSession
 import tv.jellybeam.player.music.MusicSource
 import uniffi.jellybeam_core.AudioFacts
 import uniffi.jellybeam_core.AudioStream
@@ -156,16 +154,6 @@ internal class NowPlayingViewModel(
         }
         _state.update { it.copy(spec = spec) }
     }
-
-    class Factory(
-        private val gateway: CoreGateway,
-        private val owner: MusicPlaybackOwner,
-        private val directLine: (AudioFacts) -> String,
-        private val transcodeLine: (AudioTranscode) -> String,
-    ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = NowPlayingViewModel(gateway, owner, directLine, transcodeLine) as T
-    }
 }
 
 /** docs/29 §9 H: the Queue screen reads only its source's name; resolved once per session while active (ruling K1). */
@@ -190,17 +178,4 @@ internal class MusicQueueViewModel(private val gateway: CoreGateway, private val
                 _state.value = session.sid to resolveSourceName(gateway, session.source, session.epoch)
             }
     }
-
-    class Factory(private val gateway: CoreGateway, private val owner: MusicPlaybackOwner) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = MusicQueueViewModel(gateway, owner) as T
-    }
 }
-
-/** The session the flow plays or starts, `null` while idle. */
-internal val MusicFlow.session: MusicSession?
-    get() = when (val p = phase) {
-        MusicFlow.Phase.Idle -> null
-        is MusicFlow.Phase.Starting -> p.session
-        is MusicFlow.Phase.Active -> p.session
-    }

@@ -55,6 +55,19 @@ class NavBackStackTest {
         assertEquals(Screen.Detail(testCard(id = "card-${NavBackStack.MAX_RETAINED_ENTRIES + 2}")), stack.current)
     }
 
+    /** docs/28 §3.4: a lobby dropped by browsing for a title would end its group. */
+    @Test
+    fun `push never drops a watch-together lobby`() {
+        val lobby = Screen.WatchTogether("held", 0L)
+        var stack = NavBackStack.of(Screen.Home).push(lobby)
+        repeat(NavBackStack.MAX_RETAINED_ENTRIES + 3) { stack = stack.push(Screen.Detail(testCard(id = "card-$it"))) }
+
+        assertEquals(NavBackStack.MAX_RETAINED_ENTRIES, stack.entries.size)
+        assertEquals(listOf(Screen.Home, lobby), stack.entries.take(2))
+        assertEquals(1, stack.ids[1])
+        assertEquals(Screen.Detail(testCard(id = "card-${NavBackStack.MAX_RETAINED_ENTRIES + 2}")), stack.current)
+    }
+
     // ---- pop -------------------------------------------------------------------
 
     @Test
@@ -118,7 +131,7 @@ class NavBackStackTest {
         assertFalse(stack.canGoBack)
     }
 
-    // ---- isHomeRooted / isHomeVisible (flash-on-return fix) -----------------
+    // ---- isHomeRooted (flash-on-return fix) -----------------
 
     @Test
     fun `isHomeRooted is true for a Home-rooted stack no matter how deep`() {
@@ -135,22 +148,12 @@ class NavBackStackTest {
     }
 
     @Test
-    fun `isHomeVisible is true only when Home is current`() {
-        val atHome = NavBackStack.of(Screen.Home)
-        val pushedOverHome = atHome.push(Screen.Detail(testCard()))
-
-        assertTrue(atHome.isHomeVisible)
-        assertFalse(pushedOverHome.isHomeVisible)
-    }
-
-    @Test
-    fun `isHomeVisible is true again after popping back to Home`() {
+    fun `isHomeRooted stays true after popping back to Home`() {
         val stack = NavBackStack.of(Screen.Home)
             .push(Screen.Detail(testCard()))
             .pop()
 
         assertTrue(stack.isHomeRooted)
-        assertTrue(stack.isHomeVisible)
     }
 
     // ---- entryIdentity / entryKeys (retain-every-screen pass) ---------------

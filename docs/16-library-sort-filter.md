@@ -376,6 +376,9 @@ entry and the grid **jumps live** to that entry's first item (loading the
 prefix if needed, §4.6). Left or Select moves focus into the grid on the
 current entry's first item. Back returns focus to the poster the rail was
 entered from (scrolling back to it).
+The rail takes focus only while the grid holds a card: with no card it has
+nowhere to send Left, Select or Back, so an empty or still-loading grid leaves
+it unfocusable and keys go to the screen (Left opens the drawer, Back leaves).
 
 ### 4.5 Empty result
 
@@ -385,6 +388,11 @@ under any active filter (Type included) opens the strip itself and focuses
 the active sort chip (`librarySeed`), since a grid with no cell holds no
 focus; with the grid empty, Back leaves the screen rather than closing the
 strip.
+
+A loaded grid with no posters and no filter active (an empty library, empty
+Favorites, or one not synced yet) shows `Nothing here yet` in the same place
+and seeds nothing: nothing holds focus, Left opens the drawer, Back leaves, and
+closing the drawer places nothing.
 
 ### 4.6 Paging
 

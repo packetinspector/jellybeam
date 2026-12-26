@@ -26,9 +26,7 @@ import uniffi.jellybeam_core.quickviewListView
 object QuickViewLayout : HomeLayoutSpec {
     @Composable
     override fun Screen(args: HomeHostArgs) {
-        val viewModel: QuickViewViewModel = viewModel(
-            factory = QuickViewViewModelFactory(AppGraph.gateway, AppGraph.strings, AppGraph.settingsStore),
-        )
+        val viewModel = viewModel { QuickViewViewModel(AppGraph.gateway, AppGraph.strings, AppGraph.settingsStore) }
         ActiveWhileTop(args.isTop, viewModel::setActive)
         val state by viewModel.state.collectAsState()
         val drawerOpen = LocalDrawerOpenSink.current?.value == true

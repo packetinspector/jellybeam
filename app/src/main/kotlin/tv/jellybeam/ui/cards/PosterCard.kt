@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -82,10 +83,10 @@ fun PosterCard(
 /**
  * docs/07 §0.5: fixed 2-line title (33dp reserved) plus 1-line meta (16dp reserved),
  * reserved regardless of content so a row's cells stay level. Cross-screen rule, so
- * [PosterCard] (shared with Library/Search) follows it too.
+ * [PosterCard] (shared with Library/Search), [ResumeCard] and the Seerr poster follow it too.
  */
 @Composable
-internal fun PosterTitleBlock(width: Dp, title: String, meta: String?, isFocused: Boolean, monoMeta: Boolean = false) {
+internal fun PosterTitleBlock(width: Dp, title: String, meta: String?, isFocused: Boolean, monoMeta: Boolean = false, metaSize: TextUnit = 11.sp) {
     val titleColor = if (isFocused) JellybeamTheme.Panna else JellybeamTheme.Panna2
     val metaColor = if (isFocused) JellybeamTheme.Panna2 else JellybeamTheme.Grigio
 
@@ -99,7 +100,7 @@ internal fun PosterTitleBlock(width: Dp, title: String, meta: String?, isFocused
             style = if (monoMeta) {
                 TextStyle(fontFamily = JellybeamTheme.MartianMono, color = metaColor, fontSize = 9.sp, letterSpacing = (-0.02).em)
             } else {
-                TextStyle(fontFamily = JellybeamTheme.Archivo, color = metaColor, fontSize = 11.sp)
+                TextStyle(fontFamily = JellybeamTheme.Archivo, color = metaColor, fontSize = metaSize)
             },
         )
     }

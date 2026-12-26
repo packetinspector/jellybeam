@@ -536,8 +536,8 @@ fun NavDrawerHost(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = scrimAlpha.value }
-                .background(JellybeamTheme.Notte.copy(alpha = 0.7f)),
+                // One flat fill: an alpha layer would draw it through a full-screen buffer each frame of the fade.
+                .drawBehind { drawRect(JellybeamTheme.Notte, alpha = 0.7f * scrimAlpha.value) },
         )
 
         DrawerPanel(
@@ -710,8 +710,9 @@ private fun DrawerDivider() {
 }
 
 /**
- * One drawer row, styled per docs/07 §5. `enabled` follows the drawer's open state, since `clickable`'s
- * `enabled` also gates focusability and a closing row must drop out of focus search.
+ * One drawer row, styled per docs/07 §5; weight follows the current page only. `enabled` follows
+ * the drawer's open state, since `clickable`'s `enabled` also gates focusability and a closing row
+ * must drop out of focus search.
  */
 @Composable
 private fun DrawerRow(
@@ -732,6 +733,7 @@ private fun DrawerRow(
         else -> JellybeamTheme.Panna2
     }
     val paint = drawerRowPaint(focused, rest, accent)
+    val marquee = focused && labelOverflows
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -740,57 +742,39 @@ private fun DrawerRow(
             .focusFill(focused, accent.accent)
             .clickable(interactionSource = null, indication = null, enabled = enabled, onClick = onClick),
     ) {
-        DrawerRowContent(
-            entry, paint, currentDot = if (marked) paint.endDot else null, marked, marquee = focused && labelOverflows,
-            onOverflow = { if (!focused) labelOverflows = it },
-            modifier = Modifier,
-        )
-    }
-}
-
-/** A drawer row's icon, label and dots in one [paint] (docs/07 §5); weight follows the current page only. */
-@Composable
-private fun DrawerRowContent(
-    entry: DrawerEntry,
-    paint: DrawerRowPaint,
-    currentDot: Color?,
-    marked: Boolean,
-    marquee: Boolean,
-    onOverflow: (Boolean) -> Unit,
-    modifier: Modifier,
-) {
-    Row(
-        modifier = modifier
-            .fillMaxSize()
-            .menuCurrentDot(currentDot)
-            .drawBehind {
-                if (entry.dotAtEnd) {
-                    val r = END_DOT.toPx() / 2f
-                    drawCircle(paint.endDot, r, Offset(size.width - MENU_ROW_PADDING.toPx() - r, center.y))
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .menuCurrentDot(if (marked) paint.endDot else null)
+                .drawBehind {
+                    if (entry.dotAtEnd) {
+                        val r = END_DOT.toPx() / 2f
+                        drawCircle(paint.endDot, r, Offset(size.width - MENU_ROW_PADDING.toPx() - r, center.y))
+                    }
                 }
-            }
-            .padding(horizontal = MENU_ROW_PADDING),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(ROW_GAP),
-    ) {
-        GlyphIcon(entry.glyph, paint.ink, GLYPH_SIZE)
-        Column(modifier = Modifier.weight(1f).padding(end = if (entry.dotAtEnd) END_DOT_ROOM else 0.dp)) {
-            BasicText(
-                text = entry.label,
-                maxLines = 1,
-                overflow = if (marquee) TextOverflow.Clip else TextOverflow.Ellipsis,
-                modifier = if (marquee) Modifier.basicMarquee(iterations = 1) else Modifier,
-                onTextLayout = { onOverflow(it.hasVisualOverflow) },
-                // docs/07 §5: tracking 0, not the house -0.01em, which squeezed the drawer's words.
-                style = archivo(paint.ink, MENU_LABEL_SIZE, if (marked) FontWeight.Bold else FontWeight.Medium, letterSpacing = 0.sp),
-            )
-            if (entry.subline != null) {
+                .padding(horizontal = MENU_ROW_PADDING),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(ROW_GAP),
+        ) {
+            GlyphIcon(entry.glyph, paint.ink, GLYPH_SIZE)
+            Column(modifier = Modifier.weight(1f).padding(end = if (entry.dotAtEnd) END_DOT_ROOM else 0.dp)) {
                 BasicText(
-                    text = entry.subline,
+                    text = entry.label,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = archivo(paint.subInk, NOTE_SIZE, FontWeight.Normal, letterSpacing = 0.sp),
+                    overflow = if (marquee) TextOverflow.Clip else TextOverflow.Ellipsis,
+                    modifier = if (marquee) Modifier.basicMarquee(iterations = 1) else Modifier,
+                    onTextLayout = { if (!focused) labelOverflows = it.hasVisualOverflow },
+                    // docs/07 §5: tracking 0, not the house -0.01em, which squeezed the drawer's words.
+                    style = archivo(paint.ink, MENU_LABEL_SIZE, if (marked) FontWeight.Bold else FontWeight.Medium, letterSpacing = 0.sp),
                 )
+                if (entry.subline != null) {
+                    BasicText(
+                        text = entry.subline,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = archivo(paint.subInk, NOTE_SIZE, FontWeight.Normal, letterSpacing = 0.sp),
+                    )
+                }
             }
         }
     }

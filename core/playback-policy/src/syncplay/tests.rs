@@ -2178,6 +2178,38 @@ fn a_seek_held_while_loading_seeks_before_reporting_ready() {
     );
 }
 
+/// docs/28 §4: the player takes no directive until its item has loaded, so a restart of the item
+/// it is loading, by a rejoin or by another member, waits for the load.
+#[test]
+fn a_restart_of_the_item_still_loading_seeks_once_it_has_loaded() {
+    let rejoined = {
+        let mut rig = guest_loading_down();
+        let fx = rig.ev(Event::BusConnected);
+        rig.ev(Event::Timer(timer_in(&fx)));
+        let s = rig.server();
+        rig.ev(joined(GROUP, &[A, B], GroupStateType::Waiting, s));
+        rig
+    };
+    for (mut rig, restart) in [
+        (rejoined, Why::NewPlaylist),
+        (guest_loading(), Why::SetCurrentItem),
+    ] {
+        let s = rig.server();
+        let fx = rig.ev(play_queue(restart, s, &[(ITEM_1, PID_1)], 0, ms(7), false));
+        assert_eq!(dirs(&fx), [], "nothing can run it yet");
+        let fx = rig.ev(loaded(PID_1));
+        let [(seq, Directive::Seek { position_ticks })] = dirs(&fx)[..] else {
+            panic!("one seek once loaded, got {fx:?}");
+        };
+        assert_eq!(position_ticks, ms(7));
+        let fx = rig.ev(Event::SeekLanded {
+            seq,
+            landed_ticks: ms(7),
+        });
+        assert!(matches!(rests(&fx)[..], [RestCall::Ready(_)]), "{fx:?}");
+    }
+}
+
 /// A rejoin snapshot's list is who is in the group now.
 #[test]
 fn a_rejoin_snapshot_replaces_the_participants() {

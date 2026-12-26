@@ -84,7 +84,8 @@ titles run in natural order, Date added, Year, Runtime, Select flips direction; 
 that cycles Any / Unwatched / Watched (judged by what the card shows, so a few seconds in still counts as unwatched and the last minutes count as watched), plus Has unwatched on TV Shows, by
 Genre, by Years by decade, and on TV Shows by Continuing / Ended; Reset;
 the strip closes as soon as focus leaves it); a permanent index rail on the right edge jumps
-the grid live by letter, month/year, decade, or duration band; everything
+the grid live by letter, month/year, decade, or duration band (an empty library shows
+`Nothing here yet`, and Left opens the drawer and Back leaves as usual); everything
 is answered from the local mirror (genres and series status are now
 mirrored) and sticks per library across restarts; series/season/episode pages
 (duplicate-Season resilient, virtual/unaired episodes shown as non-playable
@@ -395,7 +396,8 @@ title (episode/season identity, plot, air/premiere and library-added dates,
 watch count and last-watch date, content/community/critic ratings when
 available, genres, director/writer, studio, and runtime); one unified track-selector control for the shared
 audio/subtitle picker listing tracks in the file's order, whichever decoder plays each (a row's label is the server's title or the language's name; its meta adds the format, Forced and SDH, e.g. `SRT · SDH`);
-while a server transcode plays, the audio list is the source's audio streams, labelled as in Direct Play, with the delivered one selected, and picking another renegotiates the transcode with it at the same position and play/pause state (refused in a watch-together group; docs/18 §3.1);
+on the Direct Play setting, picking audio this TV can't decode keeps the current track and says so (docs/18 §3.1);
+while a server transcode plays, the audio list is the source's audio streams, labelled as in Direct Play, with the delivered one selected, and picking another renegotiates the transcode with it at the same position, speed and play/pause state (refused in a watch-together group; docs/18 §3.1);
 external playback orchestration through an exported PLAY intent or
 `jellybeam://play/&lt;item-id&gt;` deep link (active server/account, resume semantics,
 any UUID spelling treated as the same item the UI plays,
@@ -404,11 +406,11 @@ optionally from the beginning or at a given time (`?from=start`, `?t=&lt;seconds
 matching extras); the same intent for the item in the mini player just brings it
 back fullscreen (sent over the fullscreen player, it shrinks into the mini player like Home); an exported OPEN_DETAIL intent or `jellybeam://item/&lt;item-id&gt;` opens
 an item's detail page (docs/05); a request still waiting (server not reached yet) when you leave the app is dropped, never played on a later return;
-focus-dwell preload: sustained focus on a playable Home/hero/library-grid/episode
+focus-dwell preload: sustained focus on a playable Home/hero/QuickView/library-grid/episode
 card—or reaching its high-intent Play/Resume action—prefetches the playback
 handshake, trimming press-Play latency, and re-arms itself while focus stays put
-past the cache's lifetime (for about 2.5 minutes, then an idle screen stops asking); also fires once for the next episode when the
-autoplay countdown card appears, and a same-item Play press joins an in-flight
+past the cache's lifetime (for about 2.5 minutes, then an idle screen stops asking); also fires for the next episode while the
+autoplay countdown card shows and when you rest on the player's Next or Previous, and a same-item Play press joins an in-flight
 prefetch instead of restarting it; an Auto-quality transcode started after the
 prefetch skips one server negotiation; metadata only, toggleable, and bounded to one
 cancellable request so browsing cannot build a speculative network backlog;
@@ -454,7 +456,7 @@ player.
 
 **Fast start** — container metadata is read through a small buffer, so a long MKV whose seek index sits at the end of the file reaches its first frame up to ~0.4 s sooner on a TV (docs/18 §5.3); after the first play, such a file's seek index is kept on the device, so later starts skip reading it entirely (docs/18 §5.4).
 **Resilience** — passthrough audio no longer jumps ahead after a seek (Media3 with the upstream position fix, docs/06), so a skip never parks playback in an endless buffering state and the next item never stutters; an observe-only audio clock check logs any position that still runs ahead of what has played, the clock's drift rate once a minute and any change in passthrough support (numbers only, docs/18 §5.1); network-aware load retry policy riding out Wi-Fi radio stalls
-(up to 90s of retries before surfacing an error); an automatic buffer that starts each video at 15–60 s / 64 MB for a fast start, holds more after every time a slow stream runs dry (up to 8x), and never grows past what the TV's memory can hold, shown on the stats sheet as the buffer's cap (docs/18 §5.5); transcodes are bounded on the server's side (docs/18 §7): a failing server conversion is retried once and then reported, a burst of skips restarts the server's encode at most twice, a file whose streams end early stops asking the server once it runs dry and ends at the real end as a normal, watched end, a video that freezes with nothing loading gets one automatic re-seek and, if it is still frozen, stops with a message instead of spinning, video the TV can't decode ends with a message naming the codec instead of a black picture, and a software decoder's transcode is scaled to the size it can decode;
+(up to 90s of retries before surfacing an error); a Direct Play stream a proxy or router cuts off mid-file (e.g. during a long pause) reopens where it stopped instead of ending or switching to a transcode; an automatic buffer that starts each video at 15–60 s / 64 MB for a fast start, holds more after every time a slow stream runs dry (up to 8x), and never grows past what the TV's memory can hold, shown on the stats sheet as the buffer's cap (docs/18 §5.5); transcodes are bounded on the server's side (docs/18 §7): a failing server conversion is retried once and then reported, a burst of skips restarts the server's encode at most twice, a file whose streams end early stops asking the server once it runs dry and ends at the real end as a normal, watched end, a video that freezes with nothing loading gets one automatic re-seek and, if it is still frozen, stops with a message instead of spinning, video the TV can't decode ends with a message naming the codec instead of a black picture, and a software decoder's transcode is scaled to the size it can decode;
 reconnect with backoff on transient network errors, frozen resume position
 preserved across the interlock; transactional sync/sign-in (add-server and
 view-snapshot writes are all-or-nothing, revoked-library cleanup on
@@ -923,6 +925,10 @@ public display.)*
   updates, nothing per tick; the on-screen countdown itself ticks per frame
   in Compose off a wall-clock deadline, not the Rust decision.
   <!-- verified: core/playback-policy/src/still_watching.rs InactivityState::decide; core/ffi/src/still_watching.rs note_player_input()/note_episode_finished(); app/src/main/kotlin/tv/jellybeam/player/PlaybackViewModel.kt evaluateNextUp()/stillWatchingStop(); app/src/main/kotlin/tv/jellybeam/player/StillWatchingCountdown.kt -->
+- A video paused for 10 minutes stops holding the screen on, so the TV's own
+  screen timeout and screensaver take over (the same rule as music); when the
+  screensaver starts, the paused video closes with its progress saved.
+  <!-- verified: app/src/main/kotlin/tv/jellybeam/player/PlaybackActivity.kt screenKeptOn; app/src/test/kotlin/tv/jellybeam/player/ScreenKeptOnTest.kt -->
 - Outro/credits Auto-skip never races the "Still watching?"/next-up decision:
   it waits for that decision before seeking past the segment, a countdown
   that ran out at the credits hands over before the skip can seek, a seek

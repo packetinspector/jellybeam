@@ -15,15 +15,11 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -33,6 +29,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.R
+import tv.jellybeam.ui.common.liveMaxWidth
 import tv.jellybeam.ui.focus.FocusRestorer
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
@@ -55,10 +52,9 @@ fun DiscoverPersonScreen(
     personId: Long,
     onOpenDetail: (mediaType: SeerrMediaType, tmdbId: Long) -> Unit,
     isTop: Boolean = true,
-    viewModel: DiscoverPersonViewModel = viewModel(factory = DiscoverPersonViewModelFactory(AppGraph.gateway, AppGraph.strings, personId)),
+    viewModel: DiscoverPersonViewModel = viewModel { DiscoverPersonViewModel(AppGraph.gateway, AppGraph.strings, personId) },
 ) {
     val state by viewModel.state.collectAsState()
-    var focusedIndex by remember { mutableStateOf<Int?>(null) }
     val gridState = remember { LazyGridState() }
     val initialFocusRequester = remember { FocusRequester() }
 
@@ -89,7 +85,7 @@ fun DiscoverPersonScreen(
     )
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(JellybeamTheme.Notte)) {
-        val availableWidth = maxWidth - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
+        val availableWidth = liveMaxWidth() - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
         val cellWidth = (availableWidth / GRID_COLUMNS).coerceIn(CELL_WIDTH_MIN, CELL_WIDTH_MAX)
 
         Column(modifier = Modifier.fillMaxSize()) {
@@ -120,26 +116,12 @@ fun DiscoverPersonScreen(
                         contentType = { _, _ -> CONTENT_TYPE_POSTER },
                     ) { index, card ->
                         val cardKey = remember(card.mediaType, card.tmdbId) { seerrCardKey(card.mediaType, card.tmdbId) }
-                        val isFocused by remember(index) { derivedStateOf { focusedIndex == index } }
-                        var cellModifier = Modifier
-                            .focusKey(memory, "card:$cardKey")
-                            .onFocusChanged { focusState ->
-                                if (focusState.isFocused) {
-                                    focusedIndex = index
-                                } else if (focusedIndex == index) {
-                                    focusedIndex = null
-                                }
-                            }
-                        if (index == 0) cellModifier = cellModifier.focusRequester(initialFocusRequester)
-
                         SeerrPosterCard(
-                            posterUrl = card.posterUrl,
-                            title = card.title,
-                            year = card.year,
-                            availability = card.availability,
-                            isFocused = isFocused,
+                            card = card,
                             onClick = { onOpenDetail(card.mediaType, card.tmdbId) },
-                            modifier = cellModifier,
+                            modifier = Modifier
+                                .focusKey(memory, "card:$cardKey")
+                                .then(if (index == 0) Modifier.focusRequester(initialFocusRequester) else Modifier),
                             width = cellWidth,
                         )
                     }

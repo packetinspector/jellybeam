@@ -4,11 +4,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import tv.jellybeam.JellybeamTheme
 
 /**
@@ -16,12 +14,11 @@ import tv.jellybeam.JellybeamTheme
  * (Home's hero, the detail screens) draws over its art, replacing a flat/uniform dim.
  *
  * Two stacked linear gradients: [horizontalStops] across the backdrop's short axis, near-opaque
- * on [textColumnSide] and clearing toward the opposite edge; [verticalStops] a hand-off gradient
+ * at the text column (start) and clearing toward the opposite edge; [verticalStops] a hand-off gradient
  * darkening the bottom edge so the backdrop blends into whatever sits below it.
  *
  * Both stop lists are `(fraction, alpha)` pairs against [JellybeamTheme.Notte]. [horizontalStops]'
- * fraction is measured from [textColumnSide] so a caller never has to flip the list when the text
- * column moves sides; [verticalStops]' fraction is measured from the bottom edge. Defaults are
+ * fraction is measured from the start edge, [verticalStops]' from the bottom edge. Defaults are
  * Home hero's numbers; a taller/shorter backdrop can pass its own tuned lists.
  *
  * Usage: draw as the last child inside the same [Box] as the backdrop image, sized to match it.
@@ -29,17 +26,16 @@ import tv.jellybeam.JellybeamTheme
 @Composable
 fun BackdropScrim(
     modifier: Modifier = Modifier,
-    textColumnSide: Alignment.Horizontal = Alignment.Start,
     horizontalStops: List<Pair<Float, Float>> = DEFAULT_HORIZONTAL_SCRIM_STOPS,
     verticalStops: List<Pair<Float, Float>> = DEFAULT_VERTICAL_SCRIM_STOPS,
 ) {
     // The ground is a key: the brushes are tinted with it (docs/09 Appearance).
     val ground = JellybeamTheme.ground
-    val horizontalBrush = remember(textColumnSide, horizontalStops, ground) {
-        buildScrimBrush(horizontal = true, textColumnSide = textColumnSide, stops = horizontalStops)
+    val horizontalBrush = remember(horizontalStops, ground) {
+        buildScrimBrush(horizontal = true, stops = horizontalStops)
     }
     val verticalBrush = remember(verticalStops, ground) {
-        buildScrimBrush(horizontal = false, textColumnSide = textColumnSide, stops = verticalStops)
+        buildScrimBrush(horizontal = false, stops = verticalStops)
     }
     Box(
         modifier = modifier
@@ -95,24 +91,10 @@ val DETAIL_VERTICAL_SCRIM_STOPS: List<Pair<Float, Float>> = listOf(
     0.46f to 0.00f,
 )
 
-/** Builds one of [BackdropScrim]'s two gradients. [horizontal] picks the axis; for the
- * horizontal layer, [textColumnSide] flips which edge fraction 0 refers to. */
-private fun buildScrimBrush(
-    horizontal: Boolean,
-    textColumnSide: Alignment.Horizontal,
-    stops: List<Pair<Float, Float>>,
-): Brush {
+/** Builds one of [BackdropScrim]'s two gradients; a vertical fraction is measured from the bottom, Compose's from the top. */
+private fun buildScrimBrush(horizontal: Boolean, stops: List<Pair<Float, Float>>): Brush {
     val orderedStops = stops
-        .map { (fraction, alpha) ->
-            val canvasFraction = if (horizontal) {
-                if (textColumnSide == Alignment.Start) fraction else 1f - fraction
-            } else {
-                // Vertical: fraction is measured from the bottom; Compose's is measured from the
-                // top.
-                1f - fraction
-            }
-            canvasFraction to alpha
-        }
+        .map { (fraction, alpha) -> (if (horizontal) fraction else 1f - fraction) to alpha }
         .sortedBy { it.first }
         .map { (fraction, alpha) -> fraction to JellybeamTheme.Notte.copy(alpha = alpha) }
         .toTypedArray()

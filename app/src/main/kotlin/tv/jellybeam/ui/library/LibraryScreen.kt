@@ -22,7 +22,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -70,6 +69,7 @@ import tv.jellybeam.ui.cards.CardFormatting
 import tv.jellybeam.ui.cards.CollectionStackCard
 import tv.jellybeam.ui.cards.PosterCard
 import tv.jellybeam.ui.common.ActiveWhileTop
+import tv.jellybeam.ui.common.liveMaxWidth
 import tv.jellybeam.ui.detail.CollectionFormatting
 import tv.jellybeam.ui.cards.PreloadOnDwell
 import tv.jellybeam.ui.focus.LocalFocusGate
@@ -164,10 +164,7 @@ fun LibraryScreen(
     view: ViewSnapshot,
     onOpenDetail: (Card) -> Unit,
     isTop: Boolean = true,
-    viewModel: LibraryViewModel = viewModel(
-        key = "library-${view.id}",
-        factory = LibraryViewModelFactory(AppGraph.gateway, view),
-    ),
+    viewModel: LibraryViewModel = viewModel(key = "library-${view.id}") { LibraryViewModel(AppGraph.gateway, view) },
 ) {
     val focusGate = LocalFocusGate.current
     val state by viewModel.state.collectAsState()
@@ -183,7 +180,6 @@ fun LibraryScreen(
         return
     }
 
-    var focusedIndex by remember { mutableStateOf<Int?>(null) }
     // docs/16 §4: the readout follows the poster focus has rested on for [READOUT_REST_MS]; a step
     // passes through a null blur, which never clears it, and it latches by id, never index.
     var restedId by remember { mutableStateOf<String?>(null) }
@@ -235,12 +231,6 @@ fun LibraryScreen(
             .collect { viewModel.loadNextPage() }
     }
 
-    // Always a no-op here: LibraryViewModel.onBecameTop is a no-op for LIBRARY, since mirror
-    // change events already cover it. Kept for symmetry with [ChannelFolderList]'s effect.
-    LaunchedEffect(isTop) {
-        if (isTop) viewModel.onBecameTop()
-    }
-
     ActiveWhileTop(isTop, viewModel::setActive)
 
     // docs/16 §4.2/§6: a return to top always finds the strip closed and its panel gone; neither
@@ -271,8 +261,8 @@ fun LibraryScreen(
     // docs/15 §3: opening the drawer leaves this screen top+resumed with focus moved outside its
     // root and [memory] not frozen, so a live refresh while open could satisfy the guard below
     // and steal focus back into the grid. [drawerOpen] closes that gap: matching
-    // [tv.jellybeam.ui.nav.DrawerFocusCoordinator]'s contract, this returns `false` from
-    // [onDrawerClosed] and lets [tv.jellybeam.ui.nav.NavDrawerHost]'s generic restore keep going.
+    // [tv.jellybeam.ui.nav.DrawerFocusCoordinator]'s contract, [onDrawerClosed] returns `false` and lets
+    // [tv.jellybeam.ui.nav.NavDrawerHost]'s generic restore keep going, unless nothing is placeable.
     var drawerOpen by remember { mutableStateOf(false) }
     val drawerFocusCoordinator = LocalDrawerFocusCoordinator.current
     if (drawerFocusCoordinator != null) {
@@ -284,7 +274,8 @@ fun LibraryScreen(
             }
             drawerFocusCoordinator.onDrawerClosed = { _ ->
                 drawerOpen = false
-                false
+                // docs/16 §4.4: nothing to place on an empty grid, so the host's restore would retry forever.
+                state.items.isEmpty() && !stripOpen
             }
         }
     }
@@ -374,10 +365,11 @@ fun LibraryScreen(
 
     // docs/16 §6, docs/15 §2: a loaded grid with no posters under active filters opens the strip
     // itself and lands focus on it, so Reset is reachable (a grid with no cell would hold none).
+    val filtersActive = state.filters.isAnyActive(System.currentTimeMillis())
     val seed = librarySeed(
         isLoading = state.isLoading,
         count = state.items.size,
-        filtersActive = state.filters.isAnyActive(System.currentTimeMillis()),
+        filtersActive = filtersActive,
         userOpen = stripOpen,
     )
     LaunchedEffect(seed, isTop) {
@@ -404,7 +396,7 @@ fun LibraryScreen(
             // Tracks [libraryHasFocus] for the refresh guard above (no `focusGroup()` needed).
             .onFocusChanged { libraryHasFocus = it.hasFocus }
             .onPreviewKeyEvent { event ->
-                if (view.kind == ViewKind.LIBRARY && GridPaging.isPagingKey(event.key)) {
+                if (GridPaging.isPagingKey(event.key)) {
                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     // A held-key repeat is a no-op rather than re-triggering a scroll per frame.
                     if (event.nativeKeyEvent.repeatCount != 0) return@onPreviewKeyEvent true
@@ -421,7 +413,7 @@ fun LibraryScreen(
                     )
                     val page = GridPaging.nextPage(
                         pending = pendingPage,
-                        focused = focusedIndex,
+                        focused = indexOfFocused(state.items, focusedId),
                         firstVisible = gridState.firstVisibleItemIndex,
                         measuredRows = rows,
                         itemCount = state.items.size,
@@ -450,7 +442,7 @@ fun LibraryScreen(
                 // docs/16 §4.2/§6: Up from the top row opens the strip fresh, recording the
                 // origin poster and sort/filters so [closeStrip] can tell if the grid moved.
                 if (view.supportsSortFilter && event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp && !stripOpen) {
-                    val idx = focusedIndex
+                    val idx = indexOfFocused(state.items, focusedId)
                     if (idx != null && idx < GRID_COLUMNS) {
                         stripOriginKey = "card:${state.items[idx].id}"
                         stripOriginSort = state.sort
@@ -468,7 +460,7 @@ fun LibraryScreen(
                 // docs/16 §4.4: Right from the last column (or item) opens the rail at the
                 // entry containing the focused poster.
                 if (view.supportsSortFilter && event.type == KeyEventType.KeyDown && event.key == Key.DirectionRight) {
-                    val idx = focusedIndex
+                    val idx = indexOfFocused(state.items, focusedId)
                     if (idx != null && (idx % GRID_COLUMNS == GRID_COLUMNS - 1 || idx == state.items.lastIndex)) {
                         railOriginKey = "card:${state.items[idx].id}"
                         railIndex = IndexRailModel.entryIndexForOffset(railEntries, idx)
@@ -479,7 +471,7 @@ fun LibraryScreen(
                 false
             },
     ) {
-        val availableWidth = maxWidth - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1) -
+        val availableWidth = liveMaxWidth() - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1) -
             (if (view.supportsSortFilter) RAIL_WIDTH else 0.dp)
         val cellWidth = (availableWidth / GRID_COLUMNS).coerceIn(CELL_WIDTH_MIN, CELL_WIDTH_MAX)
         // Request art at the cell's actual displayed width, not a flat 320 oversized for it.
@@ -508,26 +500,20 @@ fun LibraryScreen(
                     key = { _, card -> card.id },
                     contentType = { _, _ -> CONTENT_TYPE_POSTER },
                 ) { index, card ->
-                    // docs/07 §4: derivedStateOf, keyed per-index, so a D-pad move only recomposes
+                    // docs/07 §4: derivedStateOf, keyed per card, so a D-pad move only recomposes
                     // cells whose isFocused actually flips.
-                    val isFocused by remember(index) { derivedStateOf { focusedIndex == index } }
+                    val isFocused by remember(card.id) { derivedStateOf { focusedId == card.id } }
 
                     var cellModifier = Modifier
                         .focusKey(memory, "card:${card.id}")
                         .onFocusChanged { focusState ->
                             if (focusState.isFocused) {
-                                focusedIndex = index
                                 focusedId = card.id
                                 // docs/18 preload: a grid cell dwells like a shelf card (docs/13);
                                 // Rust no-ops for a non-playable item type.
                                 PreloadOnDwell.default.onCardFocused(card.id, card.itemType)
-                            } else {
-                                if (focusedIndex == index) {
-                                    focusedIndex = null
-                                }
-                                if (focusedId == card.id) {
-                                    focusedId = null
-                                }
+                            } else if (focusedId == card.id) {
+                                focusedId = null
                                 PreloadOnDwell.default.onCardUnfocused(card.id)
                             }
                         }
@@ -627,10 +613,10 @@ fun LibraryScreen(
                     }
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        if (!state.isLoading && state.items.isEmpty() && state.filters.isAnyActive(System.currentTimeMillis())) {
+                        if (!state.isLoading && state.items.isEmpty()) {
                             Box(modifier = Modifier.fillMaxWidth().fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
                                 BasicText(
-                                    text = stringResource(R.string.library_no_titles_match),
+                                    text = stringResource(if (filtersActive) R.string.library_no_titles_match else R.string.library_empty),
                                     modifier = Modifier.padding(start = PAGE_MARGIN),
                                     style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Grigio, fontSize = 16.sp),
                                 )
@@ -644,7 +630,7 @@ fun LibraryScreen(
                     entries = railEntries,
                     railIndex = railIndex,
                     onRailIndexChange = { railIndex = it },
-                    focusedIndex = { focusedIndex },
+                    focusedIndex = { indexOfFocused(state.items, focusedId) },
                     gridState = gridState,
                     viewModel = viewModel,
                     memory = memory,
@@ -652,6 +638,7 @@ fun LibraryScreen(
                     isTop = isTop,
                     originKey = railOriginKey,
                     columns = GRID_COLUMNS,
+                    enabled = state.items.isNotEmpty(),
                     modifier = Modifier.fillMaxHeight().padding(top = headerHeight),
                 )
             }

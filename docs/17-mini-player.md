@@ -55,7 +55,11 @@ The "singleInstance player" shape:
 - `PlaybackActivity` is `launchMode="singleInstance"`, `supportsPictureInPicture`,
   `resizeableActivity`, and its `configChanges` include
   `screenSize|smallestScreenSize|screenLayout|orientation` so entering/leaving
-  the PiP window never recreates it. It is always alone in its own task, so
+  the PiP window never recreates it, plus the display, text size and language
+  ones, since a recreate ends playback. `MainActivity` handles the display and
+  text size ones too, so a change keeps the page;
+  a layout sizes itself with `liveMaxWidth` / `liveMaxHeight`, never BoxWithConstraints' own `maxWidth` / `maxHeight`,
+  which stay one display change behind. It is always alone in its own task, so
   `finishAndRemoveTask()` is always safe and is the only way it closes from a
   PiP state (a plain `finish()` can leave a ghost task that absorbs the next
   launch intent).
@@ -140,6 +144,7 @@ The "singleInstance player" shape:
 | `FinishWithMessage` | toast + `finish()` | toast + `finishAndRemoveTask()` |
 | `FinishToDetail` | `leavingForDetail = true`, start MainActivity with `ACTION_OPEN_DETAIL` + `FLAG_ACTIVITY_NO_USER_ACTION`, `finish()` | `finishAndRemoveTask()` (no detail routing) |
 | `ReauthorizationRequired` | request + `finish()` | request + `finishAndRemoveTask()` |
+| Screen on | `screenKeptOn` is the window's only `FLAG_KEEP_SCREEN_ON` writer, from `onCreate`: on while not paused; a pause held 10 minutes (`AMBIENT_PAUSED_RELEASE_MS`, the music rule) clears it, so the system's own timeout and screensaver apply; the screensaver's stop then ends playback as above (a Watch Together pause counts too, so that member leaves the group) | same; a paused PiP window is released the same way, and its stop keeps playing |
 | `onDestroy` | `stopPlaybackOnce` fallback, MediaSession fallback release, remove the video-size listener, then the tracker's `destroyed` (detaches only this instance's handle) | same |
 
 `MainActivity` and the tracker:
@@ -148,7 +153,8 @@ The "singleInstance player" shape:
   so no orphan window survives the app, and the waiting request and any start
   not yet run are dropped.
 - External PLAY / OPEN_DETAIL / deep link (`onNewIntent`, and `onCreate` only
-  without saved state, so a recreate never replays its last intent) and every
+  without saved state and not from Recents, so neither a recreate nor a
+  reopened app replays its last intent) and every
   in-app Play reach the tracker as a request; nothing starts a player itself.
 - After every event the waiting request settles:
   - root pending → it waits; signed out → it is dropped, an external PLAY with

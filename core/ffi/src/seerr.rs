@@ -275,13 +275,15 @@ impl SeerrHandle {
         self.inner.application_title.clone()
     }
 
-    fn cached_home(&self) -> Option<SeerrHome> {
-        let guard = self
-            .inner
+    fn home_cache(&self) -> std::sync::MutexGuard<'_, HomeCache> {
+        self.inner
             .home_cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cached_home(&self) -> Option<SeerrHome> {
+        self.home_cache()
             .home
             .as_ref()
             .filter(|(at, _)| cache_is_fresh(*at, Instant::now()))
@@ -295,11 +297,7 @@ impl SeerrHandle {
     /// Stores `home` only if no invalidation ran since `generation` was read, so a fetch that
     /// straddles a submit/cancel never caches its pre-mutation snapshot (docs/14 Performance).
     fn cache_home(&self, generation: u64, home: SeerrHome) {
-        let mut cache = self
-            .inner
-            .home_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.home_cache();
         if self.home_generation() == generation {
             cache.home = Some((Instant::now(), home));
         }
@@ -308,22 +306,13 @@ impl SeerrHandle {
     /// Drops the cached home snapshot after a submit/cancel, so a stale
     /// availability badge doesn't sit for up to [`HOME_CACHE_TTL`].
     fn invalidate_home(&self) {
-        let mut cache = self
-            .inner
-            .home_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.home_cache();
         self.inner.home_gen.fetch_add(1, Ordering::SeqCst);
         *cache = HomeCache::default();
     }
 
     fn cached_watchlist(&self, now: Instant) -> Option<Vec<SeerrCard>> {
-        let guard = self
-            .inner
-            .home_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard
+        self.home_cache()
             .watchlist
             .as_ref()
             .filter(|(at, _)| cache_is_fresh(*at, now))
@@ -332,11 +321,7 @@ impl SeerrHandle {
 
     /// [`Self::cache_home`]'s rule for the watchlist: stored only while `generation` is current.
     fn cache_watchlist(&self, generation: u64, now: Instant, cards: Vec<SeerrCard>) {
-        let mut cache = self
-            .inner
-            .home_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.home_cache();
         if self.home_generation() == generation {
             cache.watchlist = Some((now, cards));
         }
@@ -345,11 +330,7 @@ impl SeerrHandle {
     /// docs/14 Watchlist: a landed toggle edits the shelf snapshot in place, keeping its stamp so
     /// it still expires on time, and drops any fetch already in flight; home rows stay cached.
     fn apply_watchlist_toggle(&self, card: &SeerrCard, on: bool) {
-        let mut cache = self
-            .inner
-            .home_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.home_cache();
         self.inner.home_gen.fetch_add(1, Ordering::SeqCst);
         if let Some((at, cards)) = cache.watchlist.take() {
             cache.watchlist = Some((at, watchlist_after_toggle(cards, card, on)));
@@ -701,7 +682,7 @@ struct CardSource<'a> {
     media_info: Option<&'a seerr_api::MediaInfo>,
 }
 
-/// Shared builder behind all five `card_from_*` adapters: title/year fall
+/// Shared builder behind the `card_from_*` adapters: title/year fall
 /// back from a primary to a secondary field (movie vs. TV naming), then
 /// poster/backdrop/availability/jellyfin-id are derived identically
 /// regardless of which vendored DTO the fields came from.
@@ -754,29 +735,19 @@ fn card_from_result(
     )
 }
 
-/// A list endpoint scoped to one known kind -- `media_type` is supplied by
-/// the caller since vendored schemas don't reliably carry their own.
+/// A list endpoint's cards: `media_type` is the kind it is scoped to (vendored schemas don't
+/// reliably carry their own); `None` is a mixed list, where each item's own `mediaType` decides
+/// and a Person hit is dropped -- no Person variant to route it into.
 fn cards_from_results(
     items: &[seerr_api::MediaResult],
-    media_type: SeerrMediaType,
-    images: ImageContext<'_>,
-) -> Vec<SeerrCard> {
-    items
-        .iter()
-        .map(|item| card_from_result(item, media_type, images))
-        .collect()
-}
-
-/// A mixed-kind list endpoint: each item's own `mediaType` decides Movie
-/// vs TV; a Person hit is dropped -- no Person variant to route it into.
-fn cards_from_mixed_results(
-    items: &[seerr_api::MediaResult],
+    media_type: Option<SeerrMediaType>,
     images: ImageContext<'_>,
 ) -> Vec<SeerrCard> {
     items
         .iter()
         .filter_map(|item| {
-            let media_type = media_type_from_str(item.media_type.as_deref())?;
+            let media_type =
+                media_type.or_else(|| media_type_from_str(item.media_type.as_deref()))?;
             Some(card_from_result(item, media_type, images))
         })
         .collect()
@@ -837,31 +808,24 @@ where
 {
     let mut seen = std::collections::HashSet::new();
     let mut combined: Vec<SeerrCard> = Vec::new();
-    let mut push_distinct = |card: SeerrCard, taken: &mut usize| {
-        if seen.insert((
-            matches!(card.media_type, SeerrMediaType::Movie),
-            card.tmdb_id,
-        )) {
-            combined.push(card);
-            *taken += 1;
-        }
-    };
-    let mut taken = 0;
-    for credit in cast {
-        if taken == per_kind {
-            break;
-        }
-        if let Some(media_type) = media_type_from_str(credit.media_type.as_deref()) {
-            push_distinct(card_from_credit(credit, media_type, images), &mut taken);
-        }
-    }
-    taken = 0;
-    for credit in crew {
-        if taken == per_kind {
-            break;
-        }
-        if let Some(media_type) = media_type_from_str(credit.media_type.as_deref()) {
-            push_distinct(card_from_credit(credit, media_type, images), &mut taken);
+    let cast = &mut cast.iter().map(|c| &**c);
+    let crew = &mut crew.iter().map(|c| &**c);
+    for credits in [
+        cast as &mut dyn Iterator<Item = &seerr_api::MediaResult>,
+        crew,
+    ] {
+        let mut taken = 0;
+        for credit in credits {
+            if taken == per_kind {
+                break;
+            }
+            let Some(media_type) = media_type_from_str(credit.media_type.as_deref()) else {
+                continue;
+            };
+            if seen.insert((matches!(media_type, SeerrMediaType::Movie), credit.id)) {
+                combined.push(card_from_result(credit, media_type, images));
+                taken += 1;
+            }
         }
     }
     combined
@@ -885,30 +849,6 @@ impl JellybeamCore {
             usize::MAX,
         ))
     }
-}
-
-/// `CreditCast`/`CreditCrew` both `Deref` to the shared `MediaResult` fields
-/// (seerr-api), so one card builder covers both.
-fn card_from_credit(
-    credit: &seerr_api::MediaResult,
-    media_type: SeerrMediaType,
-    images: ImageContext<'_>,
-) -> SeerrCard {
-    build_card(
-        media_type,
-        CardSource {
-            tmdb_id: credit.id,
-            title: credit.title.as_deref(),
-            fallback_title: credit.name.as_deref(),
-            date: credit.release_date.as_deref(),
-            fallback_date: credit.first_air_date.as_deref(),
-            overview: credit.overview.as_deref(),
-            poster_path: credit.poster_path.as_deref(),
-            backdrop_path: credit.backdrop_path.as_deref(),
-            media_info: credit.media_info.as_ref(),
-        },
-        images,
-    )
 }
 
 fn person_ref_from_cast(
@@ -1151,8 +1091,13 @@ impl JellybeamCore {
         let cached = self
             .seerr_config()
             .commit(intent, || {
-                self.cache_seerr_handle_if_active(epoch, handle.clone())
-                    .then_some(handle)
+                // The first of two cold rebuilds stands, or its snapshots would be orphaned.
+                self.read_if_epoch(epoch, |caches| caches.seerr.clone())
+                    .flatten()
+                    .or_else(|| {
+                        self.cache_seerr_handle_if_active(epoch, handle.clone())
+                            .then_some(handle)
+                    })
             })
             .flatten();
         match cached {
@@ -1171,62 +1116,44 @@ impl JellybeamCore {
         input: SeerrRequestInput,
     ) -> Result<(), CoreError> {
         let client = handle.client();
-        let media_type_str = media_type_wire(input.media_type);
-        let seasons = if input.seasons.is_empty() {
-            None
-        } else {
-            Some(input.seasons.clone())
+        let media_info = match input.media_type {
+            SeerrMediaType::Movie => {
+                let details = self.runtime().block_on(client.movie_details(input.tmdb_id));
+                details?.media_info
+            }
+            SeerrMediaType::Tv => {
+                let details = self.runtime().block_on(client.tv_details(input.tmdb_id));
+                details?.media_info
+            }
         };
-
-        let existing_requests = match input.media_type {
-            SeerrMediaType::Movie => self
-                .runtime()
-                .block_on(client.movie_details(input.tmdb_id))?
-                .media_info
-                .map(|m| m.requests)
-                .unwrap_or_default(),
-            SeerrMediaType::Tv => self
-                .runtime()
-                .block_on(client.tv_details(input.tmdb_id))?
-                .media_info
-                .map(|m| m.requests)
-                .unwrap_or_default(),
-        };
+        let existing_requests = media_info.map(|m| m.requests).unwrap_or_default();
         let action = decide_request_action(&existing_requests, input.is_4k, handle.user_id());
 
+        let mut body = seerr_api::RequestBody {
+            media_type: media_type_wire(input.media_type),
+            media_id: Some(input.tmdb_id),
+            seasons: Some(input.seasons).filter(|seasons| !seasons.is_empty()),
+            is4k: input.is_4k,
+            server_id: input.server_id,
+            profile_id: input.profile_id,
+            root_folder: input.root_folder,
+        };
         match action {
             RequestAction::Update { request_id } => {
                 // PUT replaces the request's season list, so the seasons it already holds ride along.
-                let seasons = seasons.map(|requested| {
-                    let held = existing_requests
-                        .iter()
-                        .find(|r| r.id == request_id)
-                        .map_or(&[][..], |r| r.seasons.as_slice());
-                    merged_seasons(held, &requested)
-                });
-                self.runtime().block_on(client.request_update(
-                    request_id,
-                    seerr_api::RequestUpdateBody {
-                        media_type: media_type_str,
-                        seasons,
-                        is4k: input.is_4k,
-                        server_id: input.server_id,
-                        profile_id: input.profile_id,
-                        root_folder: input.root_folder,
-                    },
-                ))?;
+                let held = existing_requests
+                    .iter()
+                    .find(|r| r.id == request_id)
+                    .map_or(&[][..], |r| r.seasons.as_slice());
+                body.media_id = None;
+                body.seasons = body
+                    .seasons
+                    .map(|requested| merged_seasons(held, &requested));
+                self.runtime()
+                    .block_on(client.request_update(request_id, body))?;
             }
             RequestAction::Create => {
-                self.runtime()
-                    .block_on(client.request_create(seerr_api::RequestCreateBody {
-                        media_type: media_type_str,
-                        media_id: input.tmdb_id,
-                        seasons,
-                        is4k: input.is_4k,
-                        server_id: input.server_id,
-                        profile_id: input.profile_id,
-                        root_folder: input.root_folder,
-                    }))?;
+                self.runtime().block_on(client.request_create(body))?;
             }
         }
         // The submitted item's availability badge just changed; a stale
@@ -1524,43 +1451,22 @@ impl JellybeamCore {
             )
         });
         let images = handle.images();
+        let (movie, series) = (Some(SeerrMediaType::Movie), Some(SeerrMediaType::Tv));
         let outcomes = [
-            (
-                "trending",
-                "Trending",
-                trending.map(|page| cards_from_mixed_results(&page.results, images)),
-            ),
-            (
-                "movies",
-                "Movies",
-                movies.map(|page| cards_from_results(&page.results, SeerrMediaType::Movie, images)),
-            ),
-            (
-                "tv",
-                "TV",
-                tv.map(|page| cards_from_results(&page.results, SeerrMediaType::Tv, images)),
-            ),
-            (
-                "upcoming_movies",
-                "Upcoming Movies",
-                upcoming_movies
-                    .map(|page| cards_from_results(&page.results, SeerrMediaType::Movie, images)),
-            ),
-            (
-                "upcoming_tv",
-                "Upcoming TV",
-                upcoming_tv
-                    .map(|page| cards_from_results(&page.results, SeerrMediaType::Tv, images)),
-            ),
+            ("trending", "Trending", None, trending),
+            ("movies", "Movies", movie, movies),
+            ("tv", "TV", series, tv),
+            ("upcoming_movies", "Upcoming Movies", movie, upcoming_movies),
+            ("upcoming_tv", "Upcoming TV", series, upcoming_tv),
         ];
         let mut rows = Vec::new();
         let mut first_error = None;
-        for (id, title, outcome) in outcomes {
+        for (id, title, media_type, outcome) in outcomes {
             match outcome {
-                Ok(cards) => rows.push(SeerrHomeRow {
+                Ok(page) => rows.push(SeerrHomeRow {
                     id: id.to_string(),
                     title: title.to_string(),
-                    cards,
+                    cards: cards_from_results(&page.results, media_type, images),
                 }),
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -1587,73 +1493,29 @@ impl JellybeamCore {
     ) -> Result<SeerrPage, CoreError> {
         let handle = self.require_seerr_handle()?;
         let client = handle.client();
-        let images = handle.images();
-        let page_i64 = i64::from(page);
-        let seerr_filters: seerr_api::BrowseFilters = filters.into();
-
-        let (cards, page_no, total_pages, total_results) = match kind {
-            SeerrBrowseKind::Trending => {
-                let result = self
-                    .runtime()
-                    .block_on(client.discover_trending(page_i64))?;
-                (
-                    cards_from_mixed_results(&result.results, images),
-                    result.page,
-                    result.total_pages,
-                    result.total_results,
-                )
+        let page = i64::from(page);
+        let filters: seerr_api::BrowseFilters = filters.into();
+        let result = self.runtime().block_on(async {
+            match kind {
+                SeerrBrowseKind::Trending => client.discover_trending(page).await,
+                SeerrBrowseKind::Movies => client.discover_movies(page, &filters).await,
+                SeerrBrowseKind::Tv => client.discover_tv(page, &filters).await,
+                SeerrBrowseKind::UpcomingMovies => client.discover_movies_upcoming(page).await,
+                SeerrBrowseKind::UpcomingTv => client.discover_tv_upcoming(page).await,
             }
-            SeerrBrowseKind::Movies => {
-                let result = self
-                    .runtime()
-                    .block_on(client.discover_movies(page_i64, &seerr_filters))?;
-                (
-                    cards_from_results(&result.results, SeerrMediaType::Movie, images),
-                    result.page,
-                    result.total_pages,
-                    result.total_results,
-                )
+        })?;
+        let media_type = match kind {
+            SeerrBrowseKind::Trending => None,
+            SeerrBrowseKind::Movies | SeerrBrowseKind::UpcomingMovies => {
+                Some(SeerrMediaType::Movie)
             }
-            SeerrBrowseKind::Tv => {
-                let result = self
-                    .runtime()
-                    .block_on(client.discover_tv(page_i64, &seerr_filters))?;
-                (
-                    cards_from_results(&result.results, SeerrMediaType::Tv, images),
-                    result.page,
-                    result.total_pages,
-                    result.total_results,
-                )
-            }
-            SeerrBrowseKind::UpcomingMovies => {
-                let result = self
-                    .runtime()
-                    .block_on(client.discover_movies_upcoming(page_i64))?;
-                (
-                    cards_from_results(&result.results, SeerrMediaType::Movie, images),
-                    result.page,
-                    result.total_pages,
-                    result.total_results,
-                )
-            }
-            SeerrBrowseKind::UpcomingTv => {
-                let result = self
-                    .runtime()
-                    .block_on(client.discover_tv_upcoming(page_i64))?;
-                (
-                    cards_from_results(&result.results, SeerrMediaType::Tv, images),
-                    result.page,
-                    result.total_pages,
-                    result.total_results,
-                )
-            }
+            SeerrBrowseKind::Tv | SeerrBrowseKind::UpcomingTv => Some(SeerrMediaType::Tv),
         };
-
         Ok(SeerrPage {
-            cards,
-            page: page_no,
-            total_pages,
-            total_results,
+            cards: cards_from_results(&result.results, media_type, handle.images()),
+            page: result.page,
+            total_pages: result.total_pages,
+            total_results: result.total_results,
         })
     }
 
@@ -1687,7 +1549,7 @@ impl JellybeamCore {
             .block_on(handle.client().search(&query, i64::from(page)))?;
         let images = handle.images();
         Ok(SeerrPage {
-            cards: cards_from_mixed_results(&result.results, images),
+            cards: cards_from_results(&result.results, None, images),
             page: result.page,
             total_pages: result.total_pages,
             total_results: result.total_results,
@@ -1720,10 +1582,10 @@ impl JellybeamCore {
             &handle,
             &details,
             similar
-                .map(|p| cards_from_results(&p.results, SeerrMediaType::Movie, images))
+                .map(|p| cards_from_results(&p.results, Some(SeerrMediaType::Movie), images))
                 .unwrap_or_default(),
             recommendations
-                .map(|p| cards_from_results(&p.results, SeerrMediaType::Movie, images))
+                .map(|p| cards_from_results(&p.results, Some(SeerrMediaType::Movie), images))
                 .unwrap_or_default(),
             scores,
         ))
@@ -1755,10 +1617,10 @@ impl JellybeamCore {
             &handle,
             &details,
             similar
-                .map(|p| cards_from_results(&p.results, SeerrMediaType::Tv, images))
+                .map(|p| cards_from_results(&p.results, Some(SeerrMediaType::Tv), images))
                 .unwrap_or_default(),
             recommendations
-                .map(|p| cards_from_results(&p.results, SeerrMediaType::Tv, images))
+                .map(|p| cards_from_results(&p.results, Some(SeerrMediaType::Tv), images))
                 .unwrap_or_default(),
             scores,
         ))

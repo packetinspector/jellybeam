@@ -242,7 +242,7 @@ closes that gap:
   (plus their season and series, so unplayed counts follow) and writes them in
   one transaction. Items the mirror doesn't have are left to breadth and
   reconcile.
-- **Guards**: Continue Watching rows (the launch's own refresh included) and
+- **Guards**: Continue Watching rows (the launch's own refresh included), Next Up rows and
   re-fetched rows go through one guarded write. A failed or incomplete walk
   writes no re-fetched rows. A row changed after the pass started is kept. An item stays protected from the moment its
   playback session opens until the server has its final Stopped report; if the
@@ -255,7 +255,8 @@ closes that gap:
 - **Ordering**: the newest action on an item wins. Mark watched/unwatched
   pauses the item's pending Stopped, waits for one already on the wire, and
   cancels it once the mark succeeds; a failed mark lets the Stopped resume
-  retrying. Playing the item again cancels its older Stopped retries (the new
+  retrying. "Newest" is per user: another account's play or mark of the same
+  item leaves it alone. Playing the item again cancels its older Stopped retries (the new
   session's start resets the server's played flag anyway). A cancelled session
   may linger in the server's "now playing" list until the server's own idle
   cleanup.

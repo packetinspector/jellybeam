@@ -42,6 +42,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import tv.jellybeam.ui.common.liveMaxWidth
 import tv.jellybeam.ui.music.BlocksAmbient
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.key.key
@@ -98,7 +99,9 @@ import tv.jellybeam.ui.focus.rememberFocusMemory
 import tv.jellybeam.ui.focus.ringClearBringIntoViewSpec
 import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.SeerrMediaType
+import tv.jellybeam.ui.common.ActiveWhileTop
 import tv.jellybeam.ui.common.JellybeamTextField
+import tv.jellybeam.ui.discover.DiscoverMessage
 
 private val PAGE_MARGIN = 32.dp
 
@@ -149,7 +152,7 @@ internal fun SearchScreen(
     onPlaySong: (Card) -> Unit = { AppGraph.music.play(MusicSource.Single(it)) },
     /** docs/29 §9 K1: a song row's ··· opens the song menu, which navigates through this. */
     musicNav: MusicNav? = null,
-    viewModel: SearchViewModel = viewModel(factory = SearchViewModelFactory(AppGraph.gateway)),
+    viewModel: SearchViewModel = viewModel { SearchViewModel(AppGraph.gateway) },
     menuModel: MusicMenuViewModel = rememberMusicMenu(),
 ) {
     val state by viewModel.state.collectAsState()
@@ -167,11 +170,14 @@ internal fun SearchScreen(
     val firstResultId = groups.firstOrNull()?.cards?.firstOrNull()?.id
     val playing = rememberPlayingTrack()
 
-    // A new library answer starts at the top: its rows are inserted ahead of the Discover header,
-    // and the grid would otherwise keep that header anchored and push them off the top.
-    val shownResults = remember { arrayOf(state.results) }
-    if (shownResults[0] !== state.results) {
-        shownResults[0] = state.results
+    ActiveWhileTop(isTop, viewModel::setActive)
+
+    // A new query's answer starts at the top: its rows are inserted ahead of the Discover header,
+    // and the grid would otherwise keep that header anchored and push them off the top. A refresh of
+    // the same answer keeps its place.
+    val shownAnswer = remember { arrayOf(state.answered) }
+    if (shownAnswer[0] != state.answered) {
+        shownAnswer[0] = state.answered
         gridState.requestScrollToItem(0)
     }
 
@@ -202,7 +208,7 @@ internal fun SearchScreen(
             .fillMaxSize()
             .background(JellybeamTheme.Notte),
     ) {
-        val availableWidth = maxWidth - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
+        val availableWidth = liveMaxWidth() - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
         val cellWidth = (availableWidth / GRID_COLUMNS).coerceIn(CELL_WIDTH_MIN, CELL_WIDTH_MAX)
         // Request art at the cell's actual displayed width, not a flat 320 oversized for it
         // (docs/07 §1, same pattern as LibraryScreen's grid).
@@ -228,10 +234,10 @@ internal fun SearchScreen(
             )
 
             when {
-                state.query.isBlank() -> SearchHint(
+                state.query.isBlank() -> DiscoverMessage(
                     stringResource(if (state.discoverEnabled) R.string.search_empty_hint_with_discover else R.string.search_empty_hint),
                 )
-                showNoMatches(state.query, state.isSearching, state.results, state.discover) ->
+                showNoMatches(state.query, state.answered, state.results, state.discover) ->
                     SearchNoResults(query = state.query.trim(), searched = state.searched)
                 // docs/15 §5: a focused cell scrolls in with its ring, so the bottom row's ring is never cut by the bar's edge.
                 else -> CompositionLocalProvider(LocalBringIntoViewSpec provides ringSpec) { LazyVerticalGrid(
@@ -292,8 +298,6 @@ internal fun SearchScreen(
                         cellWidth = cellWidth,
                         memory = memory,
                         firstResultRequester = firstResultRequester,
-                        focusedKey = { focusedKey },
-                        onFocusedKey = { focusedKey = it },
                         onOpen = onOpenDiscoverDetail,
                     )
                 } }
@@ -449,8 +453,6 @@ private fun LazyGridScope.discoverSection(
     cellWidth: Dp,
     memory: FocusMemory,
     firstResultRequester: FocusRequester,
-    focusedKey: () -> String?,
-    onFocusedKey: (String?) -> Unit,
     onOpen: (SeerrMediaType, Long) -> Unit,
 ) {
     if (section == DiscoverSection.Hidden) return
@@ -471,26 +473,14 @@ private fun LazyGridScope.discoverSection(
         contentType = { _, _ -> CONTENT_TYPE_SEERR_POSTER },
     ) { index, card ->
         val cellKey = "discover:" + seerrCardKey(card.mediaType, card.tmdbId)
-        val isFocused by remember(cellKey) { derivedStateOf { focusedKey() == cellKey } }
         SeerrPosterCard(
-            posterUrl = card.posterUrl,
-            title = card.title,
-            year = card.year,
-            availability = card.availability,
-            isFocused = isFocused,
+            card = card,
             onClick = { onOpen(card.mediaType, card.tmdbId) },
             width = cellWidth,
             modifier = Modifier
                 .focusKey(memory, cellKey)
                 // The field's Down target when the library side has nothing to offer.
-                .then(if (libraryEmpty && index == 0) Modifier.focusRequester(firstResultRequester) else Modifier)
-                .onFocusChanged { focusState ->
-                    if (focusState.isFocused) {
-                        onFocusedKey(cellKey)
-                    } else if (focusedKey() == cellKey) {
-                        onFocusedKey(null)
-                    }
-                },
+                .then(if (libraryEmpty && index == 0) Modifier.focusRequester(firstResultRequester) else Modifier),
         )
     }
 }
@@ -597,17 +587,3 @@ private fun SearchNoResults(query: String, searched: List<SearchedKind>) {
 }
 
 private const val SEARCHED_SEPARATOR = " │ "
-
-@Composable
-private fun SearchHint(text: String) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = PAGE_MARGIN),
-    ) {
-        BasicText(
-            text = text,
-            style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Grigio, fontSize = 16.sp),
-        )
-    }
-}

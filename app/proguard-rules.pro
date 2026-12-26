@@ -13,3 +13,8 @@
 # so keep the whole generated package verbatim. It's one file; the size
 # cost is negligible next to the .so it wraps.
 -keep class uniffi.jellybeam_core.** { *; }
+
+# docs/21 §2.1: diag `chain` tags name exception classes, so their names survive R8 (members still shrink).
+-keepnames class androidx.media3.** extends java.lang.Throwable
+-keepnames class okhttp3.** extends java.lang.Throwable
+-keepnames class tv.jellybeam.** extends java.lang.Throwable

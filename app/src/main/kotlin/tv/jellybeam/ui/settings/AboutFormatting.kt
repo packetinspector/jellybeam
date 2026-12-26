@@ -1,6 +1,5 @@
 package tv.jellybeam.ui.settings
 
-import java.net.URI
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneId
@@ -96,22 +95,6 @@ object AboutFormatting {
      */
     fun parseRfc3339Millis(value: String): Long? =
         runCatching { OffsetDateTime.parse(value).toInstant().toEpochMilli() }.getOrNull()
-
-    /** [uniffi.jellybeam_core.ServerInfoSnapshot.serverUrl]'s host, `:port` appended only when it's
-     * not the scheme's default -- `null` on an unparseable URL or one with no host.
-     */
-    fun hostOf(url: String): String? {
-        val uri = runCatching { URI(url) }.getOrNull() ?: return null
-        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
-        val port = uri.port
-        return if (port == -1 || isDefaultPort(uri.scheme, port)) host else "$host:$port"
-    }
-
-    private fun isDefaultPort(scheme: String?, port: Int): Boolean = when (scheme?.lowercase(Locale.US)) {
-        "http" -> port == 80
-        "https" -> port == 443
-        else -> false
-    }
 }
 
 /** One Library tile's formatted count with its full unit and, for long units, a short fallback. */

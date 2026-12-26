@@ -2,7 +2,6 @@ package tv.jellybeam.ui.discover
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,31 +12,25 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.R
+import tv.jellybeam.ui.common.liveMaxWidth
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.FocusRestorer
 import tv.jellybeam.ui.focus.asFocusTarget
@@ -70,10 +63,9 @@ private const val CONTENT_TYPE_POSTER = "poster"
 fun DiscoverSearchScreen(
     onOpenDetail: (mediaType: SeerrMediaType, tmdbId: Long) -> Unit,
     isTop: Boolean = true,
-    viewModel: DiscoverSearchViewModel = viewModel(factory = DiscoverSearchViewModelFactory(AppGraph.gateway)),
+    viewModel: DiscoverSearchViewModel = viewModel { DiscoverSearchViewModel(AppGraph.gateway) },
 ) {
     val state by viewModel.state.collectAsState()
-    var focusedIndex by remember { mutableStateOf<Int?>(null) }
     val fieldFocusRequester = remember { FocusRequester() }
     val firstResultRequester = remember { FocusRequester() }
     val memory = rememberFocusMemory()
@@ -103,7 +95,7 @@ fun DiscoverSearchScreen(
             .fillMaxSize()
             .background(JellybeamTheme.Notte),
     ) {
-        val availableWidth = maxWidth - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
+        val availableWidth = liveMaxWidth() - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
         val cellWidth = (availableWidth / GRID_COLUMNS).coerceIn(CELL_WIDTH_MIN, CELL_WIDTH_MAX)
 
         Column(modifier = Modifier.fillMaxSize()) {
@@ -120,9 +112,9 @@ fun DiscoverSearchScreen(
             )
 
             when {
-                state.query.isBlank() -> DiscoverSearchHint(stringResource(R.string.discover_search_empty_hint))
-                state.unavailable -> DiscoverSearchHint(stringResource(R.string.discover_search_unavailable))
-                !state.isSearching && state.results.isEmpty() -> DiscoverSearchHint(stringResource(R.string.discover_search_no_results))
+                state.query.isBlank() -> DiscoverMessage(stringResource(R.string.discover_search_empty_hint))
+                state.unavailable -> DiscoverMessage(stringResource(R.string.discover_search_unavailable))
+                !state.isSearching && state.results.isEmpty() -> DiscoverMessage(stringResource(R.string.discover_search_no_results))
                 else -> LazyVerticalGrid(
                     state = gridState,
                     columns = GridCells.Fixed(GRID_COLUMNS),
@@ -136,26 +128,13 @@ fun DiscoverSearchScreen(
                         key = { _, card -> seerrCardKey(card.mediaType, card.tmdbId) },
                         contentType = { _, _ -> CONTENT_TYPE_POSTER },
                     ) { index, card ->
-                        val isFocused by remember(index) { derivedStateOf { focusedIndex == index } }
-
                         SeerrPosterCard(
-                            posterUrl = card.posterUrl,
-                            title = card.title,
-                            year = card.year,
-                            availability = card.availability,
-                            isFocused = isFocused,
+                            card = card,
                             onClick = { onOpenDetail(card.mediaType, card.tmdbId) },
                             width = cellWidth,
                             modifier = Modifier
                                 .focusKey(memory, "result:${seerrCardKey(card.mediaType, card.tmdbId)}")
-                                .then(if (index == 0) Modifier.focusRequester(firstResultRequester) else Modifier)
-                                .onFocusChanged { focusState ->
-                                    if (focusState.isFocused) {
-                                        focusedIndex = index
-                                    } else if (focusedIndex == index) {
-                                        focusedIndex = null
-                                    }
-                                },
+                                .then(if (index == 0) Modifier.focusRequester(firstResultRequester) else Modifier),
                         )
                     }
                 }
@@ -190,11 +169,4 @@ private fun DiscoverSearchField(
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() }),
     )
-}
-
-@Composable
-private fun DiscoverSearchHint(text: String) {
-    Box(modifier = Modifier.fillMaxSize().padding(horizontal = PAGE_MARGIN)) {
-        BasicText(text = text, style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Grigio, fontSize = 16.sp))
-    }
 }

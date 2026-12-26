@@ -15,15 +15,11 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +30,7 @@ import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.R
 import tv.jellybeam.ui.common.ActiveWhileTop
+import tv.jellybeam.ui.common.liveMaxWidth
 import tv.jellybeam.ui.focus.FocusRestorer
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
@@ -64,12 +61,11 @@ private fun SeerrRequestStatus.label(): String = when (this) {
 fun DiscoverRequestsScreen(
     onOpenDetail: (mediaType: SeerrMediaType, tmdbId: Long) -> Unit,
     isTop: Boolean = true,
-    viewModel: DiscoverRequestsViewModel = viewModel(factory = DiscoverRequestsViewModelFactory(AppGraph.gateway, AppGraph.strings)),
+    viewModel: DiscoverRequestsViewModel = viewModel { DiscoverRequestsViewModel(AppGraph.gateway, AppGraph.strings) },
 ) {
     val state by viewModel.state.collectAsState()
     // docs/14: a Seerr change made while this screen was off the top shows on return.
     ActiveWhileTop(isTop, viewModel::setActive)
-    var focusedIndex by remember { mutableStateOf<Int?>(null) }
     val gridState = remember { LazyGridState() }
     val initialFocusRequester = remember { FocusRequester() }
 
@@ -99,7 +95,7 @@ fun DiscoverRequestsScreen(
     )
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(JellybeamTheme.Notte)) {
-        val availableWidth = maxWidth - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
+        val availableWidth = liveMaxWidth() - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
         val cellWidth = (availableWidth / GRID_COLUMNS).coerceIn(CELL_WIDTH_MIN, CELL_WIDTH_MAX)
 
         Column(modifier = Modifier.fillMaxSize()) {
@@ -129,27 +125,13 @@ fun DiscoverRequestsScreen(
                         key = { _, request -> request.requestId },
                         contentType = { _, _ -> CONTENT_TYPE_REQUEST },
                     ) { index, request ->
-                        val isFocused by remember(index) { derivedStateOf { focusedIndex == index } }
-                        var cellModifier = Modifier
-                            .focusKey(memory, "request:${request.requestId}")
-                            .onFocusChanged { focusState ->
-                                if (focusState.isFocused) {
-                                    focusedIndex = index
-                                } else if (focusedIndex == index) {
-                                    focusedIndex = null
-                                }
-                            }
-                        if (index == 0) cellModifier = cellModifier.focusRequester(initialFocusRequester)
-
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             SeerrPosterCard(
-                                posterUrl = request.card.posterUrl,
-                                title = request.card.title,
-                                year = request.card.year,
-                                availability = request.card.availability,
-                                isFocused = isFocused,
+                                card = request.card,
                                 onClick = { onOpenDetail(request.card.mediaType, request.card.tmdbId) },
-                                modifier = cellModifier,
+                                modifier = Modifier
+                                    .focusKey(memory, "request:${request.requestId}")
+                                    .then(if (index == 0) Modifier.focusRequester(initialFocusRequester) else Modifier),
                                 width = cellWidth,
                             )
                             BasicText(

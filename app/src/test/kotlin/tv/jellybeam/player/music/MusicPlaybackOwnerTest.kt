@@ -552,4 +552,54 @@ class MusicPlaybackOwnerTest {
 
         fun song(id: String) = testCard(id = id, itemType = "Audio", name = "Song $id")
     }
+
+    /** docs/29 §8.4: one failed plan fetch must not stay the answer for the rest of the session. */
+    @Test
+    fun `a plan that failed is asked for again by the next prefetch`() = runTest {
+        val owner = owner()
+        val works = gateway.audioPlan
+        gateway.audioPlan = { throw IOException("synthetic") }
+        owner.prefetch(E1, listOf("x"))
+        gateway.audioPlan = works
+        owner.prefetch(E1, listOf("x"))
+        assertEquals(listOf(listOf("x"), listOf("x")), gateway.prepareAudioQueueCalls)
+        assertEquals("x", owner.plan(E1, "x").itemId)
+    }
+
+    /** docs/29 §2: every played track is reported, also one whose first plan failed with the network. */
+    @Test
+    fun `a track whose plan failed is reported once it is retried`() = runTest {
+        val works = gateway.audioPlan
+        gateway.audioPlan = { throw IOException("synthetic") }
+        val owner = owner()
+        owner.playing()
+        owner.send(MusicEvent.NetworkLost(1))
+        assertEquals(emptyList<String>(), gateway.reportLog)
+        gateway.audioPlan = works
+        owner.prefetch(E1, listOf("a"))
+        owner.send(MusicEvent.UserPlay)
+        assertEquals(listOf("start a"), gateway.reportLog)
+    }
+
+    /** docs/18 §2: the open report heard the pause, so it hears the resume too. */
+    @Test
+    fun `a reported track retried after a lost connection reports its resume`() = runTest {
+        val owner = owner()
+        val g = owner.playing()
+        owner.publish(g, now())
+        owner.send(MusicEvent.NetworkLost(1))
+        owner.publish(g, now().copy(isPlaying = false, paused = true))
+        owner.send(MusicEvent.UserPlay)
+        owner.publish(g, now())
+        assertEquals(listOf("start a", "paused ps-a true", "paused ps-a false"), gateway.reportLog)
+    }
+
+    @Test
+    fun `a reported track retried after a lost connection is not reported again`() = runTest {
+        val owner = owner()
+        owner.playing()
+        owner.send(MusicEvent.NetworkLost(1))
+        owner.send(MusicEvent.UserPlay)
+        assertEquals(listOf("start a"), gateway.reportLog)
+    }
 }

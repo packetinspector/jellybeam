@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.settings
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.AppGraph
 import tv.jellybeam.data.CoreGateway
@@ -13,8 +12,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -197,19 +194,10 @@ fun defaultSettings(): Settings = Settings(
     quickview = QuickViewSettings(shuffleSources = emptyList()),
 )
 
-/** Which entry of [options] is [current], or `-1` if none is (e.g. a stale `startupScreenViewId`
- * for a removed library) -- the one rule every chip row's "which chip is filled" question uses.
- */
-fun <T> selectedChipIndex(options: List<T>, current: T): Int = options.indexOf(current)
-
 /** Flips [viewId]'s membership in [hiddenLibraryIds]: shown means absent from this list, so
  * toggling a shown library adds it and a hidden one removes it. */
 fun toggleHiddenLibrary(hiddenLibraryIds: List<String>, viewId: String): List<String> =
     if (viewId in hiddenLibraryIds) hiddenLibraryIds - viewId else hiddenLibraryIds + viewId
-
-/** The Startup screen row's chip ladder: `null` (Home) first, then one entry per [views] id, in
- * server order. */
-fun startupScreenOptionIds(views: List<ViewSnapshot>): List<String?> = listOf(null) + views.map { it.id }
 
 data class SettingsUiState(
     val isLoading: Boolean = true,
@@ -281,7 +269,7 @@ internal fun drainDiagnosticsWrites(queue: java.util.Queue<() -> Unit>) {
 
 /**
  * Backs the Settings screen (docs/09-settings-plan.md slice 2): mirrors the [SettingsStore] record
- * plus [CoreGateway.views] loaded once on entry, and writes every row change through
+ * plus [CoreGateway.viewsState], and writes every row change through
  * [SettingsStore.update] via the shared [updateSettings] primitive.
  */
 class SettingsViewModel(
@@ -309,6 +297,8 @@ class SettingsViewModel(
     init {
         viewModelScope.launch { settingsStore.settings.filterNotNull().collect { settings -> _state.update { it.copy(settings = settings) } } }
         viewModelScope.launch { refresh() }
+        // The screen is retained, so a library added or renamed later reaches it here.
+        viewModelScope.launch { gateway.viewsState.collect { views -> _state.update { it.copy(views = views) } } }
         refreshCrashPending()
         viewModelScope.launch { diagStatus.collect { status -> _state.update { it.copy(diagStatus = status) } } }
     }
@@ -332,15 +322,10 @@ class SettingsViewModel(
     }
 
     private suspend fun refresh() {
-        val views = coroutineScope {
-            val settingsJob = async { settingsStore.load() }
-            val viewsJob = async { gateway.views() }
-            settingsJob.await()
-            viewsJob.await()
-        }
+        settingsStore.load()
         // The store collector is the one writer of `settings`; loading ends once it has caught up.
         _state.first { it.settings == settingsStore.settings.value }
-        _state.update { it.copy(isLoading = false, views = views) }
+        _state.update { it.copy(isLoading = false) }
     }
 
     fun setAutomaticUpdateChecks(value: Boolean) {
@@ -535,13 +520,5 @@ class SettingsViewModel(
     /** "Clear log" action row: ring, flushed file, and any crash capture, all at once. */
     fun clearDiagnostics() {
         refreshCrashPending(diagnostics::clearDiagnostics)
-    }
-}
-
-class SettingsViewModelFactory(private val gateway: CoreGateway) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(SettingsViewModel::class.java))
-        return SettingsViewModel(gateway, AppGraph.settingsStore) as T
     }
 }

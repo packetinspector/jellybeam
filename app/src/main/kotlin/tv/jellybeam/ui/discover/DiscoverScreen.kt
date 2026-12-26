@@ -25,7 +25,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
@@ -102,7 +101,7 @@ fun DiscoverScreen(
     onOpenSearch: () -> Unit,
     onOpenMyRequests: () -> Unit,
     isTop: Boolean = true,
-    viewModel: DiscoverViewModel = viewModel(factory = DiscoverViewModelFactory(AppGraph.gateway, AppGraph.strings)),
+    viewModel: DiscoverViewModel = viewModel { DiscoverViewModel(AppGraph.gateway, AppGraph.strings) },
 ) {
     val state by viewModel.state.collectAsState()
     // docs/14: a Seerr change made while this screen was off the top shows on return.
@@ -270,7 +269,6 @@ private fun DiscoverShelf(
     onOpenDetail: (SeerrMediaType, Long) -> Unit,
     memory: FocusMemory,
 ) {
-    var focusedIndex by remember(row.id) { mutableStateOf<Int?>(null) }
     val shelfEntry = remember(row.id) { ShelfEntry() }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -297,25 +295,13 @@ private fun DiscoverShelf(
                     contentType = { _, _ -> "poster" },
                 ) { index, card ->
                     val focusKey = remember(row.id, card.mediaType, card.tmdbId) { discoverCardFocusKey(row.id, card) }
-                    val isFocused by remember(index) { derivedStateOf { focusedIndex == index } }
                     SeerrPosterCard(
-                        posterUrl = card.posterUrl,
-                        title = card.title,
-                        year = card.year,
-                        availability = card.availability,
-                        isFocused = isFocused,
+                        card = card,
                         onClick = { onOpenDetail(card.mediaType, card.tmdbId) },
                         width = POSTER_CELL_WIDTH,
                         modifier = Modifier
                             .focusKey(memory, focusKey)
-                            .focusRequester(shelfEntry.requester(index))
-                            .onFocusChanged { focusState ->
-                                if (focusState.isFocused) {
-                                    focusedIndex = index
-                                } else if (focusedIndex == index) {
-                                    focusedIndex = null
-                                }
-                            },
+                            .focusRequester(shelfEntry.requester(index)),
                     )
                 }
             }

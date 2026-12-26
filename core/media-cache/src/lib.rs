@@ -683,20 +683,9 @@ impl Mirror {
     }
 
     /// If `parent_id` names a `BoxSet`, resolves through `collection_members` (server
-    /// curation order) instead of plain `parent_id` equality; see `query::children`.
-    pub fn children(&self, parent_id: &str, sort: Sort, offset: u32, limit: u32) -> Vec<CardRow> {
-        query::children(
-            &self.inner.read_pool.acquire(),
-            parent_id,
-            sort,
-            offset,
-            limit,
-        )
-    }
-
-    /// [`Mirror::children`] with query failure surfaced as `None` (logged here) instead of
-    /// coerced to an empty list, so the library refresh path keeps the last good grid rather
-    /// than blanking it; `Some(vec![])` still means a genuinely empty parent.
+    /// curation order) instead of plain `parent_id` equality. A query failure is `None` (logged
+    /// here), so the library refresh path keeps the last good grid rather than blanking it;
+    /// `Some(vec![])` means a genuinely empty parent.
     pub fn children_checked(
         &self,
         parent_id: &str,
@@ -1100,14 +1089,6 @@ pub enum Sort {
     /// Season -> Episodes. Backed by `idx_items_parent_order` so `children()` stays
     /// index-served.
     IndexNumber,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ImageKind {
-    Primary,
-    Backdrop,
-    Thumb,
-    Trickplay,
 }
 
 // ---- Library sort/filter (docs/16-library-sort-filter.md §2.1) ----------

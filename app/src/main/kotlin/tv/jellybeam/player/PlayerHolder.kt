@@ -104,11 +104,12 @@ interface PlaybackPlayer {
         audioDecoderPreferences: AudioDecoderPreferences = AudioDecoderPreferences(),
         fullAssStyling: Boolean = false,
         start: LoadStart = LoadStart.Resume,
+        playWhenReady: Boolean = true,
     )
 
     /** docs/28 §5: seeks exactly to [targetMs] through the skip serializer; [onLanded] hears the landing (ticks, ms since
      * issue) at most once, at the last landing of any newer seeks without a report; never once a newer report or a stop replaces it. */
-    fun seekGroup(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?)
+    fun seekTo(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)? = null)
 
     /** Sets `playWhenReady = true`; a no-op if already playing. */
     fun play()
@@ -150,8 +151,7 @@ interface PlaybackPlayer {
 
     /**
      * How far into the item Media3 has actually buffered, in Jellyfin ticks -- an absolute position
-     * (like [currentPositionTicks]), matching `ExoPlayer.getBufferedPosition`'s contract. Feeds the
-     * OSD progress bar's buffered fill.
+     * (like [currentPositionTicks]), matching `ExoPlayer.getBufferedPosition`'s contract.
      */
     fun bufferedPositionTicks(): Long
 
@@ -777,6 +777,7 @@ class PlayerHolder(
         audioDecoderPreferences: AudioDecoderPreferences,
         fullAssStyling: Boolean,
         start: LoadStart,
+        playWhenReady: Boolean,
     ) {
         val transcode = plan.playMethod == PlayMethodFfi.TRANSCODE
         loadErrorHandlingPolicy.resetForNewPlayback(transcode)
@@ -842,7 +843,7 @@ class PlayerHolder(
         }
         PerfLog.markPlayback("exo.prepare")
         player.prepare()
-        player.playWhenReady = opening.playWhenReady
+        player.playWhenReady = playWhenReady && opening.playWhenReady
     }
 
     /** docs/10: one summary line per item, logged once at first frame. */
@@ -1263,8 +1264,8 @@ class PlayerHolder(
         }
     }
 
-    /** docs/28 §5: a group seek lands exactly; nothing in the app sets SeekParameters. */
-    override fun seekGroup(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
+    /** docs/28 §5: lands exactly; nothing in the app sets SeekParameters. */
+    override fun seekTo(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
         val report = onLanded?.let { { ms: Long, latencyMs: Long -> it(PlaybackTicks.msToTicks(ms), latencyMs) } }
         val decision = seeks.request(targetMs.coerceAtLeast(0L), SystemClock.uptimeMillis(), report)
         if (decision is SeekSerializer.Decision.Issue) issue(decision.targetMs)

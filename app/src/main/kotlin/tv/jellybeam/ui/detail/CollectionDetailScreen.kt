@@ -62,17 +62,18 @@ import tv.jellybeam.ui.cards.PreloadOnDwell
 import tv.jellybeam.ui.cards.WatchIndicator
 import tv.jellybeam.ui.cards.focusRing
 import tv.jellybeam.ui.cards.rememberShelfBringIntoViewSpec
+import tv.jellybeam.ui.common.liveMaxHeight
 import tv.jellybeam.ui.focus.LocalFocusGate
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.FocusRestorer
 import tv.jellybeam.ui.focus.FocusTarget
-import tv.jellybeam.ui.focus.RefreshRestoreOwner
 import tv.jellybeam.ui.focus.rememberRefreshRestoreOwner
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.LocalFocusSeat
 import tv.jellybeam.ui.focus.restoreNow
 import tv.jellybeam.ui.focus.restoreOnRefresh
+import tv.jellybeam.ui.focus.scrollToKey
 import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
 import tv.jellybeam.ui.theme.BackdropScrim
 import tv.jellybeam.ui.theme.DETAIL_HORIZONTAL_SCRIM_STOPS
@@ -124,7 +125,8 @@ internal fun CollectionDetailScreen(
     FocusRestorer(
         memory = memory,
         isTop = isTop,
-        ready = membersSettled,
+        // docs/15 §4.1: the open action panel seeds itself; its close lands on what opened it.
+        ready = membersSettled && !panelOpen,
         fallback = collectionFallback,
         tag = "detail-collection",
     )
@@ -132,19 +134,7 @@ internal fun CollectionDetailScreen(
     // docs/15 §5: the member row is this screen's only lazy list.
     val listState = remember(card.id) { LazyListState() }
     SideEffect {
-        memory.scrollTo = { key ->
-            val index = if (key.startsWith(MEMBER_KEY_PREFIX)) {
-                members.indexOfFirst { it.id == key.removePrefix(MEMBER_KEY_PREFIX) }
-            } else {
-                -1
-            }
-            if (index >= 0) {
-                listState.scrollToItem(index)
-                true
-            } else {
-                false
-            }
-        }
+        memory.scrollTo = { key -> listState.scrollToKey(key, MEMBER_KEY_PREFIX, members) { it.id } }
     }
 
     // Same REFRESH-STEALS-FOCUS guard as [MovieDetailScreen] (docs/15 §3): a member reload can drop
@@ -200,12 +190,11 @@ internal fun CollectionDetailScreen(
                 markDetailFocusOnce(focusMarked, it)
             },
     ) {
-        val viewportHeight = maxHeight
+        val viewportHeight = liveMaxHeight()
         // Full-bleed backdrop and scrim, never inset by the panel's reflow.
         DetailBackdropImage(card = card, artSource = CollectionFormatting.backdropSource(card, members), height = viewportHeight)
         BackdropScrim(
             modifier = Modifier.fillMaxSize(),
-            textColumnSide = Alignment.Start,
             horizontalStops = DETAIL_HORIZONTAL_SCRIM_STOPS,
             verticalStops = DETAIL_VERTICAL_SCRIM_STOPS,
         )

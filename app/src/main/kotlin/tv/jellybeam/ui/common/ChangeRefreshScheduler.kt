@@ -40,7 +40,8 @@ class ChangeRefreshScheduler<T>(
 
     init {
         // Unlimited buffer: a suspending [affects] must not make this subscriber lag a DROP_OLDEST bus.
-        scope.launch { events.buffer(Channel.UNLIMITED).filter { affects(it) }.collect { dirty.value = true } }
+        // Already dirty, the owed refresh covers this event too, so [affects] (an FFI read on a Series page) is not asked.
+        scope.launch { events.buffer(Channel.UNLIMITED).filter { dirty.value || affects(it) }.collect { dirty.value = true } }
         scope.launch { loop() }
     }
 

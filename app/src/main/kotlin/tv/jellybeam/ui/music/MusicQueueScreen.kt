@@ -11,20 +11,13 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,22 +34,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -72,11 +59,9 @@ import tv.jellybeam.player.music.MusicPlaybackOwner
 import tv.jellybeam.player.music.RepeatMode
 import tv.jellybeam.player.music.TransportOp
 import tv.jellybeam.player.music.queueReorder
-import tv.jellybeam.ui.cards.focusRing
 import tv.jellybeam.ui.common.ActiveWhileTop
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.FocusRestorer
-import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.rememberFocusMemory
 
@@ -112,7 +97,7 @@ private fun QueueFor(
     isTop: Boolean,
     nav: MusicNav,
     onExit: () -> Unit,
-    viewModel: MusicQueueViewModel = viewModel(factory = MusicQueueViewModel.Factory(AppGraph.gateway, owner)),
+    viewModel: MusicQueueViewModel = viewModel { MusicQueueViewModel(AppGraph.gateway, owner) },
     menuModel: MusicMenuViewModel = rememberMusicMenu(),
 ) {
     ActiveWhileTop(isTop, viewModel::setActive)
@@ -270,15 +255,7 @@ private fun QueueList(
     val latestMove by rememberUpdatedState(onPickedMove)
     val latestDrop by rememberUpdatedState(onDrop)
     val pickedIndex = picked?.let { p -> model.rows.indexOfFirst { it is QueueRow.Track && it.position == p.at } }
-    // A picked-up row moves under focus, so the list follows it.
-    LaunchedEffect(pickedIndex) {
-        val index = pickedIndex ?: return@LaunchedEffect
-        if (index < 0) return@LaunchedEffect
-        val visible = listState.layoutInfo.visibleItemsInfo
-        if (visible.none { it.index == index } || visible.first().index == index || visible.last().index == index) {
-            listState.animateScrollToItem((index - 2).coerceAtLeast(0))
-        }
-    }
+    FollowHeldRow(listState, pickedIndex)
     // Android TV title-safe: a focused row scrolls in with its ring and the 27 dp bottom strip clear (docs/15 §0.3).
     val clearPx = with(LocalDensity.current) { (RING_CLEAR_TOP + TV_SAFE_BOTTOM).toPx() }
     val ringSpec = remember(clearPx) { ringClearBringIntoViewSpec(clearPx) }

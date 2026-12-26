@@ -11,6 +11,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -22,9 +23,13 @@ import tv.jellybeam.MainActivity
 import tv.jellybeam.i18n.rememberUiStrings
 import tv.jellybeam.player.music.MusicPlaybackOwner
 
-/** docs/29 §6: how many open dialogs, menus and panels hold ambient off; written only by [BlocksAmbient]. */
+/** docs/29 §6: what ambient and the screens under it tell each other. */
 internal class AmbientBlocks {
+    /** How many open dialogs, menus and panels hold ambient off; written only by [BlocksAmbient]. */
     var open by mutableIntStateOf(0)
+
+    /** Ambient covers every screen and the bar; written only by [AmbientHost]. */
+    var covering by mutableStateOf(false)
 }
 
 /** docs/29 §6: the root's [AmbientBlocks]; the default only serves a composable shown outside the root. */
@@ -65,6 +70,12 @@ internal fun AmbientHost(owner: MusicPlaybackOwner) {
         onDispose { activity.ambientKeys = null }
     }
     val ambient by controller.state.collectAsState()
+    val blocks = LocalAmbientBlock.current
+    val covering = ambient !is Ambient.Off
+    DisposableEffect(blocks, covering) {
+        blocks.covering = covering
+        onDispose { blocks.covering = false }
+    }
     when (val a = ambient) {
         is Ambient.Drawing -> AmbientDrawing(owner, a)
         Ambient.Released -> AmbientReleased()

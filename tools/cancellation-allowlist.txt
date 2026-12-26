@@ -36,9 +36,8 @@ app/src/main/kotlin/tv/jellybeam/ui/detail/DetailFormatting.kt | val added = dat
 app/src/main/kotlin/tv/jellybeam/ui/detail/PersonFormatting.kt | rfc3339?.take(10)?.let { runCatching { LocalDate.parse(it).format(mediumDateFormatter(locale)) }.getOrNull() }
 # date parse, pure
 app/src/main/kotlin/tv/jellybeam/ui/library/RecordingFormatting.kt | premiereDate?.let { runCatching { OffsetDateTime.parse(it) }.getOrNull() }
-# date and URI parse, pure
+# date parse, pure
 app/src/main/kotlin/tv/jellybeam/ui/settings/AboutFormatting.kt | runCatching { OffsetDateTime.parse(value).toInstant().toEpochMilli() }.getOrNull()
-app/src/main/kotlin/tv/jellybeam/ui/settings/AboutFormatting.kt | val uri = runCatching { URI(url) }.getOrNull() ?: return null
 # PackageManager read in a composable
 app/src/main/kotlin/tv/jellybeam/ui/settings/AboutSection.kt | runCatching { context.packageManager.getPackageInfo(context.packageName, 0) }.getOrNull()
 # synchronous diagnostics writes; a throwing write is logged so the rest still run

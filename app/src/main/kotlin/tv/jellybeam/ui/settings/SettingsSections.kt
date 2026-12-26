@@ -24,7 +24,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -820,7 +819,7 @@ internal fun TroubleshootingSectionContent(state: SettingsUiState, viewModel: Se
  */
 @Composable
 internal fun DiscoverSectionContent(
-    viewModel: DiscoverSettingsViewModel = viewModel(factory = DiscoverSettingsViewModelFactory(AppGraph.gateway, AppGraph.strings)),
+    viewModel: DiscoverSettingsViewModel = viewModel { DiscoverSettingsViewModel(AppGraph.gateway, AppGraph.strings) },
 ) {
     val state by viewModel.state.collectAsState()
     if (state.isLoading) return

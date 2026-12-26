@@ -360,6 +360,27 @@ class SyncPlayExecutorTest {
             .forEach { assertEquals(Step(gone), gone.on(it)) }
     }
 
+    /** docs/28 §3.4: the lobby screen going away ends a group still in it, never one that is playing or starting. */
+    @Test
+    fun `a closed lobby leaves only the group waiting in it`() {
+        val port = RecPort()
+        assertEquals(Step(GroupExec(), listOf(input(SyncPlayInput.Leave))), GroupExec().on(GroupEvent.LobbyClosed))
+        listOf(GroupExec(stage = Stage.Launching(load(1uL))), loading(port), attached(port))
+            .forEach { assertEquals(Step(it.copy(lobbyGone = true)), it.on(GroupEvent.LobbyClosed)) }
+    }
+
+    /** docs/28 §3.4: the queue's end returns to the lobby, so with that lobby gone the group is left instead. */
+    @Test
+    fun `a title ending with its lobby gone leaves the group, unless a lobby came back`() {
+        val port = RecPort()
+        val closed = attached(port).on(GroupEvent.LobbyClosed).state
+        val end = GroupEvent.Dir(3uL, SyncPlayDirective.ReturnToLobby)
+        val close = GroupEffect.Port(port, PortCall.CloseToLobby)
+
+        assertEquals(listOf(close, input(SyncPlayInput.Leave)), closed.on(end).effects)
+        assertEquals(listOf(close), closed.on(GroupEvent.LobbyOpened).state.on(end).effects)
+    }
+
     @Test
     fun `an unpause already due drops an armed pause so its late timer is inert`() {
         val port = RecPort()
@@ -553,6 +574,8 @@ class SyncPlayExecutorTest {
             "due" to { s, _ -> GroupEvent.Due(timedSeq(s.stage) ?: s.lastSeq) },
             "dueOther" to { s, _ -> GroupEvent.Due((timedSeq(s.stage) ?: s.lastSeq) + 100uL) },
             "leave" to { _, _ -> GroupEvent.UserLeave },
+            "lobbyClosed" to { _, _ -> GroupEvent.LobbyClosed },
+            "lobbyOpened" to { _, _ -> GroupEvent.LobbyOpened },
         )
     }
 

@@ -70,9 +70,7 @@ import tv.jellybeam.ui.common.JellybeamTextField
 fun SignInScreen(
     onSignedIn: () -> Unit,
     reauthorizationTarget: ReauthorizationTarget? = null,
-    viewModel: SignInViewModel = viewModel(
-        factory = SignInViewModelFactory(AppGraph.gateway, AppGraph.strings, reauthorizationTarget),
-    ),
+    viewModel: SignInViewModel = viewModel { SignInViewModel(AppGraph.gateway, AppGraph.strings, reauthorizationTarget) },
 ) {
     val state by viewModel.state.collectAsState()
     val accent = LocalAccent.current

@@ -17,7 +17,6 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,7 +25,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +35,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.R
+import tv.jellybeam.ui.common.liveMaxWidth
 import tv.jellybeam.ui.focus.FocusRestorer
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
@@ -84,18 +83,13 @@ fun DiscoverGridScreen(
     genreName: String?,
     onOpenDetail: (mediaType: SeerrMediaType, tmdbId: Long) -> Unit,
     isTop: Boolean = true,
-    viewModel: DiscoverGridViewModel = viewModel(
-        factory = DiscoverGridViewModelFactory(
-            gateway = AppGraph.gateway,
-            strings = AppGraph.strings,
-            kind = kind,
-            initialGenre = genreId?.let { SeerrGenre(id = it, name = genreName.orEmpty()) },
-        ),
-    ),
+    viewModel: DiscoverGridViewModel = viewModel {
+        val initialGenre = genreId?.let { SeerrGenre(id = it, name = genreName.orEmpty()) }
+        DiscoverGridViewModel(AppGraph.gateway, AppGraph.strings, kind, initialGenre)
+    },
 ) {
     val state by viewModel.state.collectAsState()
     var genrePickerOpen by remember { mutableStateOf(false) }
-    var focusedIndex by remember { mutableStateOf<Int?>(null) }
     val gridState = remember { LazyGridState() }
     val initialFocusRequester = remember { FocusRequester() }
 
@@ -141,7 +135,7 @@ fun DiscoverGridScreen(
     )
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(JellybeamTheme.Notte)) {
-        val availableWidth = maxWidth - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
+        val availableWidth = liveMaxWidth() - PAGE_MARGIN * 2 - CELL_GAP * (GRID_COLUMNS - 1)
         val cellWidth = (availableWidth / GRID_COLUMNS).coerceIn(CELL_WIDTH_MIN, CELL_WIDTH_MAX)
 
         Column(modifier = Modifier.fillMaxSize()) {
@@ -157,7 +151,7 @@ fun DiscoverGridScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DISCOVER_SORT_OPTIONS.forEach { option ->
+                        DiscoverSortOption.entries.forEach { option ->
                             SettingsChip(label = option.chipLabel(), selected = option == state.sort, onSelect = { viewModel.selectSort(option) })
                         }
                     }
@@ -206,26 +200,12 @@ fun DiscoverGridScreen(
                         contentType = { _, _ -> CONTENT_TYPE_POSTER },
                     ) { index, card ->
                         val cardKey = remember(card.mediaType, card.tmdbId) { seerrCardKey(card.mediaType, card.tmdbId) }
-                        val isFocused by remember(index) { derivedStateOf { focusedIndex == index } }
-                        var cellModifier = Modifier
-                            .focusKey(memory, "card:$cardKey")
-                            .onFocusChanged { focusState ->
-                                if (focusState.isFocused) {
-                                    focusedIndex = index
-                                } else if (focusedIndex == index) {
-                                    focusedIndex = null
-                                }
-                            }
-                        if (index == 0) cellModifier = cellModifier.focusRequester(initialFocusRequester)
-
                         SeerrPosterCard(
-                            posterUrl = card.posterUrl,
-                            title = card.title,
-                            year = card.year,
-                            availability = card.availability,
-                            isFocused = isFocused,
+                            card = card,
                             onClick = { onOpenDetail(card.mediaType, card.tmdbId) },
-                            modifier = cellModifier,
+                            modifier = Modifier
+                                .focusKey(memory, "card:$cardKey")
+                                .then(if (index == 0) Modifier.focusRequester(initialFocusRequester) else Modifier),
                             width = cellWidth,
                         )
                     }

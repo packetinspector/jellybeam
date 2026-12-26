@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
+import tv.jellybeam.ui.common.LocalLayerShown
 
 /** docs/29 §8's focus curve, `cubic-bezier(0.2,0,0,1)`. */
 internal val JellybeamEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
@@ -29,7 +30,7 @@ private const val PULSE_LOW_SCALE = 0.55f
  */
 @Composable
 internal fun CurrentDot(color: Color, modifier: Modifier = Modifier, pulsing: Boolean = false) {
-    val scaled = if (pulsing) {
+    val scaled = if (pulsing && LocalLayerShown.current && !LocalAmbientBlock.current.covering) {
         val pulse = rememberInfiniteTransition(label = "currentDot").animateFloat(
             initialValue = 1f,
             targetValue = PULSE_LOW_SCALE,

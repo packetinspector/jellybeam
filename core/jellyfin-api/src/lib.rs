@@ -41,6 +41,7 @@ pub mod fuzzing {
 use std::time::Duration;
 
 use models::*;
+use reqwest::Method;
 use util::{describe_error_chain, percent_encode};
 
 /// TCP connect timeout for the REST client -- bounds a hung connect to an
@@ -315,24 +316,6 @@ pub struct ServerSystemInfo {
     pub has_update_available: Option<bool>,
 }
 
-/// `GET /Items/Counts` response (docs/13 About > server info). Every field is per-library-type
-/// and `None` when the server omits it; no `deny_unknown_fields`.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ItemCounts {
-    pub movie_count: Option<i32>,
-    pub series_count: Option<i32>,
-    pub episode_count: Option<i32>,
-    pub box_set_count: Option<i32>,
-    pub album_count: Option<i32>,
-    pub song_count: Option<i32>,
-    pub artist_count: Option<i32>,
-    pub music_video_count: Option<i32>,
-    pub book_count: Option<i32>,
-    pub trailer_count: Option<i32>,
-    pub program_count: Option<i32>,
-}
-
 /// Escapes a value for an HTTP header's `quoted-string` (RFC 7230 §3.2.6): backslash-escapes `"`
 /// and `\`, strips bare CR/LF -- `identity.device` can carry a user-editable name that would
 /// otherwise close the value early or inject headers.
@@ -458,6 +441,34 @@ pub struct NextUpOptions {
     pub enable_rewatching: bool,
 }
 
+async fn send_request(request: reqwest::RequestBuilder) -> Result<reqwest::Response, ApiError> {
+    request
+        .send()
+        .await
+        .map_err(|e| ApiError::Transport(describe_error_chain(&e)))
+}
+
+/// A request before sign-in: the `MediaBrowser` header has no `Token=` clause.
+fn public_request(
+    http: &HttpClient,
+    method: Method,
+    base_url: &str,
+    path: &str,
+    identity: &ClientIdentity,
+) -> reqwest::RequestBuilder {
+    http.request(method, format!("{}{path}", base_url.trim_end_matches('/')))
+        .header("Authorization", auth_header(identity, None))
+}
+
+/// Sends a [`public_request`] for `path` and decodes the JSON answer.
+async fn public_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    path: &str,
+) -> Result<T, ApiError> {
+    let resp = check_public_status(send_request(request).await?).await?;
+    read_json_capped(resp, path).await
+}
+
 /// Status check for a request sent without a token (sign-in, public info); an authenticated
 /// request goes through [`JellyfinClient::check`], so its 401 names the token's owner.
 async fn check_public_status(resp: reqwest::Response) -> Result<reqwest::Response, ApiError> {
@@ -505,38 +516,36 @@ impl JellyfinClient {
         username: &str,
         password: &str,
     ) -> Result<(Self, AuthenticationResult), ApiError> {
-        let base_url = base_url.trim_end_matches('/').to_string();
-        let url = format!("{base_url}/Users/AuthenticateByName");
-
         let body = AuthenticateUserByName {
             username: Some(username.to_string()),
             pw: Some(password.to_string()),
         };
+        Self::sign_in(http, base_url, identity, "AuthenticateByName", &body).await
+    }
 
-        let resp = http
-            .post(&url)
-            .header("Authorization", auth_header(&identity, None))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = check_public_status(resp).await?;
-        let result: AuthenticationResult =
-            read_json_capped(resp, "/Users/AuthenticateByName").await?;
-
-        let token = result.access_token.clone().ok_or_else(|| {
-            ApiError::Decode("AuthenticateByName response missing AccessToken".to_string())
-        })?;
-
+    /// `POST /Users/{endpoint}`: exchanges `body`'s credentials for a token and a ready client.
+    async fn sign_in(
+        http: &HttpClient,
+        base_url: &str,
+        identity: ClientIdentity,
+        endpoint: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<(Self, AuthenticationResult), ApiError> {
+        let path = format!("/Users/{endpoint}");
+        let request = public_request(http, Method::POST, base_url, &path, &identity).json(body);
+        let result: AuthenticationResult = public_json(request, &path).await?;
+        let token = result
+            .access_token
+            .clone()
+            .ok_or_else(|| ApiError::Decode(format!("{endpoint} response missing AccessToken")))?;
         let user_id = result
             .user
             .as_ref()
             .and_then(|u| u.id)
             .map(|id| id.to_string());
-
         let client = Self {
             inner: std::sync::Arc::new(Inner {
-                base_url,
+                base_url: base_url.trim_end_matches('/').to_string(),
                 identity,
                 token,
                 http: http.clone(),
@@ -554,16 +563,9 @@ impl JellyfinClient {
         base_url: &str,
         identity: &ClientIdentity,
     ) -> Result<QuickConnectResult, ApiError> {
-        let base_url = base_url.trim_end_matches('/');
-        let url = format!("{base_url}/QuickConnect/Initiate");
-        let resp = http
-            .post(&url)
-            .header("Authorization", auth_header(identity, None))
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = check_public_status(resp).await?;
-        read_json_capped(resp, "/QuickConnect/Initiate").await
+        let path = "/QuickConnect/Initiate";
+        let request = public_request(http, Method::POST, base_url, path, identity);
+        public_json(request, path).await
     }
 
     /// `GET /QuickConnect/Connect?secret=...` -- one poll of a Quick Connect request's state;
@@ -577,17 +579,10 @@ impl JellyfinClient {
         identity: &ClientIdentity,
         secret: &str,
     ) -> Result<QuickConnectResult, ApiError> {
-        let base_url = base_url.trim_end_matches('/');
-        let url = format!("{base_url}/QuickConnect/Connect");
-        let resp = http
-            .get(&url)
-            .header("Authorization", auth_header(identity, None))
-            .query(&[("secret", secret)])
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = check_public_status(resp).await?;
-        read_json_capped(resp, "/QuickConnect/Connect").await
+        let path = "/QuickConnect/Connect";
+        let request = public_request(http, Method::GET, base_url, path, identity)
+            .query(&[("secret", secret)]);
+        public_json(request, path).await
     }
 
     /// `GET /System/Info/Public` -- unauthenticated server info (docs/13 Server compatibility
@@ -598,16 +593,9 @@ impl JellyfinClient {
         base_url: &str,
         identity: &ClientIdentity,
     ) -> Result<PublicServerInfo, ApiError> {
-        let base_url = base_url.trim_end_matches('/');
-        let url = format!("{base_url}/System/Info/Public");
-        let resp = http
-            .get(&url)
-            .header("Authorization", auth_header(identity, None))
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = check_public_status(resp).await?;
-        read_json_capped(resp, "/System/Info/Public").await
+        let path = "/System/Info/Public";
+        let request = public_request(http, Method::GET, base_url, path, identity);
+        public_json(request, path).await
     }
 
     /// `POST /Users/AuthenticateWithQuickConnect` -- completes the handshake once
@@ -619,9 +607,6 @@ impl JellyfinClient {
         identity: ClientIdentity,
         secret: &str,
     ) -> Result<(Self, AuthenticationResult), ApiError> {
-        let base_url = base_url.trim_end_matches('/').to_string();
-        let url = format!("{base_url}/Users/AuthenticateWithQuickConnect");
-
         let secret_value: QuickConnectDtoSecret = secret
             .to_string()
             .try_into()
@@ -630,38 +615,14 @@ impl JellyfinClient {
             secret: secret_value,
         };
 
-        let resp = http
-            .post(&url)
-            .header("Authorization", auth_header(&identity, None))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = check_public_status(resp).await?;
-        let result: AuthenticationResult =
-            read_json_capped(resp, "/Users/AuthenticateWithQuickConnect").await?;
-
-        let token = result.access_token.clone().ok_or_else(|| {
-            ApiError::Decode(
-                "AuthenticateWithQuickConnect response missing AccessToken".to_string(),
-            )
-        })?;
-        let user_id = result
-            .user
-            .as_ref()
-            .and_then(|u| u.id)
-            .map(|id| id.to_string());
-
-        let client = Self {
-            inner: std::sync::Arc::new(Inner {
-                base_url,
-                identity,
-                token,
-                http: http.clone(),
-                user_id,
-            }),
-        };
-        Ok((client, result))
+        Self::sign_in(
+            http,
+            base_url,
+            identity,
+            "AuthenticateWithQuickConnect",
+            &body,
+        )
+        .await
     }
 
     /// Resume a session from a stored token. Has no `AuthenticationResult` to read a user id from,
@@ -706,6 +667,17 @@ impl JellyfinClient {
         auth_header(&self.inner.identity, Some(&self.inner.token))
     }
 
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.inner
+            .http
+            .request(method, format!("{}{path}", self.inner.base_url))
+            .header("Authorization", self.auth_header())
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, ApiError> {
+        self.check(send_request(request).await?).await
+    }
+
     /// [`check_public_status`] for a request sent with this client's token.
     async fn check(&self, resp: reqwest::Response) -> Result<reqwest::Response, ApiError> {
         check_public_status(resp)
@@ -739,18 +711,45 @@ impl JellyfinClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, ApiError> {
-        let url = format!("{}{}", self.inner.base_url, path);
         let resp = self
-            .inner
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header())
-            .query(query)
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = self.check(resp).await?;
+            .send(self.request(Method::GET, path).query(query))
+            .await?;
         read_json_capped(resp, path).await
+    }
+
+    /// Like [`Self::get`], but a 404 means "none" (`Ok(None)`); `what` names the path in logs.
+    async fn get_optional<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        what: &str,
+    ) -> Result<Option<T>, ApiError> {
+        let resp = send_request(self.request(Method::GET, path).query(query)).await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        read_json_capped(self.check(resp).await?, what)
+            .await
+            .map(Some)
+    }
+
+    /// `POST path` with a JSON body, answered with no content.
+    async fn post_json(&self, path: &str, body: &impl serde::Serialize) -> Result<(), ApiError> {
+        self.send(self.request(Method::POST, path).json(body))
+            .await
+            .map(drop)
+    }
+
+    /// A body-less request answered with no content.
+    async fn send_no_content(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<(), ApiError> {
+        self.send(self.request(method, path).query(query))
+            .await
+            .map(drop)
     }
 
     pub async fn get_user_views(&self) -> Result<Vec<BaseItemDto>, ApiError> {
@@ -866,28 +865,6 @@ impl JellyfinClient {
         self.get("/Shows/NextUp", &query).await
     }
 
-    /// All real episodes in one series, in Jellyfin's aired episode order. Uses the dedicated Show
-    /// endpoint rather than a recursive `/Items` parent query, since episodes are children of
-    /// Seasons and server versions don't consistently expand that shape.
-    pub async fn get_episodes(
-        &self,
-        series_id: &str,
-        fields: &[String],
-        limit: u32,
-    ) -> Result<ItemsResult, ApiError> {
-        let path = format!("/Shows/{}/Episodes", percent_encode(series_id));
-        let mut query: Vec<(&str, String)> = vec![
-            ("isMissing", "false".to_string()),
-            ("sortBy", "AiredEpisodeOrder".to_string()),
-            ("limit", limit.to_string()),
-        ];
-        if !fields.is_empty() {
-            query.push(("fields", fields.join(",")));
-        }
-        self.push_user_id(&mut query);
-        self.get(&path, &query).await
-    }
-
     /// The current episode and its immediate siblings. `adjacentTo` returns only the at-most-three
     /// rows transport controls need, not a whole series; Jellyfin owns the cross-season ordering.
     pub async fn get_adjacent_episodes(
@@ -952,11 +929,7 @@ impl JellyfinClient {
         start_ticks: Option<i64>,
         options: PlaybackInfoOptions,
     ) -> Result<PlaybackInfoResponse, ApiError> {
-        let url = format!(
-            "{}/Items/{}/PlaybackInfo",
-            self.inner.base_url,
-            percent_encode(item_id)
-        );
+        let path = format!("/Items/{}/PlaybackInfo", percent_encode(item_id));
         let body = PlaybackInfoDto {
             start_time_ticks: start_ticks,
             device_profile: Some(profile.clone()),
@@ -971,17 +944,8 @@ impl JellyfinClient {
             audio_stream_index: options.audio_stream_index,
             ..Default::default()
         };
-        let resp = self
-            .inner
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = self.check(resp).await?;
-        read_json_capped(resp, "/Items/{itemId}/PlaybackInfo").await
+        let request = self.request(Method::POST, &path).json(&body);
+        read_json_capped(self.send(request).await?, "/Items/{itemId}/PlaybackInfo").await
     }
 
     /// Fetches skip-intro/credits markers: `GET /MediaSegments/{itemId}[?includeSegmentTypes=...]`.
@@ -994,31 +958,15 @@ impl JellyfinClient {
         item_id: &str,
         include_types: &[&str],
     ) -> Result<Vec<MediaSegmentDto>, ApiError> {
-        let url = format!(
-            "{}/MediaSegments/{}",
-            self.inner.base_url,
-            percent_encode(item_id)
-        );
+        let path = format!("/MediaSegments/{}", percent_encode(item_id));
         let mut query: Vec<(&str, String)> = Vec::new();
         if !include_types.is_empty() {
             query.push(("includeSegmentTypes", include_types.join(",")));
         }
-        let resp = self
-            .inner
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header())
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
-        }
-        let resp = self.check(resp).await?;
-        let result: MediaSegmentDtoQueryResult =
-            read_json_capped(resp, "/MediaSegments/{itemId}").await?;
-        Ok(result.items)
+        let result: Option<MediaSegmentDtoQueryResult> = self
+            .get_optional(&path, &query, "/MediaSegments/{itemId}")
+            .await?;
+        Ok(result.map(|r| r.items).unwrap_or_default())
     }
 
     pub async fn report_playback(&self, report: PlaybackReport) -> Result<(), ApiError> {
@@ -1027,23 +975,12 @@ impl JellyfinClient {
             PlaybackReportKind::Progress => "/Sessions/Playing/Progress",
             PlaybackReportKind::Stopped => "/Sessions/Playing/Stopped",
         };
-        let url = format!("{}{}", self.inner.base_url, path);
-        let request = self
-            .inner
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header());
-
-        let resp = match report.kind {
-            PlaybackReportKind::Stopped => request.json(&stop_body(&report)).send().await,
+        match report.kind {
+            PlaybackReportKind::Stopped => self.post_json(path, &stop_body(&report)).await,
             PlaybackReportKind::Start | PlaybackReportKind::Progress => {
-                request.json(&start_progress_body(&report)).send().await
+                self.post_json(path, &start_progress_body(&report)).await
             }
         }
-        .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-
-        self.check(resp).await?;
-        Ok(())
     }
 
     /// `POST /Sessions/Capabilities/Full` -- docs/31 §3: replaces the capabilities of the session
@@ -1053,18 +990,8 @@ impl JellyfinClient {
         &self,
         capabilities: &ClientCapabilitiesDto,
     ) -> Result<(), ApiError> {
-        let url = format!("{}/Sessions/Capabilities/Full", self.inner.base_url);
-        let resp = self
-            .inner
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .json(capabilities)
-            .send()
+        self.post_json("/Sessions/Capabilities/Full", capabilities)
             .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        self.check(resp).await?;
-        Ok(())
     }
 
     /// Shared shape for the `/UserPlayedItems/{id}` and `/UserFavoriteItems/{id}` pairs: POST or
@@ -1072,28 +999,14 @@ impl JellyfinClient {
     /// back.
     async fn mutate_user_item_data(
         &self,
-        method: reqwest::Method,
+        method: Method,
         path_prefix: &str,
         item_id: &str,
     ) -> Result<UserItemDataDto, ApiError> {
-        let url = format!(
-            "{}{}/{}",
-            self.inner.base_url,
-            path_prefix,
-            percent_encode(item_id)
-        );
+        let path = format!("{path_prefix}/{}", percent_encode(item_id));
         let mut query: Vec<(&str, String)> = Vec::new();
         self.push_user_id(&mut query);
-        let resp = self
-            .inner
-            .http
-            .request(method, &url)
-            .header("Authorization", self.auth_header())
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = self.check(resp).await?;
+        let resp = self.send(self.request(method, &path).query(&query)).await?;
         read_json_capped(resp, path_prefix).await
     }
 
@@ -1101,14 +1014,14 @@ impl JellyfinClient {
     /// `UserItemDataDto` so the caller can apply it to the mirror directly, without waiting on a WS
     /// `UserDataChanged` round trip.
     pub async fn mark_played(&self, item_id: &str) -> Result<UserItemDataDto, ApiError> {
-        self.mutate_user_item_data(reqwest::Method::POST, "/UserPlayedItems", item_id)
+        self.mutate_user_item_data(Method::POST, "/UserPlayedItems", item_id)
             .await
     }
 
     /// `DELETE /UserPlayedItems/{itemId}` -- docs/19-detail-action-menu.md
     /// §2.1.
     pub async fn mark_unplayed(&self, item_id: &str) -> Result<UserItemDataDto, ApiError> {
-        self.mutate_user_item_data(reqwest::Method::DELETE, "/UserPlayedItems", item_id)
+        self.mutate_user_item_data(Method::DELETE, "/UserPlayedItems", item_id)
             .await
     }
 
@@ -1121,9 +1034,9 @@ impl JellyfinClient {
         favorite: bool,
     ) -> Result<UserItemDataDto, ApiError> {
         let method = if favorite {
-            reqwest::Method::POST
+            Method::POST
         } else {
-            reqwest::Method::DELETE
+            Method::DELETE
         };
         self.mutate_user_item_data(method, "/UserFavoriteItems", item_id)
             .await
@@ -1152,49 +1065,23 @@ impl JellyfinClient {
         collection_id: &str,
         item_id: &str,
     ) -> Result<(), ApiError> {
-        let url = format!(
-            "{}/Collections/{}/Items",
-            self.inner.base_url,
-            percent_encode(collection_id)
-        );
-        let resp = self
-            .inner
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .query(&[("ids", item_id.to_string())])
-            .send()
+        let path = format!("/Collections/{}/Items", percent_encode(collection_id));
+        self.send_no_content(Method::POST, &path, &[("ids", item_id.to_string())])
             .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        self.check(resp).await?;
-        Ok(())
     }
 
     /// `POST /Items/{itemId}/Refresh` with fixed parameters --
     /// docs/19-detail-action-menu.md §2.1/§1.4: full metadata+image refresh
     /// without replacing already-downloaded ones. `204 No Content`, no body.
     pub async fn refresh_item(&self, item_id: &str) -> Result<(), ApiError> {
-        let url = format!(
-            "{}/Items/{}/Refresh",
-            self.inner.base_url,
-            percent_encode(item_id)
-        );
-        let resp = self
-            .inner
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .query(&[
-                ("metadataRefreshMode", "FullRefresh"),
-                ("imageRefreshMode", "FullRefresh"),
-                ("replaceAllMetadata", "false"),
-                ("replaceAllImages", "false"),
-            ])
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        self.check(resp).await?;
-        Ok(())
+        let path = format!("/Items/{}/Refresh", percent_encode(item_id));
+        let request = self.request(Method::POST, &path).query(&[
+            ("metadataRefreshMode", "FullRefresh"),
+            ("imageRefreshMode", "FullRefresh"),
+            ("replaceAllMetadata", "false"),
+            ("replaceAllImages", "false"),
+        ]);
+        self.send(request).await.map(drop)
     }
 
     /// `GET /Users/Me` -- docs/19-detail-action-menu.md §2.1, the source of
@@ -1220,25 +1107,8 @@ impl JellyfinClient {
 
     /// `POST /Sessions/Logout` -- ends this token's server session (docs/18 §2.1).
     pub async fn logout(&self) -> Result<(), ApiError> {
-        let url = format!("{}/Sessions/Logout", self.inner.base_url);
-        let resp = self
-            .inner
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .send()
+        self.send_no_content(Method::POST, "/Sessions/Logout", &[])
             .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        self.check(resp).await?;
-        Ok(())
-    }
-
-    /// `GET /Items/Counts` -- docs/13 About > server info. `userId` sent whenever known, same as
-    /// the other user-scoped calls in this file.
-    pub async fn item_counts(&self) -> Result<ItemCounts, ApiError> {
-        let mut query: Vec<(&str, String)> = Vec::new();
-        self.push_user_id(&mut query);
-        self.get("/Items/Counts", &query).await
     }
 
     /// Builds a direct-fetch image URL: `/Items/{id}/Images/{kind}?tag=...&ApiKey=...`. Carries the
@@ -1419,14 +1289,6 @@ impl JellyfinClient {
         &self.inner.token
     }
 
-    /// Whether `other` is the same signed-in account and credential as this client, without
-    /// exposing the token.
-    pub fn same_account(&self, other: &Self) -> bool {
-        self.inner.base_url == other.inner.base_url
-            && self.inner.token == other.inner.token
-            && self.user_id() == other.user_id()
-    }
-
     /// Warms the play path for an item the user is looking at but hasn't played (ranged GET of the
     /// first `max_bytes`): primes the OS page cache and keeps the pooled HTTP connection hot.
     /// Fire-and-forget: callers drop the result.
@@ -1437,16 +1299,14 @@ impl JellyfinClient {
             percent_encode(item_id),
             percent_encode(&self.inner.token),
         );
-        let resp = self
+        let request = self
             .inner
             .http
             .get(&url)
             .header("Range", format!("bytes=0-{}", max_bytes.saturating_sub(1)))
             // Ranged media bytes must stay byte-exact; never let a proxy gzip them.
-            .header("Accept-Encoding", "identity")
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
+            .header("Accept-Encoding", "identity");
+        let resp = send_request(request).await?;
         // Drain up to the ranged size so the server reads the file head rather than aborting on
         // disconnect; capped since a misbehaving server could ignore Range and stream the whole
         // file.
@@ -3435,27 +3295,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_episodes_uses_the_dedicated_series_endpoint_and_bounded_query() {
-        let (base_url, rx) = test_server::capturing_server("200 OK", "{}".to_string()).await;
-        let client =
-            JellyfinClient::from_token(&base_url, sample_identity(), "tok").with_user_id("user-9");
-
-        client
-            .get_episodes("series 1", &["Overview".to_string()], 10_000)
-            .await
-            .expect("get_episodes against mock server");
-
-        let request = rx.await.expect("mock server captured a request");
-        let request_line = request.lines().next().unwrap_or_default();
-        assert!(request_line.starts_with("GET /Shows/series%201/Episodes?"));
-        assert!(request_line.contains("isMissing=false"));
-        assert!(request_line.contains("sortBy=AiredEpisodeOrder"));
-        assert!(request_line.contains("limit=10000"));
-        assert!(request_line.contains("fields=Overview"));
-        assert!(request_line.contains("userId=user-9"));
-    }
-
-    #[tokio::test]
     async fn get_adjacent_episodes_sends_the_current_item_without_a_series_sized_limit() {
         let (base_url, rx) = test_server::capturing_server("200 OK", "{}".to_string()).await;
         let client =
@@ -3956,69 +3795,6 @@ mod tests {
         let request = rx.await.expect("captured request");
         assert!(request.starts_with("GET /System/Info "), "{request}");
         assert!(request.contains(r#"Token="tok""#), "{request}");
-    }
-
-    #[tokio::test]
-    async fn item_counts_sends_user_id_when_known_and_decodes_fields() {
-        let body = serde_json::json!({
-            "MovieCount": 100,
-            "SeriesCount": 20,
-            "EpisodeCount": 300,
-            "BoxSetCount": 1,
-            "AlbumCount": 5,
-            "SongCount": 50,
-            "ArtistCount": 10,
-            "MusicVideoCount": 2,
-            "BookCount": 3,
-            "TrailerCount": 4,
-            "ProgramCount": 6,
-            "ItemCount": 501,
-            "SomeFutureField": {"nested": true},
-        })
-        .to_string();
-        let (base_url, rx) = test_server::capturing_server("200 OK", body).await;
-        let client =
-            JellyfinClient::from_token(&base_url, sample_identity(), "tok").with_user_id("user-9");
-
-        let counts = client
-            .item_counts()
-            .await
-            .expect("item_counts against mock server");
-        assert_eq!(counts.movie_count, Some(100));
-        assert_eq!(counts.series_count, Some(20));
-        assert_eq!(counts.episode_count, Some(300));
-        assert_eq!(counts.box_set_count, Some(1));
-        assert_eq!(counts.album_count, Some(5));
-        assert_eq!(counts.song_count, Some(50));
-        assert_eq!(counts.artist_count, Some(10));
-        assert_eq!(counts.music_video_count, Some(2));
-        assert_eq!(counts.book_count, Some(3));
-        assert_eq!(counts.trailer_count, Some(4));
-        assert_eq!(counts.program_count, Some(6));
-
-        let request = rx.await.expect("captured request");
-        assert!(request.starts_with("GET /Items/Counts"), "{request}");
-        assert!(
-            request.contains("userId=user-9"),
-            "request line missing userId: {request}"
-        );
-    }
-
-    #[tokio::test]
-    async fn item_counts_omits_user_id_when_unknown() {
-        let (base_url, rx) = test_server::capturing_server("200 OK", "{}".to_string()).await;
-        let client = JellyfinClient::from_token(&base_url, sample_identity(), "tok");
-
-        client
-            .item_counts()
-            .await
-            .expect("item_counts against mock server");
-
-        let request = rx.await.expect("captured request");
-        assert!(
-            !request.contains("userId"),
-            "request line should omit userId when the client doesn't know one: {request}"
-        );
     }
 
     fn url(s: &str) -> reqwest::Url {

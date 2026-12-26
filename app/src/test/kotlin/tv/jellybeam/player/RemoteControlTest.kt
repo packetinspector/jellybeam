@@ -1,5 +1,6 @@
 package tv.jellybeam.player
 
+import androidx.media3.common.C
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -10,6 +11,7 @@ import tv.jellybeam.player.music.MusicSession
 import tv.jellybeam.player.music.MusicSource
 import tv.jellybeam.player.music.RepeatMode
 import tv.jellybeam.player.music.TransportOp
+import tv.jellybeam.player.music.skipTargetMs
 import tv.jellybeam.ui.cards.testCard
 import uniffi.jellybeam_core.AudioStreamFfi
 import uniffi.jellybeam_core.EmbeddedSubtitleFfi
@@ -110,8 +112,11 @@ class RemoteControlTest {
             row(M, M, M, M, M, M, M, M, M, M, M, BG, M, M),
         listOf(("item-1" to "Movie"), ("lib-1" to "CollectionFolder"), ("view-1" to "UserView")).map { (id, type) -> general(GeneralCommandFfi.DisplayContent(id, type)) } to
             row(AR, AR, AR, AR, AR, AR, AR, AR, AR, AR, AR, AR, AR, AR),
-        playstates to
+        playstates.drop(1) to
             row(NL, V, V, V, M, M, NC, NC, NC, NC, NC, NL, NR, NR),
+        // docs/17 §2: Stop also ends a title that is still opening.
+        playstates.take(1) to
+            row(NL, V, V, V, M, M, NC, NC, NC, NC, NC, NL, V, V),
         listOf(general(GeneralCommandFfi.SetAudioStreamIndex(1)), general(GeneralCommandFfi.SetSubtitleStreamIndex(-1))) to
             row(NL, V, V, V, NA, NA, NC, NC, NC, NC, NC, NL, NR, NR),
         volumes to
@@ -363,11 +368,13 @@ class RemoteControlTest {
         assertEquals(MusicEvent.Transport(TransportOp.SeekTo(12_000L)), musicEventFor(PlaystateCommandFfi.Seek(120_000_000L), now()))
         assertEquals(MusicEvent.Transport(TransportOp.Next), musicEventFor(PlaystateCommandFfi.NextTrack, now()))
         assertEquals(MusicEvent.Transport(TransportOp.Previous), musicEventFor(PlaystateCommandFfi.PreviousTrack, now()))
-        assertEquals(MusicEvent.Transport(TransportOp.SeekTo(20_000L)), musicEventFor(PlaystateCommandFfi.Rewind, now()))
-        assertEquals(MusicEvent.Transport(TransportOp.SeekTo(0L)), musicEventFor(PlaystateCommandFfi.Rewind, now(positionMs = 4_000L)))
-        assertEquals(MusicEvent.Transport(TransportOp.SeekTo(40_000L)), musicEventFor(PlaystateCommandFfi.FastForward, now()))
-        assertEquals(MusicEvent.Transport(TransportOp.SeekTo(200_000L)), musicEventFor(PlaystateCommandFfi.FastForward, now(positionMs = 195_000L)))
+        assertEquals(MusicEvent.Transport(TransportOp.SeekBy(-10_000L)), musicEventFor(PlaystateCommandFfi.Rewind, now()))
+        assertEquals(MusicEvent.Transport(TransportOp.SeekBy(10_000L)), musicEventFor(PlaystateCommandFfi.FastForward, now()))
         assertEquals(MusicEvent.Stop, musicEventFor(PlaystateCommandFfi.Stop, now()))
+        assertEquals("from the live position, within the track", 70_000L, skipTargetMs(60_000L, 10_000L, 200_000L))
+        assertEquals(0L, skipTargetMs(4_000L, -10_000L, 200_000L))
+        assertEquals(200_000L, skipTargetMs(195_000L, 10_000L, 200_000L))
+        assertEquals("a length not known yet is no bound", 14_000L, skipTargetMs(4_000L, 10_000L, C.TIME_UNSET))
         assertNull("a relative seek needs a position", musicEventFor(PlaystateCommandFfi.Rewind, null))
     }
 
@@ -392,6 +399,9 @@ class RemoteControlTest {
         assertEquals(video(null, null), remoteFacts(TrackChoice.Idle, RemoteList.None))
         assertEquals(video(1, -1), remoteFacts(TrackChoice.Decided(p, TextPick.Off, originalPick), RemoteList.None))
         assertEquals(video(1, 3), remoteFacts(TrackChoice.Decided(p, TextPick.Track(full.identity(), 3, TextPick.On.Shown(103L)), originalPick), RemoteList.None))
+        val twins = p.copy(embedded = listOf(full, full.copy(index = 4)))
+        assertEquals("one of two alike rows is unknown, not off", video(1, null), remoteFacts(TrackChoice.Decided(twins, TextPick.Track(full.identity(), null, TextPick.On.Shown(103L)), originalPick), RemoteList.None))
+        assertEquals("a row that is gone shows nothing", video(1, -1), remoteFacts(TrackChoice.Decided(p, TextPick.Track(full.identity().copy(title = "Gone"), null, TextPick.On.Missing), originalPick), RemoteList.None))
         assertEquals(video(null, 6), remoteFacts(TrackChoice.Decided(p, TextPick.Sidecar(6, full.identity(), TextPick.Load.Shown, byUser = true), AudioPick.NoAudio), RemoteList.None))
         assertEquals("no pick yet: what the plan delivers and burns", video(0, 2), remoteFacts(TrackChoice.Awaiting(facts(delivered = 0, burned = 2)), RemoteList.None))
         assertEquals("the player's own default subtitle is unknown", video(0, null), remoteFacts(TrackChoice.Decided(p, TextPick.Leave, AudioPick.Track(streamAudioChoice(main), id = null)), RemoteList.None))

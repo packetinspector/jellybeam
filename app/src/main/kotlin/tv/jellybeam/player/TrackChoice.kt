@@ -96,31 +96,37 @@ internal sealed interface AudioPick {
  * negotiation's plan replaces it only once committed (docs/18 §2.1).
  */
 internal sealed interface TrackChoice {
+    val p: PlanFacts? get() = null
+    val text: TextPick? get() = null
+    val audio: AudioPick? get() = null
+    val died: String? get() = null
+    val landed: PlaybackPlan? get() = null
+
     data object Idle : TrackChoice
 
     /** Direct Play, nothing announced yet; [text] and [audio] are the viewer's picks so far, which the resolve keeps. */
-    data class Awaiting(val p: PlanFacts, val text: TextPick? = null, val audio: AudioPick? = null) : TrackChoice
+    data class Awaiting(override val p: PlanFacts, override val text: TextPick? = null, override val audio: AudioPick? = null) : TrackChoice
 
     /** Direct Play, the plan's one resolve in flight over [rows]; picks as in [Awaiting]. */
-    data class Resolving(val p: PlanFacts, val rows: List<TrackInfo>, val text: TextPick? = null, val audio: AudioPick? = null) : TrackChoice
-    data class Decided(val p: PlanFacts, val text: TextPick, val audio: AudioPick) : TrackChoice
+    data class Resolving(override val p: PlanFacts, val rows: List<TrackInfo>, override val text: TextPick? = null, override val audio: AudioPick? = null) : TrackChoice
+    data class Decided(override val p: PlanFacts, override val text: TextPick, override val audio: AudioPick) : TrackChoice
 
     /**
      * A transcode negotiation for [sent] retires [p]'s session; [landed] waits for its commit. [died] is the
      * playing stream's error code once it failed meanwhile.
      */
     data class Negotiating(
-        val p: PlanFacts,
-        val text: TextPick,
-        val audio: AudioPick,
+        override val p: PlanFacts,
+        override val text: TextPick,
+        override val audio: AudioPick,
         val cause: TranscodeCauseFfi,
         val sent: TranscodeStreamsFfi,
-        val died: String? = null,
-        val landed: PlaybackPlan? = null,
+        override val died: String? = null,
+        override val landed: PlaybackPlan? = null,
     ) : TrackChoice
 
     /** A fallback while undecided: the core runs the policy (docs/18 §2). */
-    data class CoreDeciding(val p: PlanFacts, val rows: List<TrackInfo>, val died: String? = null, val landed: PlaybackPlan? = null) : TrackChoice
+    data class CoreDeciding(override val p: PlanFacts, val rows: List<TrackInfo>, override val died: String? = null, override val landed: PlaybackPlan? = null) : TrackChoice
 }
 
 /** Inputs to [reduceTracks]; a result carries the session or negotiation that started it. */
@@ -207,7 +213,7 @@ internal data class TrackSelection(val audio: Long?, val text: Long, val nonDefa
 /** docs/18 §3.1: every track-choice transition; a result whose tag isn't current changes nothing. */
 internal fun reduceTracks(state: TrackChoice, event: TrackEvent): TrackStep {
     val same = TrackStep(state)
-    val p = state.plan ?: return if (event is TrackEvent.PlanAdopted) adopt(event.plan) else same
+    val p = state.p ?: return if (event is TrackEvent.PlanAdopted) adopt(event.plan) else same
     return when (event) {
         is TrackEvent.PlanAdopted -> adopt(event.plan)
         TrackEvent.SessionEnded -> TrackStep(TrackChoice.Idle, listOf(TrackEffect.CancelPlanScope, TrackEffect.HideSidecar))
@@ -231,36 +237,6 @@ internal fun reduceTracks(state: TrackChoice, event: TrackEvent): TrackStep {
     }
 }
 
-internal val TrackChoice.plan: PlanFacts?
-    get() = when (this) {
-        TrackChoice.Idle -> null
-        is TrackChoice.Awaiting -> p
-        is Resolving -> p
-        is Decided -> p
-        is Negotiating -> p
-        is CoreDeciding -> p
-    }
-
-internal val TrackChoice.text: TextPick?
-    get() = when (this) {
-        is TrackChoice.Awaiting -> text
-        is Resolving -> text
-        is Decided -> text
-        is Negotiating -> text
-        else -> null
-    }
-
-internal val TrackChoice.audio: AudioPick?
-    get() = when (this) {
-        is TrackChoice.Awaiting -> audio
-        is Resolving -> audio
-        is Decided -> audio
-        is Negotiating -> audio
-        else -> null
-    }
-
-private val TrackChoice.landed: PlaybackPlan? get() = (this as? Negotiating)?.landed ?: (this as? CoreDeciding)?.landed
-
 /** The negotiation in flight as its results are tagged: the session it retires and what it asked; the core decides for a [CoreDeciding]. */
 internal val TrackChoice.asked: Pair<String, TranscodeStreamsFfi>?
     get() = when (this) {
@@ -268,8 +244,6 @@ internal val TrackChoice.asked: Pair<String, TranscodeStreamsFfi>?
         is CoreDeciding -> p.session to TranscodeStreamsFfi.Policy
         else -> null
     }
-
-private val TrackChoice.died: String? get() = (this as? Negotiating)?.died ?: (this as? CoreDeciding)?.died
 
 /** docs/18 §2.1: the playing session died while a negotiation was out, so a failure leaves nothing playing. */
 internal val TrackChoice.oldDied: Boolean get() = died != null
@@ -318,7 +292,7 @@ private fun tracks(state: TrackChoice, p: PlanFacts, event: TrackEvent.Tracks): 
     shownTrack(p, TrackKindFfi.SUBTITLE, text.identity, text.stream, rows)?.let { return TrackStep(seen.withText(text.copy(on = TextPick.On.Shown(it.id))), listOf(showText(it.id))) }
     val due = text.copy(on = TextPick.On.Due)
     // docs/18 §3.1: a reload's text Media3 lacks stays off; a live pick it lacks needs the negotiation its pick would have started.
-    if (on !is TextPick.On.Pending || !on.live || !needsNegotiation(seen.plan!!, due)) return TrackStep(seen.withText(text.copy(on = TextPick.On.Missing)))
+    if (on !is TextPick.On.Pending || !on.live || !needsNegotiation(seen.p!!, due)) return TrackStep(seen.withText(text.copy(on = TextPick.On.Missing)))
     // The landing re-checks the choice, so no second negotiation starts.
     if (seen !is Decided) return TrackStep(seen.withText(due))
     val sent = wanted(seen.p, due, seen.audio)
@@ -511,7 +485,7 @@ private fun committed(state: TrackChoice, plan: PlaybackPlan): TrackStep {
     val n = state as? Negotiating
     val choice = n?.text?.takeUnless { it == TextPick.Leave && n.sent == TranscodeStreamsFfi.Policy } ?: policyText(q)
     // docs/18 §3.2: sidecar indexes and their cues mean something only within one media source.
-    val newSource = q.mediaSourceId != state.plan?.mediaSourceId
+    val newSource = q.mediaSourceId != state.p?.mediaSourceId
     val (text, textEffects) = reload(q, choice)
     val load = listOfNotNull(
         TrackEffect.Load(plan),
@@ -728,7 +702,7 @@ internal fun selection(state: TrackChoice, rows: List<TrackInfo>): TrackSelectio
     val audioRows = rows.filter { it.kind == TrackKindFfi.AUDIO }
     val textRows = rows.filter { it.kind == TrackKindFfi.SUBTITLE }
     fun listed(id: Long?) = id?.takeIf { rows.any { row -> row.id == it } }
-    val p = state.plan
+    val p = state.p
     val audio = when (val pick = state.audio) {
         null -> audioRows.firstOrNull { it.isSelected }?.id
         AudioPick.NoAudio -> null

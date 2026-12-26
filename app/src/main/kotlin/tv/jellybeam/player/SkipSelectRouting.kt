@@ -20,6 +20,9 @@ enum class PillFocusMove { NONE, FOCUS_PILL, RETURN_TO_BUTTONS }
 object SkipSelectRouting {
     private val DPAD_KEYS = setOf(Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight)
 
+    /** A held Select or Menu acts once (docs/12 §9): the key that wakes the OSD never also actuates it. */
+    fun swallowsRepeat(key: Key, repeatCount: Int): Boolean = repeatCount > 0 && (key in SELECT_KEYS || key == Key.Menu)
+
     /**
      * Select acts on what holds the focus ring (docs/12 §14): hidden OSD gives the one-press
      * Undo/Skip, a visible OSD gives its focused control, and only a pill the user focused skips.

@@ -44,7 +44,8 @@ the entry named here is the one to extend.
 
 - **Enters (core):** `object.rs` `JellybeamCore::reset_account_state_locked`, called by
   `restore_session`, `switch_session`, `remove_session` (`AccountChange::Leave`) and
-  `install_authenticated_session` (sign-in, Quick Connect). It advances `AccountSlot.epoch` and
+  `install_authenticated_session` (sign-in, Quick Connect; refused with `AccountChanged`, nothing
+  saved, once another account was picked while it waited on its server). It advances `AccountSlot.epoch` and
   replaces `AccountSlot.installed` (client, facts, caches, mirror and bus as one `Installed`) in
   one step, invalidates the preload, and parks or ends a live playback; the outgoing bus bundle and
   the incoming facts refresh travel out in `AccountReset` and run after the lock is released.
@@ -133,7 +134,7 @@ the entry named here is the one to extend.
 ### Music session start / track / stop
 
 - **Enters:** every screen through `AppGraph.music.send` (the only creator of
-  `MusicPlaybackOwner`); `MusicService` `onCreate` / `onStartCommand` / `onDestroy` attach and
+  `MusicPlaybackOwner`); `MusicService` `onStartCommand` / `onDestroy` attach and
   detach their instance; the service's player listener sends events tagged with the session id;
   media keys and the system Now Playing card through `MusicRoutedPlayer`.
 - **Fans out:** `MusicPlaybackOwner.send` → `reduce` on Main; its effects start, feed and release

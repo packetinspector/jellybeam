@@ -38,23 +38,15 @@ impl Phase {
         )
     }
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Failure {
-    #[error("Connection failed. Try again.")]
     Network,
-    #[error("GitHub is busy. Try again later.")]
     RateLimited,
-    #[error("This release does not support secure in-app updates.")]
     UnsupportedRelease,
-    #[error("This update is not compatible with this device.")]
     Incompatible,
-    #[error("The update could not be verified. Download it again.")]
     Verification,
-    #[error("Not enough storage for this update.")]
     Storage,
-    #[error("Android could not install the update. Try again.")]
     Installation,
-    #[error("The release is no longer available for installation.")]
     Withdrawn,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,17 +1,15 @@
 //! SyncPlay: the socket messages decoded into typed events, and one REST method per
-//! `/SyncPlay/*` endpoint plus `GET /GetUtcTime`. Stateless: nothing here runs until a caller
-//! invokes a method or the socket delivers a `SyncPlay*` frame.
+//! `/SyncPlay/*` endpoint this app calls plus `GET /GetUtcTime`. Stateless: nothing here runs until
+//! a caller invokes a method or the socket delivers a `SyncPlay*` frame.
 
+use reqwest::Method;
 use uuid::Uuid;
 
 use crate::models::{
-    BufferRequestDto, GroupInfoDto, GroupRepeatMode, GroupShuffleMode, GroupStateUpdate,
-    IgnoreWaitRequestDto, JoinGroupRequestDto, MovePlaylistItemRequestDto, NewGroupRequestDto,
+    BufferRequestDto, GroupInfoDto, GroupStateUpdate, JoinGroupRequestDto, NewGroupRequestDto,
     NextItemRequestDto, PingRequestDto, PlayQueueUpdate, PlayRequestDto, PreviousItemRequestDto,
-    QueueRequestDto, ReadyRequestDto, RemoveFromPlaylistRequestDto, SeekRequestDto, SendCommand,
-    SetPlaylistItemRequestDto, SetRepeatModeRequestDto, SetShuffleModeRequestDto, UtcTimeResponse,
+    QueueRequestDto, ReadyRequestDto, SeekRequestDto, SendCommand, UtcTimeResponse,
 };
-use crate::util::describe_error_chain;
 use crate::{read_json_capped, ApiError, JellyfinClient};
 
 /// A decoded `SyncPlayCommand` or `SyncPlayGroupUpdate` socket message.
@@ -108,24 +106,6 @@ impl GroupUpdate {
 /// A `403` surfaces as [`ApiError::Status`], not `Unauthorized`: it means no SyncPlay access, and
 /// the token is fine.
 impl JellyfinClient {
-    fn sync_play_post(&self, path: &str) -> reqwest::RequestBuilder {
-        self.inner
-            .http
-            .post(format!("{}{}", self.inner.base_url, path))
-            .header("Authorization", self.auth_header())
-    }
-
-    async fn sync_play_send(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, ApiError> {
-        let resp = request
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        self.check(resp).await
-    }
-
     /// `POST /SyncPlay/New`. Jellyfin 10.11+ and Jellyswarrm answer `200` with the group; a bodiless
     /// `204` is tolerated because the `GroupJoined` socket message carries the group too.
     pub async fn sync_play_new_group(
@@ -136,7 +116,7 @@ impl JellyfinClient {
             group_name: Some(group_name.to_string()),
         };
         let resp = self
-            .sync_play_send(self.sync_play_post("/SyncPlay/New").json(&body))
+            .send(self.request(Method::POST, "/SyncPlay/New").json(&body))
             .await?;
         if resp.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
@@ -148,156 +128,63 @@ impl JellyfinClient {
         let body = JoinGroupRequestDto {
             group_id: Some(group_id),
         };
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Join").json(&body))
-            .await
-            .map(drop)
+        self.post_json("/SyncPlay/Join", &body).await
     }
 
     pub async fn sync_play_leave_group(&self) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Leave"))
+        self.send_no_content(Method::POST, "/SyncPlay/Leave", &[])
             .await
-            .map(drop)
     }
 
     pub async fn sync_play_list_groups(&self) -> Result<Vec<GroupInfoDto>, ApiError> {
         self.get("/SyncPlay/List", &[]).await
     }
 
-    pub async fn sync_play_get_group(&self, group_id: Uuid) -> Result<GroupInfoDto, ApiError> {
-        self.get(&format!("/SyncPlay/{group_id}"), &[]).await
-    }
-
     pub async fn sync_play_set_new_queue(&self, request: &PlayRequestDto) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/SetNewQueue").json(request))
-            .await
-            .map(drop)
-    }
-
-    pub async fn sync_play_set_playlist_item(
-        &self,
-        playlist_item_id: Uuid,
-    ) -> Result<(), ApiError> {
-        let body = SetPlaylistItemRequestDto {
-            playlist_item_id: Some(playlist_item_id),
-        };
-        self.sync_play_send(self.sync_play_post("/SyncPlay/SetPlaylistItem").json(&body))
-            .await
-            .map(drop)
-    }
-
-    pub async fn sync_play_remove_from_playlist(
-        &self,
-        request: &RemoveFromPlaylistRequestDto,
-    ) -> Result<(), ApiError> {
-        self.sync_play_send(
-            self.sync_play_post("/SyncPlay/RemoveFromPlaylist")
-                .json(request),
-        )
-        .await
-        .map(drop)
-    }
-
-    pub async fn sync_play_move_playlist_item(
-        &self,
-        playlist_item_id: Uuid,
-        new_index: i32,
-    ) -> Result<(), ApiError> {
-        let body = MovePlaylistItemRequestDto {
-            playlist_item_id: Some(playlist_item_id),
-            new_index: Some(new_index),
-        };
-        self.sync_play_send(
-            self.sync_play_post("/SyncPlay/MovePlaylistItem")
-                .json(&body),
-        )
-        .await
-        .map(drop)
+        self.post_json("/SyncPlay/SetNewQueue", request).await
     }
 
     pub async fn sync_play_queue(&self, request: &QueueRequestDto) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Queue").json(request))
-            .await
-            .map(drop)
+        self.post_json("/SyncPlay/Queue", request).await
     }
 
     pub async fn sync_play_unpause(&self) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Unpause"))
+        self.send_no_content(Method::POST, "/SyncPlay/Unpause", &[])
             .await
-            .map(drop)
     }
 
     pub async fn sync_play_pause(&self) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Pause"))
+        self.send_no_content(Method::POST, "/SyncPlay/Pause", &[])
             .await
-            .map(drop)
-    }
-
-    pub async fn sync_play_stop(&self) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Stop"))
-            .await
-            .map(drop)
     }
 
     pub async fn sync_play_seek(&self, position_ticks: i64) -> Result<(), ApiError> {
         let body = SeekRequestDto {
             position_ticks: Some(position_ticks),
         };
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Seek").json(&body))
-            .await
-            .map(drop)
+        self.post_json("/SyncPlay/Seek", &body).await
     }
 
     pub async fn sync_play_buffering(&self, request: &BufferRequestDto) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Buffering").json(request))
-            .await
-            .map(drop)
+        self.post_json("/SyncPlay/Buffering", request).await
     }
 
     pub async fn sync_play_ready(&self, request: &ReadyRequestDto) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Ready").json(request))
-            .await
-            .map(drop)
-    }
-
-    pub async fn sync_play_set_ignore_wait(
-        &self,
-        request: &IgnoreWaitRequestDto,
-    ) -> Result<(), ApiError> {
-        self.sync_play_send(self.sync_play_post("/SyncPlay/SetIgnoreWait").json(request))
-            .await
-            .map(drop)
+        self.post_json("/SyncPlay/Ready", request).await
     }
 
     pub async fn sync_play_next_item(&self, playlist_item_id: Uuid) -> Result<(), ApiError> {
         let body = NextItemRequestDto {
             playlist_item_id: Some(playlist_item_id),
         };
-        self.sync_play_send(self.sync_play_post("/SyncPlay/NextItem").json(&body))
-            .await
-            .map(drop)
+        self.post_json("/SyncPlay/NextItem", &body).await
     }
 
     pub async fn sync_play_previous_item(&self, playlist_item_id: Uuid) -> Result<(), ApiError> {
         let body = PreviousItemRequestDto {
             playlist_item_id: Some(playlist_item_id),
         };
-        self.sync_play_send(self.sync_play_post("/SyncPlay/PreviousItem").json(&body))
-            .await
-            .map(drop)
-    }
-
-    pub async fn sync_play_set_repeat_mode(&self, mode: GroupRepeatMode) -> Result<(), ApiError> {
-        let body = SetRepeatModeRequestDto { mode: Some(mode) };
-        self.sync_play_send(self.sync_play_post("/SyncPlay/SetRepeatMode").json(&body))
-            .await
-            .map(drop)
-    }
-
-    pub async fn sync_play_set_shuffle_mode(&self, mode: GroupShuffleMode) -> Result<(), ApiError> {
-        let body = SetShuffleModeRequestDto { mode: Some(mode) };
-        self.sync_play_send(self.sync_play_post("/SyncPlay/SetShuffleMode").json(&body))
-            .await
-            .map(drop)
+        self.post_json("/SyncPlay/PreviousItem", &body).await
     }
 
     /// `POST /SyncPlay/Ping`: the half round-trip time in milliseconds the server uses to schedule
@@ -306,9 +193,7 @@ impl JellyfinClient {
         let body = PingRequestDto {
             ping: Some(ping_ms),
         };
-        self.sync_play_send(self.sync_play_post("/SyncPlay/Ping").json(&body))
-            .await
-            .map(drop)
+        self.post_json("/SyncPlay/Ping", &body).await
     }
 
     /// `GET /GetUtcTime`: the server's receive and transmit stamps for the clock-offset estimate.
@@ -486,11 +371,10 @@ mod tests {
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), ApiError>> + 'a>,
         >;
-        let calls: [(&str, Call); 4] = [
+        let calls: [(&str, Call); 3] = [
             ("/SyncPlay/Leave", |c| Box::pin(c.sync_play_leave_group())),
             ("/SyncPlay/Unpause", |c| Box::pin(c.sync_play_unpause())),
             ("/SyncPlay/Pause", |c| Box::pin(c.sync_play_pause())),
-            ("/SyncPlay/Stop", |c| Box::pin(c.sync_play_stop())),
         ];
         for (path, call) in calls {
             let (base, rx) = capturing_server("204 No Content", "").await;
@@ -502,7 +386,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_and_get_group_decode_the_group_info() {
+    async fn list_decodes_the_group_info() {
         let (base, rx) = capturing_server(
             "200 OK",
             r#"[{"GroupId":"00000000-0000-4000-8000-000000000001","GroupName":"ABC234","State":"Waiting","Participants":["member-a","member-b"],"LastUpdatedAt":"2026-01-01T00:00:00Z"}]"#,
@@ -513,21 +397,6 @@ mod tests {
         assert_eq!(groups[0].state, Some(GroupStateType::Waiting));
         assert_eq!(groups[0].participants.len(), 2);
         assert_eq!(parse(&rx.await.expect("request")).0, "GET /SyncPlay/List");
-
-        let (base, rx) = capturing_server(
-            "200 OK",
-            r#"{"GroupId":"00000000-0000-4000-8000-000000000001","GroupName":"ABC234"}"#,
-        )
-        .await;
-        let group = client(&base)
-            .sync_play_get_group(id(GROUP))
-            .await
-            .expect("get");
-        assert_eq!(group.group_name.as_deref(), Some("ABC234"));
-        assert_eq!(
-            parse(&rx.await.expect("request")).0,
-            format!("GET /SyncPlay/{GROUP}")
-        );
     }
 
     #[tokio::test]

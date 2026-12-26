@@ -534,8 +534,7 @@
     <string name="player_buffering_label">Buffering</string>
 
     <!-- Player OSD reconnecting pill (transient network-error survival);
-         the attempt number keeps a long outage from reading as a hang.
-         See PlaybackScreen.kt's ReconnectingPill doc comment. -->
+         the attempt number keeps a long outage from reading as a hang. -->
     <string name="player_reconnecting_label">Reconnecting… (attempt %1$d)</string>
 
     <!-- Next-up / "Still watching?" cards (docs/12 §13, design 1c: no
@@ -711,6 +710,7 @@
     <string name="library_reset">Reset</string>
     <string name="library_any">Any</string>
     <string name="library_no_titles_match">No titles match</string>
+    <string name="library_empty">Nothing here yet</string>
     <string name="settings_section_updates">Updates</string>
     <!-- Settings > Updates (docs/26 §1). Server-supplied failure text is shown verbatim and has no entry here. -->
     <string name="updates_unavailable">Updates are unavailable. Restart the app to try again.</string>

@@ -138,14 +138,10 @@ internal fun LibrarySortStrip(
         null -> 0
     }
 
-    fun closePanel(commitFocus: Boolean) {
+    fun closePanel() {
         onPanelChange(null)
-        if (commitFocus) {
-            val opener = openerRequester
-            if (opener != null) {
-                scope.launch { requestFocusWithRetry(focusGate) { opener.requestFocus() } }
-            }
-        }
+        val opener = openerRequester ?: return
+        scope.launch { requestFocusWithRetry(focusGate) { opener.requestFocus() } }
     }
 
     /** docs/16 §4.3: one panel row, Any then [options]; focus opens on [current], or on Any when it isn't offered. */
@@ -157,7 +153,7 @@ internal fun LibrarySortStrip(
             StripChip(
                 label = option?.let(label) ?: anyLabel,
                 active = option == current,
-                onSelect = { onPick(option); closePanel(commitFocus = true) },
+                onSelect = { onPick(option); closePanel() },
                 focusRequester = if (i == currentIndex) panelCurrentRequester else null,
                 onFocusChange = { focused -> if (focused) { focusRow = StripRow.PANEL; focusIndex = i } },
                 onTopPositioned = { panelChipTops[i] = it },
@@ -186,7 +182,7 @@ internal fun LibrarySortStrip(
     }
 
     // §4.3 "Back closes unchanged": registers later than LibraryScreen's, so it wins (LIFO).
-    BackHandler(enabled = isTop && panel != null) { closePanel(commitFocus = true) }
+    BackHandler(enabled = isTop && panel != null) { closePanel() }
 
     Column(
         modifier = modifier
@@ -209,24 +205,17 @@ internal fun LibrarySortStrip(
                         Key.DirectionLeft -> focusIndex <= 0
                         Key.DirectionRight -> focusIndex >= rowSize - 1
                         Key.DirectionUp -> focusRow == StripRow.SORT
-                        Key.DirectionDown -> when {
-                            // SORT -> FILTER and FILTER -> an open panel are plain focus traversal.
-                            focusRow == StripRow.SORT -> false
-                            focusRow == StripRow.FILTER && panel != null -> false
-                            focusRow == StripRow.PANEL -> {
-                                // The panel wraps (§4.3): only the FlowRow's last line closes it.
-                                val top = panelChipTops[focusIndex]
-                                if (top != null && panelChipTops.values.any { it > top + 1f }) {
-                                    false
-                                } else {
-                                    onCloseStrip()
-                                    true
-                                }
+                        Key.DirectionDown -> {
+                            // SORT -> FILTER and FILTER -> an open panel are plain focus traversal; the
+                            // panel wraps (§4.3), so only the FlowRow's last line closes the strip.
+                            val top = panelChipTops[focusIndex]
+                            val closes = when (focusRow) {
+                                StripRow.SORT -> false
+                                StripRow.FILTER -> panel == null
+                                StripRow.PANEL -> top == null || panelChipTops.values.none { it > top + 1f }
                             }
-                            else -> {
-                                onCloseStrip()
-                                true
-                            }
+                            if (closes) onCloseStrip()
+                            closes
                         }
                         else -> false
                     }

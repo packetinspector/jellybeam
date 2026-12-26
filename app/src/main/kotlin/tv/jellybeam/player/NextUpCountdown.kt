@@ -11,12 +11,10 @@ import kotlin.math.ceil
  * elapsed time from `positionTicks`, which advances 1:1 with wall-clock time.
  */
 object NextUpCountdown {
-    private const val TICKS_PER_MS = 10_000L
-
     /** Elapsed seconds since the next-up card first appeared, clamped to `>= 0`. */
     fun elapsedSecs(positionTicks: Long, countdownStartPositionTicks: Long): Double {
         val deltaTicks = (positionTicks - countdownStartPositionTicks).coerceAtLeast(0L)
-        return (deltaTicks / TICKS_PER_MS) / 1000.0
+        return PlaybackTicks.ticksToMs(deltaTicks) / 1000.0
     }
 
     /** Fill fraction (`0f..1f`), saturating at `1f`; `1f` also for non-positive `totalSecs`. */

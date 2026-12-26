@@ -477,9 +477,9 @@ mod tests {
         assert_eq!(fields, "error=other count=3 ok=true");
     }
 
-    /// Pins media-cache/src/query.rs's `search` error path (`error = %e,
-    /// query, "search query failed"`): the user's own search text must
-    /// never reach the sink, whatever the caller's error message says.
+    /// A `query` field (`error = %e, query, "search query failed"`) is the
+    /// user's own search text: it must never reach the sink, whatever the
+    /// caller's error message says.
     #[test]
     fn planted_search_query_never_reaches_the_sink() {
         let planted = "Private Title Person";

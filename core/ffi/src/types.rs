@@ -8,7 +8,7 @@ use chrono::Datelike;
 /// Channel-views decision: a view is either a normal mirrored `Library` or a
 /// plugin-provided `Channel`, listed in the drawer but never synced --
 /// browsed live via [`crate::object::JellybeamCore::live_children`] instead of
-/// `Mirror::children`. `ChannelFolder` is a folder inside a channel view,
+/// `Mirror::children_checked`. `ChannelFolder` is a folder inside a channel view,
 /// never produced by `From<ViewSummary>`; Kotlin constructs it itself when
 /// a `ChannelFolderItem` card opens. Both are browsed live.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -975,7 +975,7 @@ pub(crate) fn auto_transcodes_up_front(
 /// `profile` the server is sent; `video_transcoding` is the account policy's flag, `None` when not
 /// yet read. Playback takes the first direct-playable version, so one such version is enough.
 pub(crate) fn playability(
-    profile: &jellyfin_core::RawDeviceProfile,
+    profile: &jellyfin_api::models::DeviceProfile,
     sources: &[jellyfin_api::models::MediaSourceInfo],
     quality: &crate::settings::PlaybackQuality,
     video_transcoding: Option<bool>,
@@ -1633,8 +1633,7 @@ impl std::fmt::Debug for ImageUrlPrefix {
 }
 
 /// Mirrors `jellyfin_api::ImageKind` 1:1 -- the three kinds
-/// `JellyfinClient::image_url` accepts (not `media_cache::ImageKind`,
-/// which also has `Trickplay` for its own on-disk cache).
+/// `JellyfinClient::image_url` accepts.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageKind {
     Primary,
@@ -4758,7 +4757,7 @@ mod tests {
     // -- playability (docs/18 §6) --
 
     /// An unconstrained H.264 decoder plus an HEVC one that lists Main only.
-    fn playability_profile(tolerate: bool) -> jellyfin_core::RawDeviceProfile {
+    fn playability_profile(tolerate: bool) -> jellyfin_api::models::DeviceProfile {
         let decoder = |codec, profiles: &[&str]| jellyfin_core::VideoCodecCaps {
             codec,
             profiles: profiles.iter().map(|p| p.to_string()).collect(),

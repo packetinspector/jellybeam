@@ -116,6 +116,15 @@ class LocalPlayabilityTest {
         )
     }
 
+    // -- docs/18 §3.1: one named track ---------------------------------
+
+    @Test
+    fun `a named track is undecodable only when this device has no decoder for it`() {
+        val tracks = Tracks(listOf(group(C.FORMAT_HANDLED), group(C.FORMAT_UNSUPPORTED_SUBTYPE), group(C.FORMAT_EXCEEDS_CAPABILITIES)))
+        assertEquals(listOf(false, true, false), (0..2).map { LocalPlayability.undecodable(tracks, TrackMapping.toId(it, 0)) })
+        assertEquals("a row with no track", listOf(false, false), listOf(-5L, TrackMapping.toId(9, 0)).map { LocalPlayability.undecodable(tracks, it) })
+    }
+
     // -- docs/18 §2: which track a failure is attributed to -----------
 
     @Test

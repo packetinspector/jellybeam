@@ -2,13 +2,13 @@ package tv.jellybeam.player
 
 import android.util.Log
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import kotlinx.coroutines.Dispatchers
+import tv.jellybeam.AppForeground
 import tv.jellybeam.AppGraph
 import tv.jellybeam.R
 import tv.jellybeam.data.runCatchingCancellable
@@ -18,7 +18,6 @@ import tv.jellybeam.data.SettingsStore
 import tv.jellybeam.data.displayMessage
 import tv.jellybeam.perf.PerfLog
 import tv.jellybeam.player.ass.isSeekIndexMiss
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -41,6 +40,8 @@ import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tv.jellybeam.ui.cards.PRELOAD_MAX_FIRES
+import tv.jellybeam.ui.cards.PRELOAD_REARM_MILLIS
 import uniffi.jellybeam_core.SyncPlayRole
 import uniffi.jellybeam_core.AccountIdentity
 import uniffi.jellybeam_core.Card
@@ -249,13 +250,7 @@ data class PlaybackUiState internal constructor(
      * movie/episode branch.
      */
     val itemType: String = "",
-    /**
-     * Top-region breadcrumb fields for [PlaybackBreadcrumb.format] (docs/12)
-     * -- always `null` today: `PlaybackPlan` only carries a bare `itemName`,
-     * and the full `Card` fields exist only for the episode neighbours, never the
-     * loaded item. Wired end-to-end so a future [start] change lights up the
-     * full breadcrumb; until then this degrades to [itemName].
-     */
+    /** The plan's episode fields, for the OSD's title lines (docs/12 §4). */
     val seriesName: String? = null,
     val parentIndexNumber: Int? = null,
     val indexNumber: Int? = null,
@@ -365,6 +360,8 @@ data class PlaybackUiState internal constructor(
     val hasNextEpisode: Boolean = false,
     /** docs/12 §8: the audio & subtitles button's accent dot, derived from the track choice by [selection]. */
     val nonDefaultTrackActive: Boolean = false,
+    /** docs/12 §5, §17: the server stream playing as audio, for the codec summary and the stats sheet; `null` where unknown. */
+    val audioStreamIndex: Int? = null,
     /** docs/18 §3.2: the showing sidecar's cues, drawn by the screen's own feed; null when none is. */
     val sidecarCues: SidecarCues? = null,
     /** Mini player / picture-in-picture (docs/17 §2, §4): `Settings.miniPlayerEnabled` snapshot,
@@ -629,12 +626,6 @@ class PlaybackViewModel internal constructor(
     private val _positionTicks = MutableStateFlow(0L)
     val positionTicks: StateFlow<Long> = _positionTicks.asStateFlow()
 
-    /** How far Media3 has buffered, mirrored every tick alongside [_positionTicks] -- its own
-     * `StateFlow` for the same perf reason (only the progress bar's narrow scope collects it).
-     */
-    private val _bufferedPositionTicks = MutableStateFlow(0L)
-    val bufferedPositionTicks: StateFlow<Long> = _bufferedPositionTicks.asStateFlow()
-
     // replay = 1 so an error event fired before the Compose screen's collector
     // attaches (e.g. a preparePlayback failure resolving pre-composition) is
     // never silently dropped.
@@ -748,7 +739,10 @@ class PlaybackViewModel internal constructor(
     /** docs/18 §2: this session's fallback reason and the track type it blamed, resent on every
      * renegotiation so a subtitle change never lets the failed stream be copied back. Reset by every [start].
      */
-    private var sessionFallback: Pair<String, FailedTrackFfi>? = null
+    private var sessionFallback: SessionFallback? = null
+
+    /** docs/21 §2: [why] and [chain] are the fallback's diag tags, never sent to the server. */
+    private class SessionFallback(val reason: String, val failed: FailedTrackFfi, val why: String, val chain: String?)
 
     /** docs/18 §2.1: the newest playback request this view model minted, the only one whose plan,
      * error or Finish may publish; `null` once stopped, abandoned or closed for an account change.
@@ -847,8 +841,7 @@ class PlaybackViewModel internal constructor(
      * reset by [start]. */
     private var nextUpDismissed = false
 
-    /** Guards [showCountdownCard]'s [CoreGateway.preloadPlayback] call to once per next item
-     * (docs/18 preload); reset by [start]. */
+    /** Guards [showCountdownCard]'s preload loop to one per next item (docs/18 §3); reset by [start]. */
     private var preloadedNextUpItemId: String? = null
 
     /**
@@ -892,18 +885,6 @@ class PlaybackViewModel internal constructor(
      * [fetchEpisodeNeighbors] stay immediate and never await it.
      */
     private var enrichmentGate = CompletableDeferred<Unit>()
-
-    /** This session's already-fetched [PlaybackOsdDetail], kept unformatted so the stats sheet
-     * (docs/12 §17) can build its content from the same fetch. `null` until
-     * [fetchPlaybackOsdDetail] resolves or fails.
-     */
-    val playbackOsdDetail: PlaybackOsdDetail? get() = _state.value.playbackStatsDetail
-
-    /** This session's server display name ([CoreGateway.serverDisplayName]) for the stats sheet's
-     * SOURCE row (docs/12 §17). `null` until resolved, or if nobody is signed in / the server URL
-     * has no parseable host.
-     */
-    val serverDisplayName: String? get() = _state.value.statsServerName
 
     /** The one in-flight, explicitly requested library-info fetch. */
     private var libraryInfoJob: Job? = null
@@ -1020,7 +1001,7 @@ class PlaybackViewModel internal constructor(
             // surfacing this; starting ReconnectPolicy too would stack two
             // independent budgets and could hold a dead stream for minutes.
             if (playerHolder.hasExhaustedLoadRetryBudget()) {
-                finishAfterFatalPlaybackError("LOAD_RETRY_EXHAUSTED")
+                finishAfterFatalPlaybackError("LOAD_RETRY_EXHAUSTED", error)
                 _events.tryEmit(PlaybackEvent.FinishWithMessage(strings.get(R.string.player_error_lost_connection)))
                 return
             }
@@ -1030,11 +1011,13 @@ class PlaybackViewModel internal constructor(
             if (ReconnectPolicy.isRecoverable(error)) {
                 (mode as? PlayerMode.Group)?.send { GroupEvent.PlayerError(it, SyncPlaySeverity.RECOVERABLE) }
                 beginOrContinueReconnect()
-            } else if (!maybeFallBackToTranscode("Playback error: ${error.errorCodeName}", LocalPlayability.failedTrack(error))) {
+            } else if (
+                !maybeFallBackToTranscode("Playback error: ${error.errorCodeName}", LocalPlayability.failedTrack(error), error = error)
+            ) {
                 // docs/18 §1's first local-evidence signal (the other is
                 // onTracksChanged above) -- ordinary fatal path once the fallback
                 // gate declines.
-                failPlayback(error.errorCodeName, httpResponseCode(error))
+                failPlayback(error.errorCodeName, httpResponseCode(error), error)
             }
         }
     }
@@ -1114,6 +1097,11 @@ class PlaybackViewModel internal constructor(
             tag("cause", cause.tag)
             tag("sub", named?.let { it.subtitle?.toString() ?: "none" } ?: "policy")
             tag("audio", named?.let { it.audio?.toString() ?: "none" } ?: "policy")
+            sessionFallback?.takeIf { cause == Renegotiation.FALLBACK }?.let { fallback ->
+                tag("why", fallback.why)
+                tag("failed", fallback.failed.name)
+                fallback.chain?.let { tag("chain", it) }
+            }
         }
     }
 
@@ -1139,7 +1127,7 @@ class PlaybackViewModel internal constructor(
      * (`onPlayerError`, `onTracksChanged`, the decoder-init hook). A no-op unless
      * [fallbackPossible]; a `true` return tells the caller to skip its own fatal-error handling
      * since this takes over the session's fate. On success: loads the new plan with this session's
-     * remembered tolerate/decoder preferences, resets playback rate, re-seeds position, and
+     * remembered tolerate/decoder preferences, keeps the playback rate, re-seeds position, and
      * updates [PlaybackUiState.playMethod]/[PlaybackUiState.transcodeReason] -- [owner]
      * stays [SessionOwner.Playing] since Rust already swapped reporting sessions internally. A failed fallback is
      * a plain fatal error, same handling as [start]'s own `CoreException` catch.
@@ -1150,7 +1138,12 @@ class PlaybackViewModel internal constructor(
      * of a retired one -- no load, no state update, no ending a session that isn't this one's.
      * [CoreException.StalePlaybackSession] is ignored the same way regardless.
      */
-    private fun maybeFallBackToTranscode(reason: String, failed: FailedTrackFfi): Boolean {
+    private fun maybeFallBackToTranscode(
+        reason: String,
+        failed: FailedTrackFfi,
+        why: String? = null,
+        error: PlaybackException? = null,
+    ): Boolean {
         if (!fallbackPossible()) return false
         // docs/18 §2.1: only the live owner falls back; a retired one has nothing left to save.
         val request = currentRequest
@@ -1158,7 +1151,7 @@ class PlaybackViewModel internal constructor(
         if (!ownershipOpen(request)) return false
         leaveGroup() // docs/28 §1: a transcode needs a stream of its own
         transcodeFallbackAttempted = true
-        sessionFallback = reason to failed
+        sessionFallback = SessionFallback(reason, failed, why ?: error?.errorCodeName ?: "unplayable", causeTag(error))
         clearReconnectState()
         sendTrack(TrackEvent.Fallback)
         return true
@@ -1319,8 +1312,9 @@ class PlaybackViewModel internal constructor(
     /** docs/18 §3.1: the plan's one Direct Play resolve, in its scope so an ended plan hears nothing. */
     private fun resolveTracks(effect: TrackEffect.Resolve) {
         val subject = currentPlan?.trackMemorySubject
+        val offered = effect.rows.filterNot { it.kind == TrackKindFfi.AUDIO && audioWouldEndPlayback(it.id) }
         planScope?.launch {
-            val decision = runCatchingCancellable { gateway.resolveTracks(subject, effect.rows) }.getOrNull()
+            val decision = runCatchingCancellable { gateway.resolveTracks(subject, offered) }.getOrNull()
             sendTrack(decision?.let { TrackEvent.Resolved(effect.session, it, effect.rows) } ?: TrackEvent.ResolveFailed(effect.session))
         }
     }
@@ -1333,7 +1327,7 @@ class PlaybackViewModel internal constructor(
     private fun negotiateTranscode(effect: TrackEffect.Negotiate) {
         val plan = currentPlan ?: return sendTrack(TrackEvent.Gone(effect.from, effect.sent))
         val fallback = sessionFallback
-        val reason = if (effect.cause == TranscodeCauseFfi.FALLBACK) fallback?.first.orEmpty() else plan.transcodeReason.orEmpty()
+        val reason = if (effect.cause == TranscodeCauseFfi.FALLBACK) fallback?.reason.orEmpty() else plan.transcodeReason.orEmpty()
         val ticks = _positionTicks.value
         val request = claimRequest()
         logRenegotiation(plan.itemId, effect.why, effect.sent)
@@ -1342,7 +1336,7 @@ class PlaybackViewModel internal constructor(
             // The native call can't be cancelled, so its result is always seen and disposed of.
             val negotiated = try {
                 withContext(NonCancellable) {
-                    gateway.prepareTranscodeFallback(plan.itemId, ticks, reason, effect.from, fallback?.second, effect.sent, effect.cause, request)
+                    gateway.prepareTranscodeFallback(plan.itemId, ticks, reason, effect.from, fallback?.failed, effect.sent, effect.cause, request)
                 }
             } catch (e: CoreException) {
                 val outcome = requestFailure(request, e, liveSession = owner is SessionOwner.Playing && !trackChoice.oldDied)
@@ -1376,21 +1370,23 @@ class PlaybackViewModel internal constructor(
      * Only a live session commits: its end idles [trackChoice], so a later Committed is stale.
      */
     private fun loadCommitted(plan: PlaybackPlan) {
-        val paused = !playerHolder.playWhenReady // load() resumes
         playerHolder.load(
             plan,
             tolerateMislabeledLevels = sessionTolerateMislabeledLevels,
             audioDecoderPreferences = sessionAudioDecoderPreferences,
             fullAssStyling = sessionFullAssStyling,
+            // Where the viewer is now, not where the negotiation began: a seek meanwhile counts.
+            start = LoadStart.At(_positionTicks.value),
+            // Set with the load: a play intent that flickers on would end a §9 end-clamp hold.
+            playWhenReady = playerHolder.playWhenReady,
         )
-        if (paused) playerHolder.pause()
-        playerHolder.setPlaybackRate(1f)
+        // docs/12 §12: passthrough audio plays at 1x and drops the player's rate, so the new stream is told it again.
+        playerHolder.setPlaybackRate(_state.value.playbackRate)
         currentPlan = plan
         logPlan(plan.itemId, plan)
         lastReportedPaused = null // the new session starts unpaused; it hears the real state
         clearReconnectState()
-        _positionTicks.value = plan.startPositionTicks
-        _state.update { it.copy(playMethod = plan.playMethod, transcodeReason = plan.transcodeReason, playbackRate = 1f) }
+        _state.update { it.copy(playMethod = plan.playMethod, transcodeReason = plan.transcodeReason) }
     }
 
     // Declared above `init`, which mints the first request: initializers run in source order.
@@ -1452,7 +1448,7 @@ class PlaybackViewModel internal constructor(
             is EndEffect.RecoverSeek -> {
                 AppGraph.diag.event("player.stallRecover") { ms("posMs", effect.positionMs) }
                 // Media3 ignores a seek to the very position it holds; a millisecond on makes it reset the renderers.
-                playerHolder.seekGroup(effect.positionMs + 1, null)
+                playerHolder.seekTo(effect.positionMs + 1)
             }
             is EndEffect.StopStuck -> {
                 AppGraph.diag.event("player.stalledForGood") {
@@ -1472,7 +1468,8 @@ class PlaybackViewModel internal constructor(
         // Cheap guard first (docs/18 §3): most decoder inits are a default Direct Play session
         // fallbackPossible() rejects outright, so isSoftwareOnly's MediaCodecList enumeration is skipped.
         if (fallbackPossible() && SoftwareDecoder.isSoftwareOnly(decoderName)) {
-            maybeFallBackToTranscode("Software video decoder $decoderName -- no hardware decoder on this TV", FailedTrackFfi.VIDEO)
+            val reason = "Software video decoder $decoderName -- no hardware decoder on this TV"
+            maybeFallBackToTranscode(reason, FailedTrackFfi.VIDEO, "software_decoder")
         }
     }
 
@@ -1608,15 +1605,7 @@ class PlaybackViewModel internal constructor(
                 // dispatcher hops into one. Not a coroutineScope (would defeat
                 // NonCancellable), so runCatching replaces structured-failure
                 // propagation for this child.
-                val settingsDeferred = async {
-                    try {
-                        settingsStore.load()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
+                val settingsDeferred = async { runCatchingCancellable { settingsStore.load() }.getOrNull() }
                 // docs/05 external: an explicit start position is never overruled by the server's saved one.
                 val plan = gateway.preparePlayback(
                     itemId,
@@ -1678,11 +1667,7 @@ class PlaybackViewModel internal constructor(
         bufferingTickerJob?.cancel() // leftover-job hygiene, see that field's own doc comment
         bufferingTickerJob = null
         clearSeekBufferingGrace()
-        reconnectJob?.cancel() // leftover-job hygiene, see that field's own doc comment
-        reconnectJob = null
-        reconnectAttempt = 0
-        reconnectElapsedMs = 0L
-        reconnectPositionTicks = null
+        clearReconnectState() // leftover-job hygiene, see [reconnectJob]'s own doc comment
         clearStillWatching()
         stillWatchingEvaluationPending = false
         endedWhileDeciding = false
@@ -1746,7 +1731,6 @@ class PlaybackViewModel internal constructor(
                 parentIndexNumber = plan.parentIndexNumber,
                 indexNumber = plan.indexNumber,
                 durationTicks = plan.runtimeTicks,
-                nextUp = null,
                 seekability = Seekability.UNKNOWN,
                 skipBackMs = skipBackMs,
                 skipForwardMs = skipForwardMs,
@@ -1767,6 +1751,7 @@ class PlaybackViewModel internal constructor(
                 miniPlayerEnabled = settings?.miniPlayerEnabled ?: false,
                 playbackRate = 1f,
                 nonDefaultTrackActive = false,
+                audioStreamIndex = null,
             )
         }
 
@@ -1920,7 +1905,6 @@ class PlaybackViewModel internal constructor(
 
                 val ticks = playerHolder.currentPositionTicks()
                 _positionTicks.value = ticks
-                _bufferedPositionTicks.value = playerHolder.bufferedPositionTicks()
                 refreshStatsSheetLive()
                 // Named on main: a report queued behind a stop never lands on the next session.
                 val reportTo = sessionOnScreen()
@@ -1940,7 +1924,8 @@ class PlaybackViewModel internal constructor(
                 when (val group = mode) {
                     // docs/28 §1: in a group the position feeds drift correction; next-up is off and only the host auto-skips.
                     is PlayerMode.Group -> {
-                        group.send { GroupEvent.Position(it, ticks) }
+                        // docs/28 §5: never while buffering, and read now: the report above may have waited.
+                        if (playerHolder.isPlaying) group.send { GroupEvent.Position(it, playerHolder.currentPositionTicks()) }
                         if (groupRole(group) == SyncPlayRole.HOST) evaluateAutoSkip(ticks)
                     }
                     // docs/12 §9: an end-clamped glide commit pauses without
@@ -2030,14 +2015,11 @@ class PlaybackViewModel internal constructor(
                     val decision = runCatchingCancellable { gateway.noteEpisodeFinished(clock.nowMs().toULong()) }
                         .getOrDefault(StillWatchingDecision.COUNTDOWN)
                     if (!scope.isCurrent()) return@launch // a newer session started meanwhile
+                    stillWatchingEvaluationPending = false
                     // docs/12 §9: a hold established during this await means the
                     // viewer already glided to the end clamp -- honour that over
                     // a decision computed before the hold existed.
-                    if (endClampHold) {
-                        stillWatchingEvaluationPending = false
-                        return@launch
-                    }
-                    stillWatchingEvaluationPending = false
+                    if (endClampHold) return@launch
                     // docs/31 §4.1.1: a list that gained a next while deciding moots the answer; an end met meanwhile plays the list's item.
                     val listNext = successorFor(ListStep.Next)
                     if (listNext is Successor.ListItem) {
@@ -2114,11 +2096,18 @@ class PlaybackViewModel internal constructor(
                 ),
             )
         }
-        // docs/18 preload: warm the next episode's handshake once, so autoplay's own prepare hits a
-        // fresh cache instead of negotiating cold.
+        // docs/18 §3: the next episode's handshake stays warm while its card shows, so autoplay and a late
+        // press both hit a fresh cache; bounded like a focused card's.
         if (preloadedNextUpItemId != next.id) {
             preloadedNextUpItemId = next.id
-            viewModelScope.launch { runCatchingCancellable { gateway.preloadPlayback(next.id, scope.accountEpoch) } }
+            viewModelScope.launch {
+                repeat(PRELOAD_MAX_FIRES) { fired ->
+                    if (!scope.isCurrent() || _state.value.nextUp?.card?.id != next.id) return@launch
+                    // In the mini player a repeat would evict the browsed card's preload; the core holds one.
+                    if (fired == 0 || !AppForeground.browsing.value) runCatchingCancellable { gateway.preloadPlayback(next.id, scope.accountEpoch) }
+                    delay(PRELOAD_REARM_MILLIS)
+                }
+            }
         }
     }
 
@@ -2190,6 +2179,9 @@ class PlaybackViewModel internal constructor(
         return SeekGuard.segmentDecision(SkipSegment.decision(kind, _state.value.skipSegmentActions), _state.value.seekability)
     }
 
+    /** docs/28 §1: this player's role in its group, `null` solo; the skip pill reads it. */
+    internal fun groupRole(): SyncPlayRole? = groupRole(mode)
+
     /**
      * AutoSkip driver (docs/12 §14): runs every tick alongside [evaluateNextUp]. When the
      * playhead is inside a segment whose [SkipSegment.decision] resolves to
@@ -2197,9 +2189,6 @@ class PlaybackViewModel internal constructor(
      * [PlaybackEvent.AutoSkipped] for the same Undo toast a manual skip shows. A no-op for
      * `PILL`/`NOTHING`, and, via [lastAutoSkipSegmentKey], for a segment already auto-skipped, and on an unseekable file.
      */
-    /** docs/28 §1: this player's role in its group, `null` solo; the skip pill reads it. */
-    internal fun groupRole(): SyncPlayRole? = groupRole(mode)
-
     private fun evaluateAutoSkip(positionTicks: Long) {
         // A transition this tick already started (the next-up countdown ran out at the
         // credits): nothing left to skip in a session being torn down.
@@ -2272,6 +2261,8 @@ class PlaybackViewModel internal constructor(
      */
     internal fun replaceItem(itemId: String, startFromBeginning: Boolean = false, startMs: Long? = null, queue: RemoteQueue? = null, tracks: TrackRequest? = null) {
         leaveGroup() // docs/28 §4: picking other content leaves the group first
+        // An explicit Play is the viewer answering, as on a fresh player.
+        viewModelScope.launch { runCatchingCancellable { gateway.resetStillWatching(clock.nowMs().toULong()) } }
         replace(itemId, startFromBeginning, startAt(startMs), queue, tracks)
     }
 
@@ -2298,6 +2289,19 @@ class PlaybackViewModel internal constructor(
      * than [playNext]'s countdown-gated card, so it works before the threshold is crossed.
      */
     internal fun playNextEpisode(): DropWhy? = walk(ListStep.Next, SyncPlayInput.Next)
+
+    /** docs/18 §3: negotiates what the OSD's Next or Previous would play; a group's queue is not this player's to guess. */
+    internal fun preloadStep(step: ListStep) {
+        val epoch = liveScope?.accountEpoch ?: return
+        // The next-up card holds the core's one preload; a stray Left under it must not evict that.
+        if (mode is PlayerMode.Group || _state.value.nextUp != null) return
+        val itemId = when (val to = successorFor(step)) {
+            is Successor.ListItem -> to.id
+            is Successor.Episode -> to.card.id
+            Successor.None -> return
+        }
+        viewModelScope.launch { runCatchingCancellable { gateway.preloadPlayback(itemId, epoch) } }
+    }
 
     /** docs/31 §4.1.1: a step plays its successor; with none it is [DropWhy.NotApplicable] for a remote. In a group the group's queue steps (docs/28 §4). */
     private fun walk(step: ListStep, group: SyncPlayInput): DropWhy? {
@@ -2336,7 +2340,8 @@ class PlaybackViewModel internal constructor(
             val dot = if (tracks.isEmpty) state.nonDefaultTrackActive else selected.nonDefault
             // docs/18 §3.2: derived once per dispatch, so a load's clear and the cached file's return publish as one frame.
             val cues = trackChoice.shownSidecar?.let(sidecarCache::get)
-            state.copy(nonDefaultTrackActive = dot, sidecarCues = cues, bitmapSubtitle = selectedBitmapText(tracks)).withTrackPicker { pickerState(rows, selected) }
+            val audio = (remoteFacts(trackChoice, remoteList) as? ReportFactsFfi.Video)?.audio
+            state.copy(nonDefaultTrackActive = dot, audioStreamIndex = audio, sidecarCues = cues, bitmapSubtitle = selectedBitmapText(tracks)).withTrackPicker { pickerState(rows, selected) }
         }
         // docs/12 §16: a delay means something only while a real subtitle (embedded or sidecar, never burn-in) is selected.
         if (!tracks.isEmpty && selected.text < 0) closeSubtitleDelay()
@@ -2384,7 +2389,7 @@ class PlaybackViewModel internal constructor(
         sidecarStatus[index] = SidecarStatus.LOADING
         sidecarJob?.cancel()
         sidecarJob = scope.launch {
-            val loaded = try {
+            val loaded = runCatchingCancellable {
                 if (styled != null) {
                     gateway.loadAssSidecar(session, index, styled.overlay, styled.key, styled.item)
                 } else {
@@ -2392,11 +2397,7 @@ class PlaybackViewModel internal constructor(
                     if (cues != null) sidecarCache[index] = cues
                     cues != null
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                false
-            }
+            }.getOrDefault(false)
             if (loaded) sidecarStatus.remove(index)
             sendTrack(TrackEvent.SidecarFetched(session, index, loaded))
         }
@@ -2438,12 +2439,21 @@ class PlaybackViewModel internal constructor(
         else -> TrackEvent.Gate.SOLO
     }
 
+    /** docs/18 §3.1: where no transcode is allowed, switching to audio this TV can't decode would close the player. */
+    private fun audioWouldEndPlayback(id: Long): Boolean {
+        // The plan's own permission, not [fallbackPossible]: a pick while Auto's fallback negotiates still counts.
+        val plan = currentPlan ?: return false
+        return plan.playMethod == PlayMethodFfi.DIRECT_PLAY && !plan.transcodeFallbackAllowed &&
+            LocalPlayability.undecodable(playerHolder.currentTracks ?: Tracks.EMPTY, id)
+    }
+
     /** Chooses [id] as the audio track (docs/09 slice 3b); a no-op for an id no row on screen carries. [byUser] false: a hint, not remembered. */
     fun chooseAudio(id: Long, byUser: Boolean = true) {
         val tracks = playerHolder.currentTracks ?: return
         val input = streamRowIndexOf(id)?.let { TrackEvent.AudioInput.Stream(it) }
             ?: rowsOnScreen(tracks).firstOrNull { it.kind == TrackKindFfi.AUDIO && it.id == id }?.let { TrackEvent.AudioInput.Player(it) }
             ?: return
+        if (audioWouldEndPlayback(id)) return _state.update { it.copy(trackChangeFailed = true) }
         sendTrack(TrackEvent.PickAudio(input, pickGate(), byUser))
     }
 
@@ -2547,7 +2557,8 @@ class PlaybackViewModel internal constructor(
 
         if (ProgressReportGate.shouldReportPaused(lastReportedPaused, isPaused)) {
             lastReportedPaused = isPaused
-            sessionOnScreen()?.let { reportTo ->
+            // An ended session's stop is on its way; the cleared player's state is not news about it.
+            sessionOnScreen()?.takeIf { liveScope != null }?.let { reportTo ->
                 reports.send { gateway.reportPaused(reportTo, isPaused) }
             }
         }
@@ -2565,6 +2576,9 @@ class PlaybackViewModel internal constructor(
      * shown: it must stay up until answered or timed out.
      */
     private fun handlePlaybackEnded() {
+        // A seek can reach the end before the next tick opens the card: decide now (docs/12 §13).
+        val undecided = autoplayEnabled && mode == PlayerMode.Solo && !endClampHold && _state.value.nextUp == null
+        if (undecided) liveScope?.let { scope -> _state.value.durationTicks?.let { evaluateNextUp(scope, it) } }
         if (_state.value.stillWatching != null) return
         // docs/31 §4.1.1 (approved Q2): a remote list plays on at a natural end, before any card or decision.
         val listNext = successorFor(ListStep.Next)
@@ -2742,28 +2756,33 @@ class PlaybackViewModel internal constructor(
      */
     private fun performSeek(deltaMs: Long, extraClampMs: Long? = null): Long? {
         if (!seekAllowed()) return null
-        val group = mode as? PlayerMode.Group
-        // docs/28 §4: a group tap adds to its newest ask still on its way, else to the player, which a group seek moves at once.
-        val currentMs = PlaybackTicks.ticksToMs(group?.let { it.pendingSeeks.lastOrNull() ?: playerHolder.currentPositionTicks() } ?: _positionTicks.value)
+        val currentMs = PlaybackTicks.ticksToMs(seekBaseTicks())
         val durationMs = _state.value.durationTicks?.let { PlaybackTicks.ticksToMs(it) }
         var targetMs = SeekMath.clampSeekTarget(currentMs, deltaMs, durationMs)
         val boundByExtraClamp = extraClampMs != null && targetMs > extraClampMs
         if (boundByExtraClamp) targetMs = extraClampMs
-        // docs/28 §4: the target goes to the group, and glide still tracks it while the player waits.
-        if (group != null) {
-            val targetTicks = PlaybackTicks.msToTicks(targetMs)
-            group.request(SyncPlayInput.Seek(targetTicks))
-            mode = group.copy(pendingSeeks = group.pendingSeeks + targetTicks)
-            return targetMs
-        }
-
-        beginSeekBufferingGrace()
-        // The player clamps a raw delta against its own exact live position; only re-derive the
-        // delta here when the extra clamp binds, the one case the target needs a bound it lacks.
-        playerHolder.seekBy(if (boundByExtraClamp) targetMs - currentMs else deltaMs)
-        _positionTicks.value = PlaybackTicks.msToTicks(targetMs)
-        noteHoldSeekTarget(targetMs)
+        issueSeek(targetMs, deltaMs.takeUnless { boundByExtraClamp })
         return targetMs
+    }
+
+    /** docs/28 §4: where the next seek counts from: in a group the newest ask still on its way, else the player. */
+    private fun seekBaseTicks(): Long =
+        (mode as? PlayerMode.Group)?.let { group ->
+            group.pendingSeeks.lastOrNull()?.takeIf { monotonicClock.nowMs() - group.askedAtMs < ASK_LIFETIME_MS } ?: playerHolder.currentPositionTicks()
+        } ?: _positionTicks.value
+
+    /** The one seek to [targetMs]; [byMs] only for a solo skip, which the player adds to its exact position. */
+    private fun issueSeek(targetMs: Long, byMs: Long? = null) {
+        val ticks = PlaybackTicks.msToTicks(targetMs)
+        (mode as? PlayerMode.Group)?.let { group ->
+            group.request(SyncPlayInput.Seek(ticks))
+            mode = group.copy(pendingSeeks = group.pendingSeeks + ticks, askedAtMs = monotonicClock.nowMs())
+            return
+        }
+        beginSeekBufferingGrace()
+        if (byMs != null) playerHolder.seekBy(byMs) else playerHolder.seekTo(targetMs)
+        _positionTicks.value = ticks
+        noteHoldSeekTarget(targetMs)
     }
 
     /** While the end-clamp hold is active, a seek landing strictly below the clamp becomes the
@@ -2840,26 +2859,16 @@ class PlaybackViewModel internal constructor(
 
     /**
      * Seeks straight to [targetTicks] -- the shared primitive behind
-     * [jumpToChapter]/[skipSegment]/[undoSkip]. Computes the equivalent delta against
-     * [_positionTicks] and clamps it, since [PlaybackPlayer] has no absolute-seek entry point; the
-     * clamp is defensive since every target already comes from server data inside this item's
-     * duration. Updates [_positionTicks] optimistically so the OSD moves immediately, and keeps
-     * [endHoldReportTicks] current while [endClampHold] is active. `false` (nothing moved) when the
-     * file is unseekable (docs/12 §9).
+     * [jumpToChapter]/[skipSegment]/[undoSkip]. An exact target, never a delta: [_positionTicks]
+     * trails the player by up to a tick. The clamp is defensive since every target already comes
+     * from server data inside this item's duration. Updates [_positionTicks] optimistically so the
+     * OSD moves immediately, and keeps [endHoldReportTicks] current while [endClampHold] is active.
+     * `false` (nothing moved) when the file is unseekable (docs/12 §9).
      */
     private fun seekToAbsoluteTicks(targetTicks: Long): Boolean {
         if (!seekAllowed()) return false
-        val currentMs = PlaybackTicks.ticksToMs(_positionTicks.value)
         val durationMs = _state.value.durationTicks?.let { PlaybackTicks.ticksToMs(it) }
-        val targetMs = SeekMath.clampSeekTarget(currentMs, PlaybackTicks.ticksToMs(targetTicks) - currentMs, durationMs)
-        (mode as? PlayerMode.Group)?.let { group ->
-            group.request(SyncPlayInput.Seek(PlaybackTicks.msToTicks(targetMs)))
-            return true
-        }
-        beginSeekBufferingGrace()
-        playerHolder.seekBy(targetMs - currentMs)
-        _positionTicks.value = PlaybackTicks.msToTicks(targetMs)
-        noteHoldSeekTarget(targetMs)
+        issueSeek(SeekMath.clampSeekTarget(0L, PlaybackTicks.ticksToMs(targetTicks), durationMs))
         return true
     }
 
@@ -2868,7 +2877,7 @@ class PlaybackViewModel internal constructor(
      * if nothing happened.
      */
     fun jumpToChapter(forward: Boolean): Long? {
-        val target = Chapters.jumpTargetTicks(_state.value.chapters, _positionTicks.value, forward) ?: return null
+        val target = Chapters.jumpTargetTicks(_state.value.chapters, seekBaseTicks(), forward) ?: return null
         if (!seekToAbsoluteTicks(target)) return null
         return target
     }
@@ -2974,13 +2983,13 @@ class PlaybackViewModel internal constructor(
         }
     }
 
-    /** Opens the playback stats sheet (docs/12 §17): a no-op if [playbackOsdDetail] hasn't resolved
-     * yet. Static content is built directly by [tv.jellybeam.player.PlaybackScreen] via
+    /** Opens the playback stats sheet (docs/12 §17): a no-op if [PlaybackUiState.playbackStatsDetail]
+     * hasn't resolved yet. Static content is built directly by [tv.jellybeam.player.PlaybackScreen] via
      * [StatsSheetFormat.build]; this only seeds the live half, refreshed by
      * [refreshStatsSheetLive].
      */
     fun openInfoOverlay() {
-        if (playbackOsdDetail == null) return
+        if (_state.value.playbackStatsDetail == null) return
         open(OpenSurface.Stats(playerHolder.livePlaybackStats()))
     }
 
@@ -2988,13 +2997,7 @@ class PlaybackViewModel internal constructor(
      * background reaches the running session; a failed read keeps the current style. */
     fun refreshSubtitleStyle() {
         viewModelScope.launch {
-            val settings = try {
-                settingsStore.load()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                return@launch
-            }
+            val settings = runCatchingCancellable { settingsStore.load() }.getOrNull() ?: return@launch
             _state.update { it.copy(subtitleStyle = settings.subtitleStyle()) }
         }
     }
@@ -3011,10 +3014,15 @@ class PlaybackViewModel internal constructor(
     fun currentSubtitleSelection(): Pair<String?, Int> {
         val tracks = playerHolder.currentTracks ?: return null to 0
         val rows = rowsOnScreen(tracks)
-        val subtitles = shownTextRows(rows)
+        // Every row the picker lists, a burned-in one too.
+        val subtitles = rows.filter { it.kind == TrackKindFfi.SUBTITLE }
         val shownId = selection(trackChoice, rows).text
         val selected = subtitles.firstOrNull { it.id == shownId }
-        val title = selected?.let { TrackChoiceText.label(strings, it, subtitles.indexOf(it)) }
+        // Numbered as the picker does, which counts a burnable stream and a shown track apart.
+        val title = selected?.let { row ->
+            val group = subtitles.filter { (streamRowIndexOf(it.id) == null) == (streamRowIndexOf(row.id) == null) }
+            TrackChoiceText.label(strings, row, group.indexOf(row))
+        }
         return title to subtitles.size
     }
 
@@ -3027,13 +3035,9 @@ class PlaybackViewModel internal constructor(
         val scope = liveScope ?: return
         open(OpenSurface.LibraryInfo(LibraryInfoOverlayState.Loading))
         libraryInfoJob = viewModelScope.launch {
-            val result = try {
+            val result = runCatchingCancellable {
                 LibraryInfoOverlayState.Content(LibraryInfoFormat.buildSheet(strings, gateway.getItemDetail(scope.itemId, scope.accountEpoch)))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                LibraryInfoOverlayState.Unavailable
-            }
+            }.getOrDefault(LibraryInfoOverlayState.Unavailable)
             ensureActive()
             if (!scope.isCurrent()) return@launch
             replaceSurface { if (it is OpenSurface.LibraryInfo) OpenSurface.LibraryInfo(result) else it }
@@ -3125,6 +3129,8 @@ class PlaybackViewModel internal constructor(
         // A stopped player reads 0:00, so a still-fed sidecar would flash its first cue; the end hides it.
         sendTrack(TrackEvent.SessionEnded)
         clearStillWatching()
+        // Gone with its session: Back on a card left up would promise to dismiss what already began.
+        _state.update { it.copy(nextUp = null) }
         closeSurface()
     }
 
@@ -3165,20 +3171,21 @@ class PlaybackViewModel internal constructor(
         endSessionOnce(keep = null) { id -> id?.let { reportScope.launch { runCatchingCancellable { gateway.abandonPlayback(it) } } } }
     }
 
+    /** docs/18 §1: the player's own fatal error, [code] being Media3's name for it. */
+    private fun failPlayback(code: String, httpStatus: Int? = null, error: Throwable? = null) {
+        finishAfterFatalPlaybackError(code, error)
+        _events.tryEmit(PlaybackEvent.FinishWithMessage(fatalPlaybackMessage(strings, code, currentPlan, httpStatus)))
+    }
+
     /** A failure before playback ever became active has no trustworthy position, so it abandons;
      * once active, the position is real and a final Stopped report preserves it like Back/HOME
      * does.
      */
-    /** docs/18 §1: the player's own fatal error, [code] being Media3's name for it. */
-    private fun failPlayback(code: String, httpStatus: Int? = null) {
-        finishAfterFatalPlaybackError(code)
-        _events.tryEmit(PlaybackEvent.FinishWithMessage(fatalPlaybackMessage(strings, code, currentPlan, httpStatus)))
-    }
-
-    private fun finishAfterFatalPlaybackError(errorCode: String) {
+    private fun finishAfterFatalPlaybackError(errorCode: String, error: Throwable? = null) {
         // docs/21 §2.1: one line per fatal error, before deciding stop vs. abandon.
         AppGraph.diag.event("player.error") {
             tag("code", errorCode)
+            causeTag(error)?.let { tag("chain", it) }
             ms("posMs", PlaybackTicks.ticksToMs(_positionTicks.value))
         }
         failGroupMode()
@@ -3199,26 +3206,5 @@ class PlaybackViewModel internal constructor(
             if (playerHolder.onEndInput === endInput) playerHolder.onEndInput = null
         }
         stopPlaybackOnce()
-    }
-}
-
-class PlaybackViewModelFactory internal constructor(
-    private val gateway: CoreGateway,
-    private val playerHolder: PlaybackPlayer,
-    private val itemId: String,
-    private val startFromBeginning: Boolean = false,
-    private val strings: UiStrings,
-    private val sheetFetcher: SheetFetcher? = null,
-    private val forGroup: Boolean = false,
-    private val startMs: Long? = null,
-    private val remoteQueue: RemoteQueue? = null,
-    private val trackRequest: TrackRequest? = null,
-) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(PlaybackViewModel::class.java))
-        return PlaybackViewModel(gateway, playerHolder, itemId, strings, startFromBeginning = startFromBeginning, sheetFetcher = sheetFetcher, forGroup = forGroup, startMs = startMs,
-            remoteQueue = remoteQueue, trackRequest = trackRequest,
-        ) as T
     }
 }

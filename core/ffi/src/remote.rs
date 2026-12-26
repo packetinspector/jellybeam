@@ -2,6 +2,7 @@
 //! ([`CapsLink`], docs/31 §3), the commands it hands to Kotlin's [`RemoteControlListener`]
 //! (§9), and the Play enrichment that resolves a Play's items before delivery (§4.1).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use chrono::{DateTime, Utc};
@@ -653,22 +654,64 @@ impl Resolved {
     }
 }
 
-/// docs/31 §4.1: the Play's ids classified (installed mirror first, one targeted lookup per miss
-/// carrying the live song fields), then each item of the start item's family resolved; an
+/// The rows of `ids` the installed mirror holds, then the rest from the server, 100 ids a request
+/// carrying the live song fields, so a Play of many ids doesn't wait on one round trip each.
+/// Matched by id, never by place: the server answers in its own order. A miss is absent.
+async fn lookup_items(
+    client: &jellyfin_api::JellyfinClient,
+    mirror: &Mirror,
+    ids: &[String],
+) -> HashMap<String, BaseItemDto> {
+    let (owned, wanted) = (mirror.clone(), ids.to_vec());
+    let mut found = tokio::task::spawn_blocking(move || owned.items(&wanted))
+        .await
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    let missing: Vec<String> = ids
+        .iter()
+        .filter(|id| !found.contains_key(*id) && seen.insert(*id))
+        .cloned()
+        .collect();
+    for chunk in missing.chunks(100) {
+        let query = ItemQuery {
+            ids: chunk.to_vec(),
+            limit: chunk.len() as u32,
+            fields: live_children_fields(),
+            enable_user_data: Some(true),
+            ..ItemQuery::default()
+        };
+        match client.get_items(&query).await {
+            Ok(page) => found.extend(
+                page.items
+                    .into_iter()
+                    .filter_map(|dto| Some((dto.id?.to_string(), dto))),
+            ),
+            Err(e) => tracing::warn!(error = %e, "remote play: item lookup failed"),
+        }
+    }
+    found
+}
+
+/// docs/31 §4.1: the Play's ids classified by [`lookup_items`], then each item of the start item's family resolved; an
 /// Instant Mix resolves only its seed. `None`, with one diag line, when the start item plays nothing.
 async fn enrich_play(
     client: jellyfin_api::JellyfinClient,
     mirror: Mirror,
     request: PlayRequest,
 ) -> Option<RemoteCommandFfi> {
-    let fields = live_children_fields();
-    let mut items = Vec::with_capacity(request.item_ids.len());
-    for id in request.item_ids.iter().map(|id| canonicalize_item_id(id)) {
-        let dto = JellybeamCore::fetch_item_dto_async(&client, &mirror, &id, &fields)
-            .await
-            .ok();
-        items.push((id, dto));
-    }
+    let ids: Vec<String> = request
+        .item_ids
+        .iter()
+        .map(|id| canonicalize_item_id(id))
+        .collect();
+    let found = lookup_items(&client, &mirror, &ids).await;
+    let mut items: Vec<(String, Option<BaseItemDto>)> = ids
+        .into_iter()
+        .map(|id| {
+            let dto = found.get(&id).cloned();
+            (id, dto)
+        })
+        .collect();
     let start = start_slot(&request, items.len());
     let music = items
         .get(start)
@@ -1357,7 +1400,12 @@ mod tests {
 
     /// Serves `id`'s DTO to the classification lookup (`ids=`), which misses the empty mirror.
     fn serve_item(mock: &RouteMockServer, id: &str, dto: serde_json::Value) {
-        mock.route_with_query("GET", "/Items", &format!("ids={id}"), 200, &page(vec![dto]));
+        serve_items(mock, id, vec![dto]);
+    }
+
+    /// Answers the one lookup of several missing ids, whose first is `first`, with `dtos`.
+    fn serve_items(mock: &RouteMockServer, first: &str, dtos: Vec<serde_json::Value>) {
+        mock.route_with_query("GET", "/Items", &format!("ids={first}"), 200, &page(dtos));
     }
 
     /// Runs one Play's enrichment against `mock` over an empty mirror.
@@ -1525,8 +1573,10 @@ mod tests {
         for (kind, id, seed) in rows {
             let fixture = remote_enrich_fixture();
             let mock = &fixture.2;
-            serve_item(mock, id, serde_json::json!({ "Id": id, "Type": kind }));
-            serve_item(mock, SONG, track(1, 1, 1));
+            let mut song = track(1, 1, 1);
+            song["Id"] = SONG.into();
+            let seed_item = serde_json::json!({ "Id": id, "Type": kind });
+            serve_items(mock, SONG, vec![song, seed_item]);
 
             let play =
                 enrich(&fixture, &[SONG, id], Some(1), PlayCommand::PlayInstantMix).expect("plays");
@@ -1537,7 +1587,7 @@ mod tests {
             );
             assert_eq!(play.start_index, 0, "{kind}");
             let log = mock.log_snapshot();
-            assert_eq!(log.len(), 2, "{kind}: only the two lookups: {log:?}");
+            assert_eq!(log.len(), 1, "{kind}: only the lookup: {log:?}");
         }
     }
 
@@ -1566,12 +1616,8 @@ mod tests {
         let mock = &fixture.2;
         let mut song = track(9, 1, 1);
         song["Id"] = SONG.into();
-        serve_item(mock, SONG, song);
-        serve_item(
-            mock,
-            PLAYLIST,
-            serde_json::json!({ "Id": PLAYLIST, "Type": "Playlist" }),
-        );
+        let playlist = serde_json::json!({ "Id": PLAYLIST, "Type": "Playlist" });
+        serve_items(mock, SONG, vec![song, playlist]);
         let entries = vec![track(4, 1, 1), track(2, 1, 1)];
         mock.route(
             "GET",
@@ -1598,16 +1644,9 @@ mod tests {
     fn a_box_set_miss_plays_its_video_members_from_one_request() {
         let fixture = remote_enrich_fixture();
         let mock = &fixture.2;
-        serve_item(
-            mock,
-            ALBUM,
-            serde_json::json!({ "Id": ALBUM, "Type": "MusicAlbum" }),
-        );
-        serve_item(
-            mock,
-            BOXSET,
-            serde_json::json!({ "Id": BOXSET, "Type": "BoxSet" }),
-        );
+        let album = serde_json::json!({ "Id": ALBUM, "Type": "MusicAlbum" });
+        let box_set = serde_json::json!({ "Id": BOXSET, "Type": "BoxSet" });
+        serve_items(mock, ALBUM, vec![album, box_set]);
         let members = vec![
             serde_json::json!({ "Id": "00000000-0000-4000-8000-000000000b02", "Type": "Movie" }),
             serde_json::json!({ "Id": "00000000-0000-4000-8000-000000000b03", "Type": "Series" }),
@@ -1759,9 +1798,9 @@ mod tests {
     fn a_start_item_that_plays_nothing_expands_no_other_id_and_logs_once() {
         let fixture = remote_enrich_fixture();
         let mock = &fixture.2;
-        for (id, kind) in [(SERIES, "Series"), (SEASON, "Season"), (BOXSET, "BoxSet")] {
-            serve_item(mock, id, serde_json::json!({ "Id": id, "Type": kind }));
-        }
+        let kinds = [(SERIES, "Series"), (SEASON, "Season"), (BOXSET, "BoxSet")];
+        let dtos = kinds.map(|(id, kind)| serde_json::json!({ "Id": id, "Type": kind }));
+        serve_items(mock, SERIES, dtos.to_vec());
         let warns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let play = tracing::subscriber::with_default(WarnCounter(warns.clone()), || {
@@ -1776,7 +1815,7 @@ mod tests {
 
         assert!(play.is_none());
         let log = mock.log_snapshot();
-        assert_eq!(log.len(), 3, "only the three lookups: {log:?}");
+        assert_eq!(log.len(), 1, "only the lookup: {log:?}");
         assert!(requests_containing(mock, "parentId=").is_empty(), "{log:?}");
         assert_eq!(warns.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -1828,5 +1867,22 @@ mod tests {
         for (dto, class) in rows {
             assert_eq!(ItemClass::of(&dto), class, "{:?}", dto.type_);
         }
+    }
+
+    /// docs/31 §4.1: every id the mirror lacks is read in one request, whatever order it answers
+    /// in, and a repeated id still plays twice.
+    #[test]
+    fn a_plays_missing_ids_cost_one_lookup() {
+        let fixture = remote_enrich_fixture();
+        let mock = &fixture.2;
+        let [a, b, c] =
+            ["f1", "f2", "f3"].map(|n| format!("00000000-0000-4000-8000-0000000000{n}"));
+        let movie = |id: &String| serde_json::json!({ "Id": id, "Type": "Movie" });
+        let body = page(vec![movie(&c), movie(&a), movie(&b)]);
+        mock.route("GET", "/Items", 200, body);
+        let play = enrich(&fixture, &[&a, &b, &a, &c], None, PlayCommand::PlayNow).expect("plays");
+        let ids = [&a, &b, &a, &c].map(String::clone).to_vec();
+        assert!(matches!(play.items, RemoteItems::Video { ids: got } if got == ids));
+        assert_eq!(mock.log_snapshot().len(), 1, "{:?}", mock.log_snapshot());
     }
 }

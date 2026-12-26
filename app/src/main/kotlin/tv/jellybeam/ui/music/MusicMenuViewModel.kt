@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.music
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -130,7 +129,7 @@ internal class MusicMenuViewModel(
         _state.update { it.copy(level = MusicMenuLevel.AllPlaylists, all = PlaylistsLoad.Loading) }
         reads?.cancel()
         reads = viewModelScope.launch {
-            val all = runCatchingCancellable { readPages(0, Int.MAX_VALUE) { o, l -> gateway.playlists(o, l) } }.getOrNull()
+            val all = runCatchingCancellable { readPages(0, Int.MAX_VALUE, Card::id) { o, l -> gateway.playlists(o, l) } }.getOrNull()
             _state.update { it.copy(all = all?.let { read -> PlaylistsLoad.Ready(read.rows) } ?: PlaylistsLoad.Failed) }
         }
     }
@@ -174,15 +173,5 @@ internal class MusicMenuViewModel(
             val ok = runCatchingCancellable { call() }.isSuccess
             withContext(main) { confirm(if (ok) PlaylistOutcome.Added(playlist, again) else PlaylistOutcome.Failed(playlist)) }
         }
-    }
-
-    class Factory(
-        private val gateway: CoreGateway,
-        private val writes: CoroutineScope,
-        private val favorited: (String, Boolean) -> Unit,
-        private val confirm: (PlaylistOutcome) -> Unit,
-    ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = MusicMenuViewModel(gateway, writes, favorited, confirm) as T
     }
 }

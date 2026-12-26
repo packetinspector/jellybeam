@@ -124,6 +124,8 @@ import tv.jellybeam.i18n.uppercaseUi
 import tv.jellybeam.perf.PerfLog
 import tv.jellybeam.player.PlaybackActivity
 import tv.jellybeam.ui.common.ActiveWhileTop
+import tv.jellybeam.ui.common.canOpenTrailer
+import tv.jellybeam.ui.common.liveMaxHeight
 import tv.jellybeam.ui.common.openTrailer
 import tv.jellybeam.ui.common.rememberMinuteClock
 import tv.jellybeam.ui.discover.DISCOVER_PAGE_MARGIN
@@ -137,6 +139,7 @@ import tv.jellybeam.ui.cards.CardFormatting
 import tv.jellybeam.ui.cards.POSTER_CELL_WIDTH
 import tv.jellybeam.ui.cards.PosterCard
 import tv.jellybeam.ui.cards.PreloadOnDwell
+import tv.jellybeam.ui.cards.RetargetPreload
 import tv.jellybeam.ui.cards.ShelfEntry
 import tv.jellybeam.ui.cards.focusRing
 import tv.jellybeam.ui.cards.rememberHeaderPageBringIntoViewSpec
@@ -157,6 +160,7 @@ import tv.jellybeam.ui.focus.restoreOnRefresh
 import tv.jellybeam.ui.focus.rememberFocusMemory
 import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
 import tv.jellybeam.ui.focus.requestFocusWithRetry
+import tv.jellybeam.ui.focus.scrollToKey
 import tv.jellybeam.ui.theme.BackdropScrim
 import tv.jellybeam.ui.theme.DETAIL_HORIZONTAL_SCRIM_STOPS
 import tv.jellybeam.ui.theme.DETAIL_VERTICAL_SCRIM_STOPS
@@ -296,10 +300,11 @@ fun DetailScreen(
     onRemoved: () -> Unit = {},
     /** docs/28 §1: opens the lobby holding this item id from that resume position. */
     onWatchTogether: (String, Long) -> Unit = { _, _ -> },
-    viewModel: DetailViewModel = viewModel(
-        key = "detail-${card.id}",
-        factory = DetailViewModelFactory(AppGraph.gateway, card, AppGraph.strings, LocalContext.current.applicationContext),
-    ),
+    viewModel: DetailViewModel = LocalContext.current.applicationContext.let { appContext ->
+        viewModel(key = "detail-${card.id}") {
+            DetailViewModel(AppGraph.gateway, card, AppGraph.strings, canOpenTrailer = { canOpenTrailer(appContext, it) })
+        }
+    },
 ) {
     val focusGate = LocalFocusGate.current
     // Read only through [slice]s here and whole in [DetailPage], so a data arrival recomposes the
@@ -472,7 +477,6 @@ fun DetailScreen(
                 offsetX = { panelOffsetX },
                 isTop = isTop,
                 onRunAction = viewModel::runAction,
-                onEnterCollections = viewModel::enterCollections,
                 onSelectCollection = viewModel::selectCollection,
                 onBackFromCollections = viewModel::backFromCollections,
                 onSelectExtra = viewModel::selectExtra,
@@ -640,19 +644,11 @@ private fun EpisodeDetailScreen(
     // contract.
     val castListState = remember(card.id) { LazyListState() }
     SideEffect {
-        memory.scrollTo = { key ->
-            val personId = key.removePrefix("person:")
-            val index = if (personId != key) castMembers.indexOfFirst { it.id == personId } else -1
-            if (index >= 0) {
-                castListState.scrollToItem(index)
-                true
-            } else {
-                false
-            }
-        }
+        memory.scrollTo = { key -> castListState.scrollToKey(key, "person:", castMembers) { it.id } }
     }
     // docs/23-detail-layout-rules.md Rule 2's full-synopsis panel.
     var synopsisOpen by remember(card.id) { mutableStateOf(false) }
+    val synopsisRequester = remember { FocusRequester() }
     val synopsisScope = rememberCoroutineScope()
     // docs/11 §Loading state: the lower band is present while either of its cells is loading or
     // has content, decided from region states (not raw data) so Up Next never shifts when the
@@ -682,7 +678,10 @@ private fun EpisodeDetailScreen(
     FocusRestorer(
         memory = memory,
         isTop = isTop,
+        // docs/15 §4.1: the open action panel seeds itself; its close lands on what opened it.
+        ready = !panelOpen,
         fallback = episodeFallback,
+        modal = { if (synopsisOpen) synopsisRequester.asFocusTarget() else null },
         tag = "detail-episode",
     )
 
@@ -783,7 +782,6 @@ private fun EpisodeDetailScreen(
             DetailBackdropImage(card = card, artSource = artSource, height = EPISODE_BACKDROP_HEIGHT)
             BackdropScrim(
                 modifier = Modifier.fillMaxWidth().height(EPISODE_BACKDROP_HEIGHT),
-                textColumnSide = Alignment.Start,
                 horizontalStops = DETAIL_HORIZONTAL_SCRIM_STOPS,
                 verticalStops = EPISODE_VERTICAL_SCRIM_STOPS,
             )
@@ -836,12 +834,10 @@ private fun EpisodeDetailScreen(
                             episodeHeaderBottomPx = it.boundsInRoot().bottom + episodeScrollState.value
                         },
                     ) {
-                        EpisodeActionRow(
-                            card = card,
+                        DetailActionRow(
                             action = primaryAction,
-                            seedTarget = seedTarget,
-                            focusRequester = initialFocusRequester,
-                            doorFocusRequester = doorFocusRequester,
+                            focusRequester = if (seedTarget == DetailFormatting.FocusSeedTarget.PRIMARY) initialFocusRequester else null,
+                            doorFocusRequester = if (seedTarget == DetailFormatting.FocusSeedTarget.SECONDARY) doorFocusRequester else null,
                             memory = memory,
                             onOpenMenu = { memory.captureInvoker(); viewModel.openMenu() },
                         )
@@ -923,6 +919,7 @@ private fun EpisodeDetailScreen(
                 synopsisScope.launch { memory.placeByKeys(listOf(OVERVIEW_MORE_KEY), focusGate) }
             },
             isTop = isTop,
+            requester = synopsisRequester,
         )
     }
     }
@@ -931,52 +928,6 @@ private fun EpisodeDetailScreen(
 
 // The Episode text column's gap (Movie/Series use 11dp; this page has two more rows to fit).
 private val EPISODE_TEXT_GAP = 8.dp
-
-/**
- * §2 item 3's Episode button row, docs/19 rules 1-2: Resume/Play, then the `···` door at position
- * two. The door renders unconditionally, even with no primary action, so this row is never empty.
- * [focusRequester] seeds the primary pill when [seedTarget] is PRIMARY; [doorFocusRequester] seeds
- * the door otherwise.
- */
-@Composable
-private fun EpisodeActionRow(
-    card: Card,
-    action: DetailFormatting.PrimaryAction,
-    seedTarget: DetailFormatting.FocusSeedTarget,
-    focusRequester: FocusRequester,
-    doorFocusRequester: FocusRequester,
-    memory: FocusMemory,
-    onOpenMenu: () -> Unit,
-) {
-    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (action != DetailFormatting.PrimaryAction.None) {
-            val label = when (action) {
-                is DetailFormatting.PrimaryAction.Playable -> action.label
-                is DetailFormatting.PrimaryAction.Unavailable -> action.label
-                DetailFormatting.PrimaryAction.None -> ""
-            }
-            PrimaryPillButton(
-                label = label,
-                enabled = action is DetailFormatting.PrimaryAction.Playable,
-                onClick = {
-                    if (action is DetailFormatting.PrimaryAction.Playable) {
-                        PerfLog.markStartup("playback.click")
-                        PlaybackActivity.launch(action.targetId)
-                    }
-                },
-                memory = memory,
-                key = "action:primary",
-                focusRequester = if (seedTarget == DetailFormatting.FocusSeedTarget.PRIMARY) focusRequester else null,
-                preloadItemId = (action as? DetailFormatting.PrimaryAction.Playable)?.targetId,
-            )
-        }
-        MenuDoorPill(
-            onOpen = onOpenMenu,
-            memory = memory,
-            focusRequester = if (seedTarget == DetailFormatting.FocusSeedTarget.SECONDARY) doorFocusRequester else null,
-        )
-    }
-}
 
 // Shrunk from 122x69dp now that the panel flows in the lower band rather than floating over the
 // backdrop.
@@ -1134,6 +1085,11 @@ private fun SeriesDetailScreen(
         DetailFormatting.FocusSeedTarget.NONE -> doorFocusRequester
     }
 
+    // docs/23-detail-layout-rules.md Rule 2's full-synopsis panel.
+    var synopsisOpen by remember(card.id) { mutableStateOf(false) }
+    val synopsisRequester = remember { FocusRequester() }
+    val synopsisScope = rememberCoroutineScope()
+
     // docs/15 §5: one shared restore mechanism. [selectedKey] (§2 rule 2) yields to the primary
     // pill on a fresh entry (§2 rule 3); the chip is the target only when no pill exists.
     // Hoisted so [FocusRestorer] (becoming-top) and the refresh guard below (same-composition)
@@ -1142,12 +1098,14 @@ private fun SeriesDetailScreen(
     FocusRestorer(
         memory = memory,
         isTop = isTop,
-        ready = seedDecision != null,
+        // docs/15 §4.1: the open action panel seeds itself; its close lands on what opened it.
+        ready = seedDecision != null && !panelOpen,
         selectedKey = {
             if (seedDecision == DetailFormatting.FocusSeedTarget.PRIMARY) null
             else selectedSeasonId?.let { "season:$it" }
         },
         fallback = seriesFallback,
+        modal = { if (synopsisOpen) synopsisRequester.asFocusTarget() else null },
         tag = "detail-series",
     )
 
@@ -1159,26 +1117,11 @@ private fun SeriesDetailScreen(
     val similarListState = remember(card.id) { LazyListState() }
     SideEffect {
         memory.scrollTo = { key ->
-            when {
-                key.startsWith("episode:") -> {
-                    val index = episodes.indexOfFirst { it.id == key.removePrefix("episode:") }
-                    if (index >= 0) { episodeListState.scrollToItem(index); true } else false
-                }
-                key.startsWith("person:") -> {
-                    val index = castMembers.indexOfFirst { it.id == key.removePrefix("person:") }
-                    if (index >= 0) { castListState.scrollToItem(index); true } else false
-                }
-                key.startsWith("similar:") -> {
-                    val index = similar.indexOfFirst { it.id == key.removePrefix("similar:") }
-                    if (index >= 0) { similarListState.scrollToItem(index); true } else false
-                }
-                else -> false
-            }
+            episodeListState.scrollToKey(key, "episode:", episodes) { it.id } ||
+                castListState.scrollToKey(key, "person:", castMembers) { it.id } ||
+                similarListState.scrollToKey(key, "similar:", similar) { it.id }
         }
     }
-    // docs/23-detail-layout-rules.md Rule 2's full-synopsis panel.
-    var synopsisOpen by remember(card.id) { mutableStateOf(false) }
-    val synopsisScope = rememberCoroutineScope()
 
     // Same REFRESH-STEALS-FOCUS guard as [EpisodeDetailScreen] (docs/15 §3): a live refresh can
     // replace [card]/[seasons]/[episodes]/[castMembers]/[similar], all keyed rows,
@@ -1268,7 +1211,6 @@ private fun SeriesDetailScreen(
             DetailBackdropImage(card = card, artSource = artSource, height = SERIES_BACKDROP_HEIGHT)
             BackdropScrim(
                 modifier = Modifier.fillMaxWidth().height(SERIES_BACKDROP_HEIGHT),
-                textColumnSide = Alignment.Start,
                 horizontalStops = DETAIL_HORIZONTAL_SCRIM_STOPS,
                 verticalStops = DETAIL_VERTICAL_SCRIM_STOPS,
             )
@@ -1333,8 +1275,7 @@ private fun SeriesDetailScreen(
                                 )
                             },
                         )
-                        SeriesActionRow(
-                            card = card,
+                        DetailActionRow(
                             action = primaryAction,
                             primaryPending = !summarySettled,
                             focusRequester = if (seedTarget == DetailFormatting.FocusSeedTarget.PRIMARY) initialFocusRequester else null,
@@ -1463,6 +1404,7 @@ private fun SeriesDetailScreen(
                 synopsisScope.launch { memory.placeByKeys(listOf(OVERVIEW_MORE_KEY), focusGate) }
             },
             isTop = isTop,
+            requester = synopsisRequester,
         )
     }
     }
@@ -1485,63 +1427,6 @@ private fun seriesRefreshFallback(
         memory.target("episode:${episodes[index].id}")?.let { return it }
     }
     return seriesFallback()
-}
-
-/** §3 item 5's Series button row: "Resume S3 E2"/Play, then the `···` door at position two (docs/19
- * rules 1-2). The door renders even with no primary action, so this row is never empty.
- */
-@Composable
-private fun SeriesActionRow(
-    card: Card,
-    action: DetailFormatting.PrimaryAction,
-    primaryPending: Boolean,
-    focusRequester: FocusRequester?,
-    doorFocusRequester: FocusRequester?,
-    memory: FocusMemory,
-    onOpenMenu: () -> Unit,
-) {
-    // No vertical margin (unlike Episode's row): the hero column's 11dp gap already clears the ring
-    // outset.
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (action == DetailFormatting.PrimaryAction.None && primaryPending) {
-            // docs/11 §Loading state: the slot holds the row's height and the common "Play" width
-            // until the series' episodes resolve it; a longer "Resume S3 E2" label still widens it.
-            SkeletonBlock(
-                rememberSkeletonPulseAlpha(),
-                ACTION_BUTTON_HEIGHT / 2,
-                Modifier.size(ACTION_BUTTON_MIN_WIDTH, ACTION_BUTTON_HEIGHT),
-            )
-        }
-        if (action != DetailFormatting.PrimaryAction.None) {
-            val label = when (action) {
-                is DetailFormatting.PrimaryAction.Playable -> action.label
-                is DetailFormatting.PrimaryAction.Unavailable -> action.label
-                DetailFormatting.PrimaryAction.None -> ""
-            }
-            PrimaryPillButton(
-                label = label,
-                enabled = action is DetailFormatting.PrimaryAction.Playable,
-                onClick = {
-                    if (action is DetailFormatting.PrimaryAction.Playable) {
-                        PerfLog.markStartup("playback.click")
-                        PlaybackActivity.launch(action.targetId)
-                    }
-                },
-                memory = memory,
-                key = "action:primary",
-                focusRequester = focusRequester,
-                preloadItemId = (action as? DetailFormatting.PrimaryAction.Playable)?.targetId,
-            )
-        }
-        MenuDoorPill(
-            onOpen = onOpenMenu,
-            memory = memory,
-            focusRequester = doorFocusRequester,
-        )
-    }
 }
 
 /**
@@ -1821,12 +1706,14 @@ private fun SeasonEpisodeShelf(
                             imageUrl = { itemId, kind, tag -> AppGraph.gateway.imageUrl(itemId, kind, tag, episodeImageWidth) },
                             onClick = { onOpenDetail(episode) },
                             modifier = Modifier.focusKey(memory, "episode:${episode.id}").focusRequester(requester).onFocusChanged { focusState ->
+                                // docs/18 §3: a cell's first event is "not focused", and must not stop the Play button's preload.
+                                val left = isFocused && !focusState.isFocused
                                 isFocused = focusState.isFocused
                                 // docs/13 focus-dwell preload; Rust's preload_playback no-ops on a
                                 // virtual episode.
                                 if (focusState.isFocused) {
                                     PreloadOnDwell.default.onCardFocused(episode.id, episode.itemType)
-                                } else {
+                                } else if (left) {
                                     PreloadOnDwell.default.onCardUnfocused(episode.id)
                                 }
                             },
@@ -1900,12 +1787,20 @@ private fun MovieDetailScreen(
     val movieFallback: () -> FocusTarget? = {
         (if (seedTarget == DetailFormatting.FocusSeedTarget.PRIMARY) initialFocusRequester else doorFocusRequester).asFocusTarget()
     }
+    // docs/23-detail-layout-rules.md Rule 2's full-synopsis panel.
+    var synopsisOpen by remember(card.id) { mutableStateOf(false) }
+    val synopsisRequester = remember { FocusRequester() }
+    val synopsisScope = rememberCoroutineScope()
+
     // docs/15 §5: one shared restore mechanism. No "selected" item on this screen, so
     // [selectedKey] stays the default; restore falls straight from rule 1 to rule 3's fallback.
     FocusRestorer(
         memory = memory,
         isTop = isTop,
+        // docs/15 §4.1: the open action panel seeds itself; its close lands on what opened it.
+        ready = !panelOpen,
         fallback = movieFallback,
+        modal = { if (synopsisOpen) synopsisRequester.asFocusTarget() else null },
         tag = "detail-movie",
     )
 
@@ -1913,22 +1808,9 @@ private fun MovieDetailScreen(
     val similarListState = remember(card.id) { LazyListState() }
     SideEffect {
         memory.scrollTo = { key ->
-            when {
-                key.startsWith("person:") -> {
-                    val index = castMembers.indexOfFirst { it.id == key.removePrefix("person:") }
-                    if (index >= 0) { castListState.scrollToItem(index); true } else false
-                }
-                key.startsWith("similar:") -> {
-                    val index = similar.indexOfFirst { it.id == key.removePrefix("similar:") }
-                    if (index >= 0) { similarListState.scrollToItem(index); true } else false
-                }
-                else -> false
-            }
+            castListState.scrollToKey(key, "person:", castMembers) { it.id } || similarListState.scrollToKey(key, "similar:", similar) { it.id }
         }
     }
-    // docs/23-detail-layout-rules.md Rule 2's full-synopsis panel.
-    var synopsisOpen by remember(card.id) { mutableStateOf(false) }
-    val synopsisScope = rememberCoroutineScope()
 
     // Same REFRESH-STEALS-FOCUS guard as [EpisodeDetailScreen] (docs/15 §3): a live refresh can
     // replace [card]/[castMembers]/[similar], both keyed rows, dropping the focused key with
@@ -1982,7 +1864,7 @@ private fun MovieDetailScreen(
     // BoxWithConstraints is the outermost node so [viewportHeight] is the real on-screen viewport,
     // not the unbounded height of the verticalScroll Column it constrains.
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val viewportHeight = maxHeight
+        val viewportHeight = liveMaxHeight()
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -2010,7 +1892,6 @@ private fun MovieDetailScreen(
                 DetailBackdropImage(card = card, artSource = artSource, height = MOVIE_BACKDROP_HEIGHT)
                 BackdropScrim(
                     modifier = Modifier.fillMaxWidth().height(MOVIE_BACKDROP_HEIGHT),
-                    textColumnSide = Alignment.Start,
                     horizontalStops = DETAIL_HORIZONTAL_SCRIM_STOPS,
                     verticalStops = DETAIL_VERTICAL_SCRIM_STOPS,
                 )
@@ -2061,16 +1942,14 @@ private fun MovieDetailScreen(
                                         remainingLabel = CardFormatting.remainingLabel(strings, card.runtimeTicks, card.positionTicks),
                                     )
                                 }
-                                MovieActionRow(
-                                    card = card,
+                                DetailActionRow(
                                     action = primaryAction,
                                     focusRequester = if (seedTarget == DetailFormatting.FocusSeedTarget.PRIMARY) initialFocusRequester else null,
                                     doorFocusRequester = if (seedTarget == DetailFormatting.FocusSeedTarget.SECONDARY) doorFocusRequester else null,
                                     memory = memory,
                                     onOpenMenu = { memory.captureInvoker(); viewModel.openMenu() },
-                                    showTrailer = showTrailer,
-                                    onTrailer = viewModel::playPillTrailer,
                                     onPlayStarted = viewModel::cancelTrailerLookup,
+                                    onTrailer = if (showTrailer) viewModel::playPillTrailer else null,
                                 )
                                 OverviewBlock(
                                     text = DetailFormatting.overview(card, detail),
@@ -2156,6 +2035,7 @@ private fun MovieDetailScreen(
                     synopsisScope.launch { memory.placeByKeys(listOf(OVERVIEW_MORE_KEY), focusGate) }
                 },
                 isTop = isTop,
+                requester = synopsisRequester,
             )
         }
         }
@@ -2244,54 +2124,55 @@ private fun GenreChip(name: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** §4 item 5's Movie button row: Play/Resume, then the `···` door at position two (docs/19 rules
- * 1-2), then the outlined Trailer pill when [showTrailer] (docs/19 §1.3). The door renders even
- * with no primary action, so this row is never empty.
+// Shared building blocks
+
+/**
+ * The Episode, Series and Movie button row, docs/19 rules 1-2: Resume/Play, then the `···` door at
+ * position two, then the outlined Trailer pill when [onTrailer] is given (docs/19 §1.3). The door
+ * renders even with no primary action, so this row is never empty.
  */
 @Composable
-private fun MovieActionRow(
-    card: Card,
+private fun DetailActionRow(
     action: DetailFormatting.PrimaryAction,
     focusRequester: FocusRequester?,
     doorFocusRequester: FocusRequester?,
     memory: FocusMemory,
     onOpenMenu: () -> Unit,
-    showTrailer: Boolean,
-    onTrailer: () -> Unit,
-    onPlayStarted: () -> Unit,
+    primaryPending: Boolean = false,
+    onPlayStarted: () -> Unit = {},
+    onTrailer: (() -> Unit)? = null,
 ) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (action != DetailFormatting.PrimaryAction.None) {
-            val label = when (action) {
-                is DetailFormatting.PrimaryAction.Playable -> action.label
-                is DetailFormatting.PrimaryAction.Unavailable -> action.label
-                DetailFormatting.PrimaryAction.None -> ""
-            }
+    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (action == DetailFormatting.PrimaryAction.None && primaryPending) {
+            // docs/11 §Loading state: the slot holds the row's height and the common "Play" width
+            // until the series' episodes resolve it; a longer "Resume S3 E2" label still widens it.
+            SkeletonBlock(
+                rememberSkeletonPulseAlpha(),
+                ACTION_BUTTON_HEIGHT / 2,
+                Modifier.size(ACTION_BUTTON_MIN_WIDTH, ACTION_BUTTON_HEIGHT),
+            )
+        }
+        val playable = action as? DetailFormatting.PrimaryAction.Playable
+        val label = playable?.label ?: (action as? DetailFormatting.PrimaryAction.Unavailable)?.label
+        if (label != null) {
             PrimaryPillButton(
                 label = label,
-                enabled = action is DetailFormatting.PrimaryAction.Playable,
+                enabled = playable != null,
                 onClick = {
-                    if (action is DetailFormatting.PrimaryAction.Playable) {
+                    if (playable != null) {
                         onPlayStarted()
                         PerfLog.markStartup("playback.click")
-                        PlaybackActivity.launch(action.targetId)
+                        PlaybackActivity.launch(playable.targetId)
                     }
                 },
                 memory = memory,
                 key = "action:primary",
                 focusRequester = focusRequester,
-                preloadItemId = (action as? DetailFormatting.PrimaryAction.Playable)?.targetId,
+                preloadItemId = playable?.targetId,
             )
         }
-        MenuDoorPill(
-            onOpen = onOpenMenu,
-            memory = memory,
-            focusRequester = doorFocusRequester,
-        )
-        if (showTrailer) {
+        MenuDoorPill(onOpen = onOpenMenu, memory = memory, focusRequester = doorFocusRequester)
+        if (onTrailer != null) {
             PrimaryPillButton(
                 label = stringResource(R.string.discover_action_trailer),
                 enabled = true,
@@ -2303,8 +2184,6 @@ private fun MovieActionRow(
         }
     }
 }
-
-// Shared building blocks
 
 /**
  * docs/23-detail-layout-rules.md Rule 2's hard clamp: 4 lines, ellipsized, with a focusable
@@ -2468,11 +2347,12 @@ internal fun SynopsisPanel(
     open: Boolean,
     onClose: () -> Unit,
     isTop: Boolean,
+    /** Also the page's [FocusRestorer] modal, so a return lands back on the panel (docs/15 §4.1). */
+    requester: FocusRequester,
 ) {
     val focusGate = LocalFocusGate.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
-    val requester = remember { FocusRequester() }
     val density = LocalDensity.current
     val scrollStepPx = with(density) { 80.dp.toPx() }
 
@@ -2724,6 +2604,7 @@ private fun PrimaryPillButton(
     val isFocused by interactionSource.collectIsFocusedAsState()
     val accent = LocalAccent.current
     val filled = enabled && (primary || isFocused)
+    RetargetPreload(preloadItemId.takeIf { enabled }) { isFocused }
 
     Box(modifier = Modifier.focusRing(isFocused = enabled && isFocused, cornerRadius = ACTION_BUTTON_HEIGHT / 2, color = if (enabled) accent.accentSheen else accent.accentInk)) {
         Box(

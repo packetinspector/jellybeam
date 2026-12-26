@@ -11,12 +11,12 @@ mod reporting;
 pub use backoff::{random_u64, splitmix64};
 pub use device_profile::{
     allow_ass_sidecars, android_tv_profile, profile_miss, AndroidTvCaps, MissKind, ProfileMiss,
-    RawDeviceProfile, Verdict, VideoCodec, VideoCodecCaps, VideoProfileLevel,
+    Verdict, VideoCodec, VideoCodecCaps, VideoProfileLevel,
 };
 pub use event_bus::{BusConnection, EventBus, EventBusHandle};
 pub use reporting::{
-    pending_local_item_ids, supersede, FinalDelivery, ReportFacts, ReportList, ReportingSession,
-    Superseded,
+    account_key, pending_local_item_ids, supersede, FinalDelivery, ReportFacts, ReportList,
+    ReportingSession, Superseded,
 };
 
 use jellyfin_api::models::{
@@ -72,37 +72,27 @@ pub fn decide_playback(
         .get(choice.index())
         .cloned()
         .ok_or(CoreError::NoPlayableSource)?;
-    let url = match choice {
-        // `stream_url` prefers `TranscodingUrl` when set, but a DirectPlay
-        // choice must never resolve to it (a codec-blind source, see
-        // `playback::is_codec_blind`, often has both set) -- clear it here
-        // so `stream_url` falls through to the static stream form.
-        playback::Choice::DirectPlay { .. } if source.transcoding_url.is_some() => {
-            let direct_source = MediaSourceInfo {
-                transcoding_url: None,
-                ..source.clone()
-            };
-            client.stream_url(item_id, &direct_source)
-        }
-        _ => client.stream_url(item_id, &source),
+    // `stream_url` prefers `TranscodingUrl` when set, but a direct URL must never resolve to it
+    // (a codec-blind source, see `playback::is_codec_blind`, often has both) -- cleared here so
+    // it falls through to the static stream form.
+    let direct_url = |source: &MediaSourceInfo| {
+        let direct_source = MediaSourceInfo {
+            transcoding_url: None,
+            ..source.clone()
+        };
+        client.stream_url(item_id, &direct_source)
     };
     Ok(match choice {
-        playback::Choice::DirectPlay { .. } => PlaybackDecision::DirectPlay { source, url },
-        playback::Choice::Transcode { reasons, .. } => {
-            // Same strip-and-rebuild as the DirectPlay branch; `choose` never
-            // returns Transcode for a source without a TranscodingUrl.
-            let direct_source = MediaSourceInfo {
-                transcoding_url: None,
-                ..source.clone()
-            };
-            let direct_url = client.stream_url(item_id, &direct_source);
-            PlaybackDecision::Transcode {
-                source,
-                hls_url: url,
-                direct_url,
-                reasons,
-            }
-        }
+        playback::Choice::DirectPlay { .. } => PlaybackDecision::DirectPlay {
+            url: direct_url(&source),
+            source,
+        },
+        playback::Choice::Transcode { reasons, .. } => PlaybackDecision::Transcode {
+            hls_url: client.stream_url(item_id, &source),
+            direct_url: direct_url(&source),
+            source,
+            reasons,
+        },
     })
 }
 
@@ -180,6 +170,8 @@ pub fn capabilities(mode: RemoteControl) -> ClientCapabilitiesDto {
 
 #[derive(Debug, Clone)]
 pub struct ReportContext {
+    /// Where the session opens (docs/18 §2): what every report says until a position arrives.
+    pub start_ticks: i64,
     pub item_id: String,
     pub media_source_id: String,
     pub play_session_id: String,

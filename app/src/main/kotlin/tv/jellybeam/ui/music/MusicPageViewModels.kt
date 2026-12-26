@@ -1,10 +1,8 @@
 package tv.jellybeam.ui.music
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -84,7 +82,7 @@ internal class MusicAlbumViewModel(
     private suspend fun load() {
         val shown = _state.value.tracks.size.coerceAtLeast(MusicLibraryViewModel.PAGE)
         val album = runCatchingCancellable { gateway.cardById(albumId) }.getOrNull()
-        val tracks = readPages(0, shown) { o, l -> gateway.albumTracks(albumId, o, l) }?.rows
+        val tracks = readPages(0, shown, Card::id) { o, l -> gateway.albumTracks(albumId, o, l) }?.rows
         if (album == null || tracks == null) {
             if (_state.value.load != MusicLoad.Ready) _state.update { it.copy(load = gateway.failedNow(clock)) }
             return
@@ -102,6 +100,8 @@ internal class MusicAlbumViewModel(
         }
         val genre = runCatchingCancellable { gateway.itemDetailLocal(albumId) }.getOrNull()?.genres?.joinToString(" · ")?.ifEmpty { null }
         _state.update { it.copy(genre = genre) }
+        // Read once: a refresh comes with every track start, and one that failed would blank the line.
+        if (_state.value.specLine != null) return
         val spec = tracks.firstOrNull()?.let { first -> runCatchingCancellable { specLine(gateway.audioFacts(first.id)) }.getOrNull() }
         _state.update { it.copy(specLine = spec?.ifEmpty { null }) }
     }
@@ -112,7 +112,7 @@ internal class MusicAlbumViewModel(
         val offset = current.tracks.size
         pageJob = viewModelScope.launch {
             val more = gateway.albumTracks(albumId, offset.toUInt(), MusicLibraryViewModel.PAGE.toUInt()) ?: return@launch
-            _state.update { it.copy(tracks = it.tracks + more, hasMore = more.isNotEmpty() && offset + more.size < (it.summary?.trackCount?.toInt() ?: 0)) }
+            _state.update { it.copy(tracks = plusNew(it.tracks, more, Card::id), hasMore = more.isNotEmpty() && offset + more.size < (it.summary?.trackCount?.toInt() ?: 0)) }
         }
     }
 
@@ -123,11 +123,6 @@ internal class MusicAlbumViewModel(
         viewModelScope.launch {
             if (runCatchingCancellable { gateway.setFavorite(albumId, next) }.isFailure) _state.update { it.copy(isFavorite = !next) }
         }
-    }
-
-    class Factory(private val gateway: CoreGateway, private val albumId: String, private val specLine: (AudioFacts) -> String) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = MusicAlbumViewModel(gateway, albumId, specLine) as T
     }
 }
 
@@ -193,7 +188,7 @@ internal class MusicArtistViewModel(
         val card = runCatchingCancellable { gateway.cardById(artistId) }.getOrNull()
         val albums = gateway.artistAlbums(artistId).orEmpty()
         val shown = _state.value.songs.size.coerceAtLeast(MusicLibraryViewModel.PAGE)
-        val songs = if (albums.isEmpty()) readPages(0, shown) { o, l -> gateway.musicSongs(songSource, o, l) } else null
+        val songs = if (albums.isEmpty()) readPages(0, shown, Card::id) { o, l -> gateway.musicSongs(songSource, o, l) } else null
         _state.update {
             it.copy(
                 load = MusicLoad.Ready,
@@ -216,7 +211,7 @@ internal class MusicArtistViewModel(
         val offset = current.songs.size
         pageJob = viewModelScope.launch {
             val more = gateway.musicSongs(songSource, offset.toUInt(), MusicLibraryViewModel.PAGE.toUInt()) ?: return@launch
-            _state.update { it.copy(songs = it.songs + more, songsMore = more.size == MusicLibraryViewModel.PAGE) }
+            _state.update { it.copy(songs = plusNew(it.songs, more, Card::id), songsMore = more.size == MusicLibraryViewModel.PAGE) }
         }
     }
 
@@ -226,11 +221,6 @@ internal class MusicArtistViewModel(
         viewModelScope.launch {
             if (runCatchingCancellable { gateway.setFavorite(artistId, next) }.isFailure) _state.update { it.copy(isFavorite = !next) }
         }
-    }
-
-    class Factory(private val gateway: CoreGateway, private val artistId: String) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = MusicArtistViewModel(gateway, artistId) as T
     }
 
     private companion object {
@@ -286,7 +276,7 @@ internal class MusicSongsViewModel(
 
     private suspend fun load() {
         val shown = _state.value.songs.size.coerceAtLeast(MusicLibraryViewModel.PAGE)
-        val songs = readPages(0, shown) { o, l -> gateway.musicSongs(source, o, l) }?.rows
+        val songs = readPages(0, shown, Card::id) { o, l -> gateway.musicSongs(source, o, l) }?.rows
         val count = gateway.musicSongCount(source)
         if (songs == null || count == null) {
             if (_state.value.load != MusicLoad.Ready) _state.update { it.copy(load = gateway.failedNow(clock)) }
@@ -301,13 +291,8 @@ internal class MusicSongsViewModel(
         if (!current.hasMore || pageJob?.isActive == true) return
         pageJob = viewModelScope.launch {
             val more = gateway.musicSongs(source, current.songs.size.toUInt(), MusicLibraryViewModel.PAGE.toUInt()) ?: return@launch
-            _state.update { it.copy(songs = it.songs + more, hasMore = more.isNotEmpty() && it.songs.size + more.size < it.count) }
+            _state.update { it.copy(songs = plusNew(it.songs, more, Card::id), hasMore = more.isNotEmpty() && it.songs.size + more.size < it.count) }
         }
-    }
-
-    class Factory(private val gateway: CoreGateway, private val source: SongSource) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = MusicSongsViewModel(gateway, source) as T
     }
 }
 
@@ -355,7 +340,7 @@ internal class MusicPlaylistViewModel(
         pageJob?.cancel()
         return viewModelScope.launch {
             val shown = _state.value.reorder.entries.size.coerceAtLeast(MusicLibraryViewModel.PAGE)
-            val read = runCatchingCancellable { readPages(0, shown) { o, l -> gateway.playlistItems(playlist.id, o, l) } }.getOrNull()
+            val read = runCatchingCancellable { readPages(0, shown, PlaylistEntry::entryId) { o, l -> gateway.playlistItems(playlist.id, o, l) } }.getOrNull()
             if (read == null) {
                 // A failed re-read keeps the rows on screen, as the other music pages do.
                 if (_state.value.load != MusicLoad.Ready) _state.update { it.copy(load = gateway.failedNow(clock)) }
@@ -399,10 +384,5 @@ internal class MusicPlaylistViewModel(
         viewModelScope.launch {
             if (runCatchingCancellable { gateway.setFavorite(playlist.id, next) }.isFailure) _state.update { it.copy(isFavorite = !next) }
         }
-    }
-
-    class Factory(private val gateway: CoreGateway, private val playlist: Card) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = MusicPlaylistViewModel(gateway, playlist) as T
     }
 }

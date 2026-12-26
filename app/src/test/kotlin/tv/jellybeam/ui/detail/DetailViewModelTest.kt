@@ -1069,7 +1069,7 @@ class DetailViewModelTest {
         val table = listOf("gone" to true, "present" to false, "failed" to false)
         for ((probe, closes) in table) {
             val card = testCard(id = "item-1", itemType = "Movie")
-            val fake = FakeCoreGateway().apply { if (probe == "present") cardsByItemId["item-1"] = card }
+            val fake = FakeCoreGateway().apply { if (probe != "failed") cardsByItemId["item-1"] = card }
             val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
             val gateway = object : CoreGateway by fake {
                 override fun changeEvents(): Flow<ChangeEvent> = changes
@@ -1079,12 +1079,64 @@ class DetailViewModelTest {
 
             withDetailViewModel(detailViewModel(gateway, card)) { viewModel ->
                 runCurrent()
+                if (probe == "gone") fake.cardsByItemId.remove("item-1")
 
                 changes.tryEmit(ChangeEvent.Refresh)
                 runCurrent()
 
                 assertEquals("probe $probe", closes, viewModel.state.value.itemRemoved)
             }
+        }
+    }
+
+    /** docs/07 §5: a removal while the page is still asking whether the mirror holds the item closes it. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `an item removed while the page opens closes it`() = runTest {
+        val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
+        val answer = CompletableDeferred<Unit>()
+        val gateway = object : CoreGateway by FakeCoreGateway() {
+            override fun changeEvents(): Flow<ChangeEvent> = changes
+            override suspend fun cardById(itemId: String): Card? = null.also { answer.await() }
+        }
+        withDetailViewModel(detailViewModel(gateway, testCard(id = "item-1", itemType = "Movie"))) { viewModel ->
+            runCurrent()
+            changes.tryEmit(ChangeEvent.Removed(ids = listOf("item-1"), libraryId = null))
+            answer.complete(Unit)
+            runCurrent()
+            assertTrue(viewModel.state.value.itemRemoved)
+        }
+    }
+
+    /** docs/07 §5: a mirrored title already gone when its page opens closes on the Refresh that hides its Removed. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a merged refresh closes the page of a mirrored item gone before it opened`() = runTest {
+        val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
+        val gateway = object : CoreGateway by FakeCoreGateway() {
+            override fun changeEvents(): Flow<ChangeEvent> = changes
+        }
+        withDetailViewModel(detailViewModel(gateway, testCard(id = "item-1", itemType = "Movie", libraryId = "lib-1"))) { viewModel ->
+            runCurrent()
+            changes.tryEmit(ChangeEvent.Refresh)
+            runCurrent()
+            assertTrue(viewModel.state.value.itemRemoved)
+        }
+    }
+
+    /** docs/07 §5: a live-only item (a channel recording) was never in the mirror, so a refresh proves nothing. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a merged refresh keeps the page of an item the mirror never held`() = runTest {
+        val changes = MutableSharedFlow<ChangeEvent>(extraBufferCapacity = 4)
+        val gateway = object : CoreGateway by FakeCoreGateway() {
+            override fun changeEvents(): Flow<ChangeEvent> = changes
+        }
+        withDetailViewModel(detailViewModel(gateway, testCard(id = "live-1", itemType = "Video"))) { viewModel ->
+            runCurrent()
+            changes.tryEmit(ChangeEvent.Refresh)
+            runCurrent()
+            assertFalse(viewModel.state.value.itemRemoved)
         }
     }
 
@@ -2337,6 +2389,24 @@ class DetailViewModelTest {
     }
 
     // -- docs/07 §5: browse read outcomes on a series page ----------------------------------
+
+    /** docs/07 §5: Retry re-reads what failed; it never takes away what did not. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `a summary that fails on Retry keeps the Play button it had`() = runTest {
+        val fake = FakeCoreGateway(seriesPlayBySeriesId = mapOf("series-1" to SeriesPlayTarget(testCard(id = "ep-1", itemType = "Episode"), "season-1", SeriesPlayKind.RESUME)))
+        val gateway = FlakySeriesGateway(fake, failing = false)
+        withDetailViewModel(detailViewModel(gateway, testCard(id = "series-1", itemType = "Series"))) { viewModel ->
+            runCurrent()
+            val target = viewModel.state.value.seriesPlay
+            assertTrue(target != null)
+            gateway.failing = true
+            viewModel.retryLists()
+            runCurrent()
+            assertTrue(viewModel.state.value.listError)
+            assertEquals(target, viewModel.state.value.seriesPlay)
+        }
+    }
 
     /** A series gateway whose season and summary reads fail ([BrowseFailed]) while [failing]. */
     private class FlakySeriesGateway(private val fake: FakeCoreGateway, var failing: Boolean) : CoreGateway by fake {

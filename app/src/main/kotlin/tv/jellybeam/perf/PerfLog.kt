@@ -21,9 +21,6 @@ import java.util.Collections
 object PerfLog {
     const val TAG = "JellybeamTV"
 
-    @Volatile
-    private var cachedEnabled: Boolean = Log.isLoggable(TAG, Log.DEBUG)
-
     /** docs/21 §2 mirror rule: when set, every perf line also reaches [tv.jellybeam.diag.DiagLog]'s
      * ring so a report from a measured session includes it.
      */
@@ -33,8 +30,16 @@ object PerfLog {
     /** Cached gate value -- safe to read from any thread, any frequency; never itself does the
      * [Log.isLoggable] call.
      */
-    val enabled: Boolean
-        get() = cachedEnabled
+    @Volatile
+    var enabled: Boolean = Log.isLoggable(TAG, Log.DEBUG)
+        private set
+
+    /** Writes [line] to Logcat and [sink]. */
+    @PublishedApi
+    internal fun mirror(line: String) {
+        Log.d(TAG, line)
+        sink?.invoke(line)
+    }
 
     /** One free-form `perf ...` line when [enabled]; for call sites that time across
      * callbacks and cannot use [timed]. */
@@ -44,7 +49,7 @@ object PerfLog {
 
     /** Re-checks `Log.isLoggable` and updates [enabled]. Not called from any hot path. */
     fun refresh() {
-        cachedEnabled = Log.isLoggable(TAG, Log.DEBUG)
+        enabled = Log.isLoggable(TAG, Log.DEBUG)
     }
 
     /**
@@ -59,9 +64,7 @@ object PerfLog {
         val startNs = System.nanoTime()
         val result = block()
         val ms = (System.nanoTime() - startNs) / 1_000_000.0
-        val line = "perf section=$section ms=${"%.2f".format(ms)}"
-        Log.d(TAG, line)
-        sink?.invoke(line)
+        mirror("perf section=$section ms=${"%.2f".format(ms)}")
         return result
     }
 
@@ -69,10 +72,7 @@ object PerfLog {
      * [SystemClock.elapsedRealtime] since only deltas matter.
      */
     fun markStartup(phase: String) {
-        if (!enabled) return
-        val line = "perf startup phase=$phase atMs=${SystemClock.elapsedRealtime()}"
-        Log.d(TAG, line)
-        sink?.invoke(line)
+        if (enabled) markStartupAt(phase, SystemClock.elapsedRealtime())
     }
 
     /** Same line shape as [markStartup] but with an explicit [atMs] instead of "now" --
@@ -82,9 +82,7 @@ object PerfLog {
      */
     fun markStartupAt(phase: String, atMs: Long) {
         if (!enabled) return
-        val line = "perf startup phase=$phase atMs=$atMs"
-        Log.d(TAG, line)
-        sink?.invoke(line)
+        mirror("perf startup phase=$phase atMs=$atMs")
     }
 
     /** One playback-start timeline point, like [markStartup]. Kept separate since playback can
@@ -92,9 +90,7 @@ object PerfLog {
      */
     fun markPlayback(phase: String) {
         if (!enabled) return
-        val line = "perf playback phase=$phase atMs=${SystemClock.elapsedRealtime()}"
-        Log.d(TAG, line)
-        sink?.invoke(line)
+        mirror("perf playback phase=$phase atMs=${SystemClock.elapsedRealtime()}")
     }
 
     /** [SystemClock.elapsedRealtime] at the most recent [markDetailPush] -- the zero point
@@ -118,9 +114,7 @@ object PerfLog {
     fun markDetailPhase(phase: String) {
         if (!enabled) return
         val ms = (SystemClock.elapsedRealtime() - lastDetailPushAtMs).toDouble()
-        val line = "perf startup phase=$phase ms=${"%.2f".format(ms)}"
-        Log.d(TAG, line)
-        sink?.invoke(line)
+        mirror("perf startup phase=$phase ms=${"%.2f".format(ms)}")
     }
 
     /** One-shot "the next Coil success for this exact request URL fires this detail mark"
@@ -241,10 +235,7 @@ class PerfAccumulator(
             emit("perf $label outlier ms=${"%.2f".format(durationMs)}$idSuffix")
         }
 
-        val nowMs = now()
-        if (nowMs - lastFlushAtMs >= flushIntervalMs) {
-            flushLocked(nowMs)
-        }
+        flushIfDue()
     }
 
     /** Forces a summary line (if anything was recorded since the last flush) regardless of

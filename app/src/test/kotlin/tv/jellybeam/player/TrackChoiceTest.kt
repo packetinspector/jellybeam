@@ -196,15 +196,6 @@ private val TrackChoice.facts: PlanFacts?
         is CoreDeciding -> p
     }
 
-private val TrackChoice.text: TextPick?
-    get() = when (this) {
-        is Awaiting -> text
-        is Resolving -> text
-        is Decided -> text
-        is Negotiating -> text
-        else -> null
-    }
-
 class TrackChoiceTest {
     private val t1 = T.trackFacts()
     private val decidedT = Decided(t1, TextPick.Track(SIGNS, 2, On.Burned), delivered(T))

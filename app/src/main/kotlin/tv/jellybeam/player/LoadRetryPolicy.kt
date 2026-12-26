@@ -40,8 +40,8 @@ object LoadRetryPolicy {
         PERMANENT,
         PASSTHROUGH,
 
-        /** A transcode's HTTP 5xx: the server's ffmpeg failed (a proxy may relay it as 502/504), and every retry
-         * launches a new one. */
+        /** A transcode's HTTP 5xx or body cut off mid-read: the server's ffmpeg failed (a proxy may relay it as
+         * 502/504, or close the stream), and a retry can launch a new one. */
         SERVER_FAILURE,
 
         /** docs/18 §7: an [OutOfMediaException]; retried locally without end, so loading holds and never errors early. */

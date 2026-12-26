@@ -29,9 +29,6 @@ import uniffi.jellybeam_core.SyncPlaySnapshot
 import uniffi.jellybeam_core.SyncPlayUpdate
 import kotlin.math.abs
 
-/** docs/28 §5: positions are 100 ns ticks. */
-private const val TICKS_PER_MS = 10_000L
-
 /** docs/28 §5: drift below this is in sync. */
 private const val GROUP_SEEK_TOLERANCE_MS = 400L
 
@@ -40,11 +37,11 @@ internal const val POSITION_SAMPLE_MS = 1_500L
 
 /** docs/28 §5: a command whose time already passed starts as far in as the time it missed. */
 internal fun unpauseTarget(positionTicks: Long, dueWallMs: Long, nowMs: Long): Long =
-    positionTicks + maxOf(0L, nowMs - dueWallMs) * TICKS_PER_MS
+    positionTicks + PlaybackTicks.msToTicks(maxOf(0L, nowMs - dueWallMs))
 
 /** docs/28 §5: whether a player at [currentTicks] is far enough from [targetTicks] to seek there. */
 internal fun groupSeekNeeded(currentTicks: Long, targetTicks: Long): Boolean =
-    abs(targetTicks - currentTicks) >= GROUP_SEEK_TOLERANCE_MS * TICKS_PER_MS
+    abs(targetTicks - currentTicks) >= PlaybackTicks.msToTicks(GROUP_SEEK_TOLERANCE_MS)
 
 /** docs/28 §4: the item a group Load asks for; [seq] tags every player event about it. */
 internal data class GroupLoad(val seq: ULong, val itemId: String, val playlistItemId: String, val startTicks: Long)
@@ -104,6 +101,8 @@ internal data class GroupExec(
     val notices: List<SyncPlayNotice> = emptyList(),
     val stage: Stage = Stage.Lobby,
     val dropped: Int = 0,
+    /** The lobby's screen went while a player held the group, so there is none to return to (docs/28 §3.4). */
+    val lobbyGone: Boolean = false,
 )
 
 internal sealed interface GroupEvent {
@@ -118,6 +117,9 @@ internal sealed interface GroupEvent {
     data object AccountChanged : GroupEvent
     data object EpochMoved : GroupEvent
     data object UserLeave : GroupEvent
+    /** The lobby's screen left the stack for good, or one now shows this group. */
+    data object LobbyClosed : GroupEvent
+    data object LobbyOpened : GroupEvent
     data class Due(val seq: ULong) : GroupEvent
     data class PortAttached(val port: GroupPort) : GroupEvent
 
@@ -176,6 +178,9 @@ internal fun reduce(state: GroupExec, event: GroupEvent, nowMs: Long): Step {
         is GroupEvent.SnapshotRead -> if (event.group == SyncPlayGroup.Idle) gone(state) else snapshot(state, event.group)
         GroupEvent.AccountChanged, GroupEvent.EpochMoved -> gone(state)
         GroupEvent.UserLeave -> Step(state, listOf(GroupEffect.Input(SyncPlayInput.Leave)))
+        // docs/28 §3.4: a group exists only while we are in its lobby or player, so one with neither leaves.
+        GroupEvent.LobbyClosed -> if (state.stage == Stage.Lobby) Step(state, listOf(input(SyncPlayInput.Leave))) else Step(state.copy(lobbyGone = true))
+        GroupEvent.LobbyOpened -> Step(state.copy(lobbyGone = false))
         is GroupEvent.PortAttached -> attach(state, event.port)
         is GroupEvent.Due -> due(state, event.seq, nowMs)
         is GroupEvent.Tagged -> when (val stage = state.stage) {
@@ -234,7 +239,7 @@ private fun directive(state: GroupExec, dir: GroupEvent.Dir, nowMs: Long): Step 
         }
         SyncPlayDirective.Detach -> gone(state)
         SyncPlayDirective.ReturnToLobby ->
-            if (stage == Stage.Lobby) Step(state) else Step(state.copy(stage = Stage.Lobby), listOfNotNull(portOf(stage)?.call(PortCall.CloseToLobby)))
+            if (stage == Stage.Lobby) Step(state) else Step(state.copy(stage = Stage.Lobby), listOfNotNull(portOf(stage)?.call(PortCall.CloseToLobby), input(SyncPlayInput.Leave).takeIf { state.lobbyGone }))
         // docs/28 §4: the core holds these until the item landed, so only a playing item gets them.
         is SyncPlayDirective.Pause, is SyncPlayDirective.Unpause, is SyncPlayDirective.Seek,
         is SyncPlayDirective.Correct, is SyncPlayDirective.HoldFor ->
@@ -260,7 +265,7 @@ private fun command(state: GroupExec, stage: Stage.Attached, seq: ULong, d: Sync
         // docs/28 §5: a playing correction aims past the target by what the last seek took.
         is SyncPlayDirective.Correct -> at(
             motion = Motion.Seeking(seq),
-            effects = arrayOf(port.call(PortCall.SeekExact(d.positionTicks + state.seekLatencyMs * TICKS_PER_MS, playing = true))),
+            effects = arrayOf(port.call(PortCall.SeekExact(d.positionTicks + PlaybackTicks.msToTicks(state.seekLatencyMs), playing = true))),
         )
         is SyncPlayDirective.HoldFor ->
             at(timed = Timed.Hold(seq), effects = arrayOf(port.call(PortCall.Pause(null)), GroupEffect.Arm(seq, d.ms.toLong())))

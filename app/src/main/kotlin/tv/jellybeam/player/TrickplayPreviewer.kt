@@ -12,7 +12,6 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -267,14 +266,10 @@ class TrickplayPreviewer<T : Any>(
         fetchesStarted++
         inflightJob = scope.launch {
             val startedMs = nowMs()
-            val bytes = try {
+            val bytes = runCatchingCancellable {
                 val url = urlFor(sheet.toUInt())
                 if (url == null) null else withContext(fetchDispatcher) { fetcher.fetch(url) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
+            }.getOrNull()
             // Only this job's own slot is released: a cancel-and-restart of the same sheet index
             // would otherwise have the dying job clear the new one's slot.
             if (inflightJob === coroutineContext[Job]) {

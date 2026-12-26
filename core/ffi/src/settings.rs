@@ -1,7 +1,7 @@
 //! On-disk settings persistence: `<data_dir>/settings.json`, holding the
 //! whole [`Settings`] record (`docs/09-settings-plan.md`). Plain whole-file
 //! `serde_json` read/write, tolerant load (missing/unparseable falls back to
-//! [`Settings::default`]), `#[serde(default)]` per field. Unlike
+//! [`Settings::default`]), missing fields from the same default. Unlike
 //! `session.rs`'s `SessionFile`, `Settings` itself crosses the FFI boundary.
 
 use std::path::{Path, PathBuf};
@@ -55,14 +55,12 @@ impl From<SubtitleMode> for SubtitleModeSetting {
 #[derive(
     uniffi::Record, Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
 )]
+#[serde(default)]
 pub struct LanguageSettings {
     /// `None` = "Any".
-    #[serde(default)]
     pub audio: Option<String>,
     /// The language `SubtitleModeSetting::Always` prefers.
-    #[serde(default)]
     pub subtitle: Option<String>,
-    #[serde(default)]
     pub subtitle_mode: SubtitleModeSetting,
 }
 
@@ -115,41 +113,6 @@ pub enum SubtitleColorPreset {
     LightGreen,
 }
 
-/// [`Settings::subtitle_scale`]'s real default -- `1.0`, not `f32`'s zero
-/// value, so an explicit `#[serde(default = "...")]` is required.
-fn default_subtitle_scale() -> f32 {
-    1.0
-}
-
-fn default_home_shelf_size() -> u32 {
-    20
-}
-
-const fn default_home_show_favorites() -> bool {
-    true
-}
-
-fn default_skip_back_secs() -> u32 {
-    SkipLengthPrefs::default().back_secs
-}
-
-fn default_skip_forward_secs() -> u32 {
-    SkipLengthPrefs::default().forward_secs
-}
-
-fn default_autoplay_enabled() -> bool {
-    AutoplayPrefs::default().enabled
-}
-
-/// docs/26 §5: update checks are on unless the viewer turned them off.
-fn default_automatic_update_checks() -> bool {
-    true
-}
-
-fn default_autoplay_delay_secs() -> u32 {
-    AutoplayPrefs::default().delay_secs
-}
-
 /// What the OSD does when
 /// the playhead enters a `MediaSegmentKind` -- **Ask** shows the skip pill
 /// (today's behavior); **AutoSkip** seeks past it with an Undo toast;
@@ -162,73 +125,6 @@ pub enum SegmentAction {
     Ask,
     AutoSkip,
     Off,
-}
-
-/// [`Settings::skip_commercial`]'s real default -- `AutoSkip`, not
-/// `SegmentAction`'s own `#[default]` `Ask` -- commercial breaks are the
-/// one segment type nobody wants to be asked about every time. Every other
-/// segment type keeps `Ask` via a bare `#[serde(default)]`.
-fn default_skip_commercial() -> SegmentAction {
-    SegmentAction::AutoSkip
-}
-
-/// [`Settings::accent_color`]'s default: the brand accent.
-fn default_accent_color() -> String {
-    "pistacchio".to_owned()
-}
-
-/// [`Settings::background_color`]'s default: the brand ground.
-fn default_background_color() -> String {
-    "notte".to_owned()
-}
-
-/// [`Settings::visualizer_pattern`]'s default: swirl, what a new user sees first (docs/30 §5).
-fn default_visualizer_pattern() -> String {
-    "swirl".to_owned()
-}
-
-/// [`Settings::visualizer_auto_change`]'s default: patterns change by themselves (docs/30 §5).
-fn default_visualizer_auto_change() -> bool {
-    true
-}
-
-/// [`Settings::ambient_style`]'s default: the cover-art ambient screen (docs/30 §7).
-fn default_ambient_style() -> String {
-    "cover".to_owned()
-}
-
-/// [`Settings::show_clock`]'s real default -- `true`, not `bool`'s zero
-/// value, so an explicit `#[serde(default = "...")]` is required.
-fn default_show_clock() -> bool {
-    true
-}
-
-/// docs/31 §8: remote control is on unless the viewer turned it off.
-fn default_remote_control_enabled() -> bool {
-    true
-}
-
-/// [`Settings::crash_reports_enabled`]'s real default -- `true`, not
-/// `bool`'s zero value: docs/21 §1.3/§6 "Crash reports" is opt-out, not
-/// opt-in.
-fn default_crash_reports_enabled() -> bool {
-    true
-}
-
-/// [`Settings::preload_on_focus`]'s real default -- `true`, not `bool`'s
-/// zero value: focus-dwell preload is a strict UX improvement with no
-/// user-visible downside, so an old settings.json must load with that
-/// default rather than `bool`'s zeroed "off".
-fn default_preload_on_focus() -> bool {
-    true
-}
-
-/// [`Settings::tolerate_mislabeled_levels`]'s real default -- `true`, not
-/// `bool`'s zero value: `android_tv_profile` never emitted a `VideoLevel`
-/// condition and `DecoderSelection.kt`'s retry always ran, so an existing
-/// install must keep that behavior on first load.
-fn default_tolerate_mislabeled_levels() -> bool {
-    true
 }
 
 /// OSD density preference (JELLYBEAM-TV-OSD-SPEC.md §7/§11) -- named
@@ -353,107 +249,79 @@ impl From<StillWatchingPrefs> for StillWatchingSettings {
 
 /// The whole settings record, per `docs/09-settings-plan.md`: one
 /// coarse-grained value traded whole across the FFI boundary, never a
-/// per-field setter. `#[serde(default = "...")]` on every field whose zero
-/// value isn't its real default keeps an old settings.json loading with the
-/// *feature's* default, not a zeroed one.
+/// per-field setter. The container's `#[serde(default)]` gives a field an old
+/// settings.json lacks its [`Settings::default`] value, not a zeroed one.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Settings {
-    #[serde(default = "default_automatic_update_checks")]
     #[uniffi(default = true)]
     pub automatic_update_checks: bool,
     /// `Some(days)` -- see `NextUpOptions::cutoff_days`; `None` ("Off") is
     /// the default, today's unfiltered behavior.
-    #[serde(default)]
     pub next_up_cutoff_days: Option<u32>,
     /// See `media_cache::NextUpOptions::rewatching`.
-    #[serde(default)]
     pub next_up_rewatching: bool,
     /// View ids [`crate::JellybeamCore::home_snapshot`] skips for "Latest"
     /// shelves. [`crate::JellybeamCore::views`] stays unfiltered.
-    #[serde(default)]
     pub hidden_library_ids: Vec<String>,
     /// Passed straight through to `Mirror::latest`'s `hide_watched` parameter.
-    #[serde(default)]
     pub hide_watched_in_latest: bool,
     /// View id to land on at launch instead of Home; `None` = Home. Kotlin
     /// falls back to Home itself if the id no longer names a real view
     /// (docs/07 §5); nothing here validates it.
-    #[serde(default)]
     pub startup_screen_view_id: Option<String>,
     /// Cards per Home shelf (Continue Watching, Next Up, each Latest). One of
     /// Kotlin's shelf-size presets by convention, not validated here.
-    #[serde(default = "default_home_shelf_size")]
     pub home_shelf_size: u32,
     /// docs/07 §1: whether Home shows the Favorites shelf. The drawer's Favorites entry
     /// ignores this; it shows whenever favorites exist.
-    #[serde(default = "default_home_show_favorites")]
     #[uniffi(default = true)]
     pub home_show_favorites: bool,
     /// docs/07 §1: the art Continue Watching and Next Up draw. Defaults to the episode still;
     /// a pre-enum `home_resume_posters: true` loads as `Poster` (see [`load`]).
-    #[serde(default)]
     pub home_resume_art: ResumeArt,
     /// Seek-back magnitude, in seconds. One of Kotlin's skip-length presets
     /// by convention, not validated as such here.
-    #[serde(default = "default_skip_back_secs")]
     pub skip_back_secs: u32,
     /// Seek-forward magnitude, in seconds -- see `skip_back_secs`.
-    #[serde(default = "default_skip_forward_secs")]
     pub skip_forward_secs: u32,
-    #[serde(default)]
     pub language: LanguageSettings,
     /// See `playback_policy::prefs::AutoplayPrefs::enabled`.
-    #[serde(default = "default_autoplay_enabled")]
     pub autoplay_enabled: bool,
     /// See `playback_policy::prefs::AutoplayPrefs::delay_secs`.
-    #[serde(default = "default_autoplay_delay_secs")]
     pub autoplay_delay_secs: u32,
     /// Subtitle rendering scale, applied by `PlaybackScreen.kt` as a
     /// multiplier on Media3 `SubtitleView`'s `DEFAULT_TEXT_SIZE_FRACTION`.
     /// One of `[0.75, 1.0, 1.25, 1.5]` by convention, not validated here.
-    #[serde(default = "default_subtitle_scale")]
     pub subtitle_scale: f32,
     /// Subtitle vertical-position preset -- see [`SubtitlePositionPreset`].
-    #[serde(default)]
     pub subtitle_position: SubtitlePositionPreset,
     /// Bold subtitle text.
-    #[serde(default)]
     pub subtitle_bold: bool,
     /// Subtitle background opacity, `0.0..=1.0`. One of `[0.0, 0.25, 0.5,
     /// 0.75]` by convention, not validated here. `0.0`, `f32`'s natural
     /// zero value, is already the intended default.
-    #[serde(default)]
     pub subtitle_background_opacity: f32,
     /// Subtitle text colour -- see [`SubtitleColorPreset`].
-    #[serde(default)]
     pub subtitle_color: SubtitleColorPreset,
     /// Take colour, edge, background and typeface from Android's system
     /// caption settings instead of the presets; size and position still apply.
-    #[serde(default)]
     pub subtitle_use_system_style: bool,
     /// Render ASS/SSA with full typesetting (fonts, signs, karaoke) through the substation
     /// overlay; off (the default while it is new) keeps Media3's plain-text rendering.
-    #[serde(default)]
     pub subtitle_full_ass_styling: bool,
-    /// Per-`MediaSegmentKind` skip behavior -- see [`SegmentAction`]. Bare
-    /// `#[serde(default)]` is correct: `SegmentAction::default()` (`Ask`)
-    /// already matches this field's intended fallback.
-    #[serde(default)]
+    /// Per-`MediaSegmentKind` skip behavior -- see [`SegmentAction`].
     pub skip_intro: SegmentAction,
     /// See [`Self::skip_intro`].
-    #[serde(default)]
     pub skip_outro: SegmentAction,
     /// See [`Self::skip_intro`].
-    #[serde(default)]
     pub skip_recap: SegmentAction,
     /// See [`Self::skip_intro`].
-    #[serde(default)]
     pub skip_preview: SegmentAction,
-    /// Defaults to `AutoSkip`, not `Ask` -- see [`default_skip_commercial`].
-    #[serde(default = "default_skip_commercial")]
+    /// Defaults to `AutoSkip`, not `Ask`: commercial breaks are the one
+    /// segment type nobody wants to be asked about every time.
     pub skip_commercial: SegmentAction,
     /// Show a wall-clock readout in the OSD/UI chrome. Defaults to `true`.
-    #[serde(default = "default_show_clock")]
     pub show_clock: bool,
     /// Advanced-settings toggle (`settings_tolerate_levels`): whether to
     /// tolerate a source's mislabeled/inflated codec level rather than
@@ -461,101 +329,79 @@ pub struct Settings {
     /// behavior; `false` restores a per-profile `VideoLevel <=` ceiling and
     /// no level-stripped decoder retry, for hardware that genuinely can't
     /// handle a level it accepts once the check is bypassed.
-    #[serde(default = "default_tolerate_mislabeled_levels")]
     pub tolerate_mislabeled_levels: bool,
     /// Prefer Jellybeam's bundled FFmpeg audio renderer over Android's
     /// platform decoder for TrueHD -- a local decoder choice only, never
     /// changing the Jellyfin device profile or Direct Play negotiation.
-    #[serde(default)]
     pub prefer_ffmpeg_true_hd: bool,
     /// Same local-only override for DTS and DTS Express.
-    #[serde(default)]
     pub prefer_ffmpeg_dts: bool,
     /// Same local-only override for DTS-HD and DTS:X. Some containers
     /// expose DTS-HD to Media3 as generic DTS; this flag also matches that
     /// ambiguous MIME so the switch works.
-    #[serde(default)]
     pub prefer_ffmpeg_dts_hd: bool,
     /// Include virtual (missing/unaired) placeholder rows in
     /// series/season episode listings. `false` (`bool`'s zero value)
     /// hides them -- see [`crate::JellybeamCore::children_read`]. `true` restores
     /// pre-toggle behavior.
-    #[serde(default)]
     pub show_virtual_episodes: bool,
     /// Advanced-settings toggle (`settings_preload_on_focus`): whether
     /// dwelling focus on a playable card fires a background
     /// playback-handshake preload -- see
     /// [`crate::JellybeamCore::preload_playback`]. Defaults to `true`.
-    #[serde(default = "default_preload_on_focus")]
     pub preload_on_focus: bool,
     /// Playback toggle "Mini player" (docs/17-mini-player.md): gates
     /// `PlaybackActivity`'s picture-in-picture entry on Back/Home. Defaults
     /// off, `bool`'s own zero value.
-    #[serde(default)]
     pub mini_player_enabled: bool,
     /// OSD density -- see [`OsdDetailSetting`] for the `Minimal`/`Full`
     /// naming and why `Full` (not the spec's `Clean`) is the real default.
-    #[serde(default)]
     pub osd_detail: OsdDetailSetting,
     /// Seek-preview panel size -- see [`SeekPreviewSize`].
-    #[serde(default)]
     pub seek_preview_size: SeekPreviewSize,
     /// "Still watching?" inactivity guard -- see
     /// [`StillWatchingSettings`]. Only meaningful when
     /// [`Self::autoplay_enabled`] is true (not gated on the Rust side).
-    #[serde(default)]
     pub still_watching: StillWatchingSettings,
     /// Playback › "Quality" setting (docs/18-playback-quality.md §1-3) --
     /// see [`PlaybackQuality`] for the three variants.
     /// `prepare_playback`/`prepare_transcode_fallback` are the only
     /// readers.
-    #[serde(default)]
     pub playback_quality: PlaybackQuality,
     /// Troubleshooting › "Diagnostic logging" (docs/21 §1.1/§6): gates the
     /// Kotlin event-tier recorder. Off by default -- `bool`'s zero value.
-    #[serde(default)]
     pub diagnostic_logging_enabled: bool,
     /// Troubleshooting › "Crash reports" (docs/21 §1.3/§6): gates the
-    /// Kotlin crash-capture handler. Defaults to `true` -- see
-    /// [`default_crash_reports_enabled`].
-    #[serde(default = "default_crash_reports_enabled")]
+    /// Kotlin crash-capture handler. Opt-out, so it defaults to `true`.
     pub crash_reports_enabled: bool,
     /// docs/25 §6.1: the persisted Home layout, read once per session to seed the committed
     /// choice; an unknown stored value loads as the default.
-    #[serde(default, deserialize_with = "crate::home::deserialize_layout")]
+    #[serde(deserialize_with = "crate::home::deserialize_layout")]
     pub home_layout: HomeLayout,
     /// docs/09: Appearance accent as a key, not a colour, so palette edits never migrate;
     /// Kotlin resolves it and an unknown key shows the default.
-    #[serde(default = "default_accent_color")]
     #[uniffi(default = "pistacchio")]
     pub accent_color: String,
     /// docs/09: Appearance background as a key, like [`Settings::accent_color`]; an unknown key
     /// shows the default ground.
-    #[serde(default = "default_background_color")]
     #[uniffi(default = "notte")]
     pub background_color: String,
     /// Handoff §9 Playback › Normalisation: apply each track's served gain; off by default.
-    #[serde(default)]
     #[uniffi(default = false)]
     pub normalization_enabled: bool,
     /// docs/30 §8: the last visualizer pattern as a key; Kotlin resolves it and an unknown key opens the first.
-    #[serde(default = "default_visualizer_pattern")]
     #[uniffi(default = "swirl")]
     pub visualizer_pattern: String,
     /// docs/30 §8: "Change patterns automatically" on the visualizer (on by default).
-    #[serde(default = "default_visualizer_auto_change")]
     #[uniffi(default = true)]
     pub visualizer_auto_change: bool,
     /// docs/30 §8: what the ambient screen draws, `cover` or `visualizer`; Kotlin resolves it, unknown is `cover`.
-    #[serde(default = "default_ambient_style")]
     #[uniffi(default = "cover")]
     pub ambient_style: String,
     /// docs/31 §8: whether this TV advertises and answers remote control.
-    #[serde(default = "default_remote_control_enabled")]
     #[uniffi(default = true)]
     pub remote_control_enabled: bool,
     /// docs/32 §1.8: QuickView's own settings (docs/25 §4.7).
-    #[serde(default)]
     pub quickview: crate::home::QuickViewSettings,
 }
 
@@ -565,6 +411,8 @@ impl Default for Settings {
     /// fresh install behaves identically to today's hardcoded pre-settings
     /// behavior.
     fn default() -> Self {
+        let skip = SkipLengthPrefs::default();
+        let autoplay = AutoplayPrefs::default();
         Settings {
             automatic_update_checks: true,
             next_up_cutoff_days: None,
@@ -572,15 +420,15 @@ impl Default for Settings {
             hidden_library_ids: Vec::new(),
             hide_watched_in_latest: false,
             startup_screen_view_id: None,
-            home_shelf_size: default_home_shelf_size(),
-            home_show_favorites: default_home_show_favorites(),
+            home_shelf_size: 20,
+            home_show_favorites: true,
             home_resume_art: ResumeArt::default(),
-            skip_back_secs: default_skip_back_secs(),
-            skip_forward_secs: default_skip_forward_secs(),
+            skip_back_secs: skip.back_secs,
+            skip_forward_secs: skip.forward_secs,
             language: LanguageSettings::default(),
-            autoplay_enabled: default_autoplay_enabled(),
-            autoplay_delay_secs: default_autoplay_delay_secs(),
-            subtitle_scale: default_subtitle_scale(),
+            autoplay_enabled: autoplay.enabled,
+            autoplay_delay_secs: autoplay.delay_secs,
+            subtitle_scale: 1.0,
             subtitle_position: SubtitlePositionPreset::default(),
             subtitle_bold: false,
             subtitle_background_opacity: 0.0,
@@ -591,29 +439,29 @@ impl Default for Settings {
             skip_outro: SegmentAction::Ask,
             skip_recap: SegmentAction::Ask,
             skip_preview: SegmentAction::Ask,
-            skip_commercial: default_skip_commercial(),
-            show_clock: default_show_clock(),
-            tolerate_mislabeled_levels: default_tolerate_mislabeled_levels(),
+            skip_commercial: SegmentAction::AutoSkip,
+            show_clock: true,
+            tolerate_mislabeled_levels: true,
             prefer_ffmpeg_true_hd: false,
             prefer_ffmpeg_dts: false,
             prefer_ffmpeg_dts_hd: false,
             show_virtual_episodes: false,
-            preload_on_focus: default_preload_on_focus(),
+            preload_on_focus: true,
             mini_player_enabled: false,
             osd_detail: OsdDetailSetting::default(),
             seek_preview_size: SeekPreviewSize::default(),
             still_watching: StillWatchingSettings::default(),
             playback_quality: PlaybackQuality::default(),
             diagnostic_logging_enabled: false,
-            crash_reports_enabled: default_crash_reports_enabled(),
+            crash_reports_enabled: true,
             home_layout: HomeLayout::default(),
-            accent_color: default_accent_color(),
-            background_color: default_background_color(),
+            accent_color: "pistacchio".to_owned(),
+            background_color: "notte".to_owned(),
             normalization_enabled: false,
-            visualizer_pattern: default_visualizer_pattern(),
-            visualizer_auto_change: default_visualizer_auto_change(),
-            ambient_style: default_ambient_style(),
-            remote_control_enabled: default_remote_control_enabled(),
+            visualizer_pattern: "swirl".to_owned(),
+            visualizer_auto_change: true,
+            ambient_style: "cover".to_owned(),
+            remote_control_enabled: true,
             quickview: crate::home::QuickViewSettings::default(),
         }
     }
@@ -680,6 +528,11 @@ fn migrate_legacy_keys(mut raw: serde_json::Value) -> serde_json::Value {
         if !map.contains_key("home_resume_art") && legacy == Some(serde_json::Value::Bool(true)) {
             map.insert("home_resume_art".to_string(), "Poster".into());
         }
+        // A value this build can't read costs its own field, never the whole record.
+        map.retain(|key, value| {
+            let one = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+            serde_json::from_value::<Settings>(one.into()).is_ok()
+        });
     }
     raw
 }
@@ -970,6 +823,20 @@ mod tests {
     fn load_returns_defaults_when_no_settings_file_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(load(dir.path()), Settings::default());
+    }
+
+    /// An empty file loads every field's default; the literals are the ones no other test names.
+    #[test]
+    fn load_fills_every_missing_field_with_its_default() {
+        let loaded = load_from_json(json!({}));
+        assert_eq!(loaded, Settings::default());
+        assert!(loaded.automatic_update_checks);
+        assert!(loaded.remote_control_enabled);
+        assert_eq!(loaded.playback_quality, PlaybackQuality::DirectPlay);
+        let language = load_from_json(json!({"language": {"audio": "eng"}})).language;
+        assert_eq!(language.audio.as_deref(), Some("eng"));
+        assert_eq!(language.subtitle, None);
+        assert_eq!(language.subtitle_mode, SubtitleModeSetting::Default);
     }
 
     #[test]
@@ -1677,5 +1544,25 @@ mod tests {
         raw["diagnostic_logging_enabled"] = json!(false);
         let loaded = load_from_json(raw);
         assert!(loaded.crash_reports_enabled);
+    }
+
+    /// docs/09: one value this build can't read, from a newer version, costs that field alone.
+    #[test]
+    fn an_unknown_value_resets_only_its_own_field() {
+        let kept = Settings {
+            home_shelf_size: 30,
+            ..Settings::default()
+        };
+        let base = serde_json::to_value(&kept).expect("value");
+        for (key, value) in base.as_object().expect("object") {
+            let mut raw = base.clone();
+            raw[key] = json!({ "from": "a newer build" });
+            let loaded = load_from_json(raw);
+            if key == "home_shelf_size" {
+                assert_eq!(loaded, Settings::default());
+            } else {
+                assert_eq!(loaded, kept, "{key}: {value}");
+            }
+        }
     }
 }

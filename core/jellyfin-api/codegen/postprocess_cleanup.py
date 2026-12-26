@@ -15,7 +15,12 @@ cleanups that don't belong in extract_subset.py's schema-level scope:
      default) keeps its manual impl, since `derive(Default)` can't express
      that.
 
-Both run after postprocess_enums.py and before rustfmt; see regen.sh.
+  3. The JSON-schema block typify copies above every type: it repeats
+     jellyfin-openapi-stable.json, checked in beside this script.
+  4. `FromStr` and the three `TryFrom` string impls of every enum: nothing
+     parses one; serde reads them through `Deserialize`.
+
+All run after postprocess_enums.py and before rustfmt; see regen.sh.
 """
 import re
 import sys
@@ -106,6 +111,26 @@ def collapse_trivial_default_impls(text: str) -> tuple[str, list]:
     return text, collapsed
 
 
+SCHEMA_DOC_RE = re.compile(
+    r'(?:^[ \t]*#\[doc = r""\]\n)?^[ \t]*#\[doc = r" <details><summary>JSON schema</summary>"\]\n'
+    r'.*?^[ \t]*#\[doc = r" </details>"\]\n',
+    re.S | re.M,
+)
+
+ENUM_RE = re.compile(r"^pub enum (\w+) \{", re.M)
+
+
+def drop_enum_string_impls(text: str) -> tuple[str, int]:
+    """Removes each enum's `FromStr`/`TryFrom` impls; the validating newtypes keep theirs."""
+    names = "|".join(ENUM_RE.findall(text))
+    return re.subn(
+        r"^impl ::std::(?:str::FromStr|convert::TryFrom<[^\n]*>)\s+for (?:" + names + r")\s*\{\n.*?^\}\n",
+        "",
+        text,
+        flags=re.S | re.M,
+    )
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} <path-to-models.rs>", file=sys.stderr)
@@ -116,6 +141,8 @@ def main():
 
     text, dropped_root_type = drop_jellyfin_schemas_type(text)
     text, collapsed = collapse_trivial_default_impls(text)
+    text, schema_docs = SCHEMA_DOC_RE.subn("", text)
+    text, string_impls = drop_enum_string_impls(text)
 
     with open(path, "w") as f:
         f.write(text)
@@ -125,6 +152,7 @@ def main():
         + ("yes" if dropped_root_type else "already gone")
     )
     print(f"postprocess_cleanup: collapsed {len(collapsed)} manual Default impl(s) into derive(Default)")
+    print(f"postprocess_cleanup: dropped {schema_docs} schema doc block(s), {string_impls} enum string impl(s)")
 
 
 if __name__ == "__main__":

@@ -20,11 +20,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,7 +53,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalFocusManager
@@ -118,9 +113,11 @@ import tv.jellybeam.player.Req
 import tv.jellybeam.player.RequestHost
 import tv.jellybeam.player.playbackActivityTracker
 import tv.jellybeam.player.playerLaunch
+import tv.jellybeam.ui.common.LocalLayerShown
 import tv.jellybeam.ui.common.serverHostLabel
 import tv.jellybeam.ui.detail.DetailScreen
 import tv.jellybeam.ui.detail.PersonScreen
+import tv.jellybeam.ui.discover.ActionPill
 import tv.jellybeam.ui.discover.DiscoverDetailScreen
 import tv.jellybeam.ui.discover.DiscoverGridScreen
 import tv.jellybeam.ui.discover.DiscoverPersonScreen
@@ -151,7 +148,6 @@ import tv.jellybeam.ui.music.LocalAmbientBlock
 import tv.jellybeam.ui.music.MusicBarHost
 import tv.jellybeam.ui.music.musicTrackKeys
 import tv.jellybeam.ui.music.musicBarInset
-import tv.jellybeam.ui.music.session
 import tv.jellybeam.ui.music.OpenNowPlayingOnMix
 import tv.jellybeam.ui.music.rememberHasMusicSession
 import tv.jellybeam.ui.report.ReportScreen
@@ -168,6 +164,7 @@ import tv.jellybeam.data.displayMessage
 import tv.jellybeam.data.identity
 import uniffi.jellybeam_core.LockAttempt
 import tv.jellybeam.data.runCatchingCancellable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -182,7 +179,6 @@ import uniffi.jellybeam_core.AccountInfo
 import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.CoreException
 import uniffi.jellybeam_core.HomeLayout
-import uniffi.jellybeam_core.SeerrBrowseKind
 import uniffi.jellybeam_core.SeerrMediaType
 import uniffi.jellybeam_core.favoritesView
 
@@ -214,10 +210,10 @@ class MainActivity : ComponentActivity() {
     /** docs/31 §4.5: what a remote's browsing ops reach, filled by the rail and stack that claim them. */
     private val remoteTargets = RemoteTargets()
 
-    /** docs/31 §4.5: this instance's port on the remote bridge; nothing takes an op unless it is resumed. */
     /** docs/29 §6: [ambientKeys] as a port that is `false` while no music session exists. */
     internal val ambient: (KeyEvent) -> Boolean = { ambientKeys?.invoke(it) == true }
 
+    /** docs/31 §4.5: this instance's port on the remote bridge; nothing takes an op unless it is resumed. */
     private val remoteUi = RemoteUi { op ->
         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             remoteTargets.take(op.also { endAmbientBefore(it, ambient) }, ::typeRemote) { key ->
@@ -261,11 +257,13 @@ class MainActivity : ComponentActivity() {
             ),
         )
         AppGraph.remoteControl.ui = remoteUi
-        arrive(createArrival(restored = savedInstanceState != null, parseExternalIntent(intent)))
+        val fromRecents = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        val arrival = createArrival(restored = savedInstanceState != null, fromRecents, parseExternalIntent(intent))
+        arrive(arrival)
         // docs/21 §1.3: the crash dialog never appears on a launch headed straight into
         // playback/detail -- computed once from this Activity's own launch intent, not the owner's
         // soon-settled request, so it can't race settling.
-        val launchedForExternalPlayback = isExternalPlaybackIntent(intent)
+        val launchedForExternalPlayback = arrival is ExternalPlaybackIntentResult.Play || arrival is ExternalPlaybackIntentResult.OpenDetail
         setContent {
             ProvideAccent {
                 CompositionLocalProvider(LocalAmbientBlock provides remember { AmbientBlocks() }, LocalRemoteTargets provides remoteTargets) {
@@ -297,6 +295,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         AppGraph.updateOwnerIfStarted()?.resume(this)
+        AppForeground.main.started(this)
         playbackActivityTracker.send(HostEvent.MainShown)
         PerfLog.refresh()
         if (PerfLog.enabled) startFrameMetrics() else stopFrameMetrics()
@@ -335,14 +334,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** docs/21 §1.3: whether [intent] is a play-deep-link/OPEN_DETAIL launch, computed with the
-     * same parse [arrive] gets -- the crash dialog's gate. */
-    private fun isExternalPlaybackIntent(intent: Intent): Boolean =
-        when (parseExternalIntent(intent)) {
-            is ExternalPlaybackIntentResult.Play, is ExternalPlaybackIntentResult.OpenDetail -> true
-            ExternalPlaybackIntentResult.NotExternal, ExternalPlaybackIntentResult.Invalid -> false
-        }
-
     /** The raw start extras go to the parse untyped, so a wrongly typed one is rejected rather than read as absent. */
     @Suppress("DEPRECATION") // Bundle.get(String) is the only type-agnostic read
     private fun parseExternalIntent(intent: Intent): ExternalPlaybackIntentResult = ExternalPlaybackContract.parse(
@@ -372,7 +363,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        playbackActivityTracker.send(HostEvent.MainHidden)
+        if (AppForeground.main.stopped(this)) playbackActivityTracker.send(HostEvent.MainHidden)
     }
 
     /**
@@ -467,9 +458,9 @@ internal fun PlayerFlow.waitingDetail(): Req<Req.Kind.OpenDetail>? {
     return Req(req.id, req.kind as? Req.Kind.OpenDetail ?: return null, req.origin)
 }
 
-/** docs/17 §3: a recreated Activity's intent was handled before the recreate, so only a fresh create's intent arrives. */
-internal fun createArrival(restored: Boolean, parsed: ExternalPlaybackIntentResult): ExternalPlaybackIntentResult =
-    if (restored) ExternalPlaybackIntentResult.NotExternal else parsed
+/** docs/17 §3: a recreated Activity's intent, and the one Recents reopens a closed app with, were handled before, so only a fresh launch's arrives. */
+internal fun createArrival(restored: Boolean, fromRecents: Boolean, parsed: ExternalPlaybackIntentResult): ExternalPlaybackIntentResult =
+    if (restored || fromRecents) ExternalPlaybackIntentResult.NotExternal else parsed
 
 /** The account tree's root as the owner gates requests on it: resolving, Home-rooted, or sign-in. */
 internal fun rootOf(stack: NavBackStack?): PlayerFlow.Root = when {
@@ -586,9 +577,9 @@ internal suspend fun handleOpenDetail(
     if (card != null) {
         val current = readyStack.current
         val newStack = if (current is Screen.Detail && current.card.itemType == EPISODE_ITEM_TYPE) {
-            readyStack.replaceDetail(card)
+            readyStack.replace(screenForLibraryCard(card))
         } else {
-            readyStack.pushDetail(card)
+            readyStack.pushCard(card)
         }
         land(newStack)
     } else if (remote) {
@@ -758,7 +749,7 @@ private fun RetainedScreenLayer(
             .focusProperties { enter = { if (gateEnter(isTop, focusGate.value)) FocusRequester.Default else FocusRequester.Cancel } }
             .focusGroup(),
     ) {
-        CompositionLocalProvider(LocalFocusSeat provides seat, LocalFocusGate provides focusGate, LocalMusicBarInset provides musicBarInset, content = content)
+        CompositionLocalProvider(LocalFocusSeat provides seat, LocalFocusGate provides focusGate, LocalMusicBarInset provides musicBarInset, LocalLayerShown provides isShown, content = content)
     }
 }
 
@@ -778,7 +769,7 @@ private fun DrawerlessLayer(content: @Composable () -> Unit) {
 private fun JellybeamRoot(
     onExitApp: () -> Unit,
     /** docs/21 §1.3: this Activity's own launch intent, not the owner's (soon-settled) request
-     * -- see [MainActivity.isExternalPlaybackIntent]. */
+     * -- see [createArrival]. */
     launchedForExternalPlayback: Boolean = false,
     /** [MainActivity.firstFrameElapsedMs] -- `null` until first frame, then gates the cold-start
      * `validateSession` call below (docs/10). */
@@ -910,12 +901,12 @@ private fun JellybeamRoot(
     var removingServerIndex by remember { mutableStateOf<UInt?>(null) }
     var serverManagementError by remember { mutableStateOf<String?>(null) }
 
-    fun showReauthorization(target: ReauthorizationTarget) {
+    fun showReauthorization(index: UInt, account: AccountInfo) {
         focusManager.clearFocus(force = true)
         addServerActive = false
         manageServersActive = false
         serverManagementError = null
-        reauthorizationTarget = target
+        reauthorizationTarget = ReauthorizationTarget(index, account.serverUrl, account.userId, account.userName)
     }
 
     fun closeReauthorization() {
@@ -953,14 +944,7 @@ private fun JellybeamRoot(
                     val account = lookup.accounts[targetIndex.toInt()]
                     accounts = lookup.accounts
                     activeAccountIndex = lookup.activeIndex
-                    showReauthorization(
-                        ReauthorizationTarget(
-                            index = targetIndex,
-                            serverUrl = account.serverUrl,
-                            userId = account.userId,
-                            userName = account.userName,
-                        ),
-                    )
+                    showReauthorization(targetIndex, account)
                 },
             )
             authorizationRecoveryCoordinator.consume(request.id)
@@ -974,14 +958,7 @@ private fun JellybeamRoot(
 
     fun reauthorizeServer(index: UInt) {
         val account = accounts.getOrNull(index.toInt()) ?: return
-        showReauthorization(
-            ReauthorizationTarget(
-                index = index,
-                serverUrl = account.serverUrl,
-                userId = account.userId,
-                userName = account.userName,
-            ),
-        )
+        showReauthorization(index, account)
     }
 
     /** Re-reads the saved accounts after an edit here; the active one's lock flag follows (docs/33 §2). */
@@ -1002,15 +979,13 @@ private fun JellybeamRoot(
                 if (removedActive) {
                     // The core epoch moved: the account tree resets from it (docs/18 §2.1).
                     manageServersActive = false
-                    removingServerIndex = null
                 } else {
                     rereadAccounts()
-                    removingServerIndex = null
                 }
             } catch (error: CoreException) {
                 serverManagementError = error.displayMessage(AppGraph.strings)
-                removingServerIndex = null
             }
+            removingServerIndex = null
         }
     }
 
@@ -1050,8 +1025,16 @@ private fun JellybeamRoot(
                 event,
                 hasAccounts = accounts.isNotEmpty(),
                 checkSession = { checkSession(force = false) },
-                foreground = { composableScope.launch { runCatchingCancellable { gateway.onForeground() } } },
-                background = { composableScope.launch { runCatchingCancellable { gateway.onBackground() } } },
+                // docs/02: on the process, since a Back exit ends this composition before its last ON_STOP's launch would run.
+                foreground = {
+                    AppForeground.screen.started(lifecycleOwner)
+                    AppGraph.processScope.launch(Dispatchers.Main.immediate) { runCatchingCancellable { gateway.onForeground() } }
+                },
+                background = {
+                    if (AppForeground.screen.stopped(lifecycleOwner)) {
+                        AppGraph.processScope.launch(Dispatchers.Main.immediate) { runCatchingCancellable { gateway.onBackground() } }
+                    }
+                },
             )
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1392,6 +1375,9 @@ private fun JellybeamRoot(
             // docs/29 §9 G2/G3: the bar's art block and the drawer's Now playing entry.
             val openNowPlaying: () -> Unit = remember { { go { it.toNowPlaying() } } }
             OpenNowPlayingOnMix(musicOwner, openNowPlaying)
+            val openDiscoverDetail: (SeerrMediaType, Long) -> Unit = remember {
+                { mediaType, tmdbId -> go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) } }
+            }
 
             // docs/29 §9: the music pages' navigation and playback; each music screen hosts its own ··· menu.
             val musicNav = remember {
@@ -1472,23 +1458,24 @@ private fun JellybeamRoot(
                                 onOpenNowPlaying = openNowPlaying,
                                 content = content,
                             )
-                            when (entry) {
-                                Screen.Home -> Drawer(Screen.Home) {
-                                    HomeHost(
-                                        layout = homeLayout,
-                                        args = HomeHostArgs(
-                                            onOpenDetail = openDetail,
-                                            isTop = isTop,
-                                            onNavigate = navigateFromDrawer,
-                                        ),
-                                    )
-                                }
+                            // A screen with no key of its own (viewModelStoreKey) keeps the Activity's store.
+                            val storeOwner = entry.viewModelStoreKey(stack.ids[index])
+                                ?.let { screenStoreOwners.getOrPut(it) { ScreenViewModelStoreOwner() } } ?: LocalViewModelStoreOwner.current!!
+                            CompositionLocalProvider(LocalViewModelStoreOwner provides storeOwner) {
+                                when (entry) {
+                                    Screen.Home -> Drawer(Screen.Home) {
+                                        HomeHost(
+                                            layout = homeLayout,
+                                            args = HomeHostArgs(
+                                                onOpenDetail = openDetail,
+                                                isTop = isTop,
+                                                onNavigate = navigateFromDrawer,
+                                            ),
+                                        )
+                                    }
 
-                                // docs/32 §2: the preview's entry; the drawer and Screen name the enum value, never its package.
-                                Screen.QuickView -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    Drawer(entry) {
+                                    // docs/32 §2: the preview's entry; the drawer and Screen name the enum value, never its package.
+                                    Screen.QuickView -> Drawer(entry) {
                                         HomeLayout.QUICK_VIEW.spec.Screen(
                                             HomeHostArgs(
                                                 onOpenDetail = openDetail,
@@ -1498,45 +1485,35 @@ private fun JellybeamRoot(
                                             ),
                                         )
                                     }
-                                }
 
-                                is Screen.Library -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    Drawer(entry) {
+                                    is Screen.Library -> Drawer(entry) {
                                         LibraryScreen(
                                             view = entry.view,
                                             onOpenDetail = openDetail,
                                             isTop = isTop,
                                         )
                                     }
-                                }
 
-                                Screen.Search -> DrawerlessLayer {
-                                    SearchScreen(
-                                        onOpenDetail = openDetail,
-                                        onOpenDiscoverDetail = { mediaType, tmdbId ->
-                                            go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) }
-                                        },
-                                        discoverConfigured = discoverConfigured,
-                                        isTop = isTop,
-                                        musicNav = musicNav,
-                                    )
-                                }
+                                    Screen.Search -> DrawerlessLayer {
+                                        SearchScreen(
+                                            onOpenDetail = openDetail,
+                                            onOpenDiscoverDetail = openDiscoverDetail,
+                                            discoverConfigured = discoverConfigured,
+                                            isTop = isTop,
+                                            musicNav = musicNav,
+                                        )
+                                    }
 
-                                // Settings/Detail get the drawer too, same shape as Home/Library
-                                // above. Search stays drawer-less: its query field owns D-pad Left.
-                                Screen.Settings -> Drawer(Screen.Settings) {
-                                    SettingsScreen(
-                                        isTop = isTop,
-                                        onReportProblem = { go { it.push(Screen.Report) } },
-                                    )
-                                }
+                                    // Settings/Detail get the drawer too, same shape as Home/Library
+                                    // above. Search stays drawer-less: its query field owns D-pad Left.
+                                    Screen.Settings -> Drawer(Screen.Settings) {
+                                        SettingsScreen(
+                                            isTop = isTop,
+                                            onReportProblem = { go { it.push(Screen.Report) } },
+                                        )
+                                    }
 
-                                is Screen.Detail -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    Drawer(entry) {
+                                    is Screen.Detail -> Drawer(entry) {
                                         // Captures the id, not [stack], so a push keeps this layer's callback equal.
                                         val entryId = stack.ids[index]
                                         DetailScreen(
@@ -1564,135 +1541,99 @@ private fun JellybeamRoot(
                                             },
                                         )
                                     }
-                                }
 
-                                // docs/11 §Person page: a cast member's library titles, reached from a Detail cast row.
-                                is Screen.Person -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    Drawer(entry) {
+                                    // docs/11 §Person page: a cast member's library titles, reached from a Detail cast row.
+                                    is Screen.Person -> Drawer(entry) {
                                         PersonScreen(
                                             personId = entry.personId,
                                             personName = entry.name,
                                             isTop = isTop,
                                             onOpenDetail = openDetail,
-                                            onOpenDiscoverDetail = { mediaType, tmdbId ->
-                                                go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) }
-                                            },
+                                            onOpenDiscoverDetail = openDiscoverDetail,
                                         )
                                     }
-                                }
 
-                                // docs/14-seerr-discover.md: Discover home, reached only via the
-                                // drawer entry gated on [discoverConfigured].
-                                Screen.Discover -> Drawer(Screen.Discover) {
-                                    DiscoverScreen(
-                                        isTop = isTop,
-                                        onOpenGrid = { kind, title, genreId, genreName ->
-                                            go { it.push(Screen.DiscoverGrid(kind, title, genreId, genreName)) }
-                                        },
-                                        onOpenDetail = { mediaType, tmdbId ->
-                                            go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) }
-                                        },
-                                        onOpenSearch = { go { it.push(Screen.DiscoverSearch) } },
-                                        onOpenMyRequests = { go { it.push(Screen.DiscoverRequests) } },
-                                    )
-                                }
+                                    // docs/14-seerr-discover.md: Discover home, reached only via the
+                                    // drawer entry gated on [discoverConfigured].
+                                    Screen.Discover -> Drawer(Screen.Discover) {
+                                        DiscoverScreen(
+                                            isTop = isTop,
+                                            onOpenGrid = { kind, title, genreId, genreName ->
+                                                go { it.push(Screen.DiscoverGrid(kind, title, genreId, genreName)) }
+                                            },
+                                            onOpenDetail = openDiscoverDetail,
+                                            onOpenSearch = { go { it.push(Screen.DiscoverSearch) } },
+                                            onOpenMyRequests = { go { it.push(Screen.DiscoverRequests) } },
+                                        )
+                                    }
 
-                                is Screen.DiscoverGrid -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    Drawer(entry) {
+                                    is Screen.DiscoverGrid -> Drawer(entry) {
                                         DiscoverGridScreen(
                                             kind = entry.kind,
                                             title = entry.title,
                                             genreId = entry.genreId,
                                             genreName = entry.genreName,
                                             isTop = isTop,
-                                            onOpenDetail = { mediaType, tmdbId ->
-                                                go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) }
-                                            },
+                                            onOpenDetail = openDiscoverDetail,
                                         )
                                     }
-                                }
 
-                                is Screen.DiscoverDetail -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    Drawer(entry) {
+                                    is Screen.DiscoverDetail -> Drawer(entry) {
                                         DiscoverDetailScreen(
                                             mediaType = entry.mediaType,
                                             tmdbId = entry.tmdbId,
                                             isTop = isTop,
-                                            onOpenDetail = { mediaType, tmdbId ->
-                                                go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) }
-                                            },
+                                            onOpenDetail = openDiscoverDetail,
                                             onOpenPerson = { personId -> go { it.push(Screen.DiscoverPerson(personId)) } },
                                             onGoToLibrary = openDiscoverLibraryItem,
                                         )
                                     }
-                                }
 
-                                is Screen.DiscoverPerson -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    Drawer(entry) {
+                                    is Screen.DiscoverPerson -> Drawer(entry) {
                                         DiscoverPersonScreen(
                                             personId = entry.personId,
                                             isTop = isTop,
-                                            onOpenDetail = { mediaType, tmdbId ->
-                                                go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) }
-                                            },
+                                            onOpenDetail = openDiscoverDetail,
                                         )
                                     }
-                                }
 
-                                Screen.DiscoverRequests -> Drawer(Screen.DiscoverRequests) {
-                                    DiscoverRequestsScreen(
-                                        isTop = isTop,
-                                        onOpenDetail = { mediaType, tmdbId ->
-                                            go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) }
-                                        },
-                                    )
-                                }
-
-                                // Drawer-less, like Screen.Search: its query field owns D-pad Left.
-                                Screen.DiscoverSearch -> DrawerlessLayer {
-                                    DiscoverSearchScreen(
-                                        isTop = isTop,
-                                        onOpenDetail = { mediaType, tmdbId ->
-                                            go { it.push(Screen.DiscoverDetail(mediaType, tmdbId)) }
-                                        },
-                                    )
-                                }
-
-                                // docs/21 §1.2: drawer-less like Search/DiscoverSearch (Back
-                                // pops, no library rail); pushed from Settings › Troubleshooting
-                                // or the post-crash dialog.
-                                Screen.Report -> DrawerlessLayer { ReportScreen(onExit = { go { it.pop() } }, isTop = isTop) }
-
-                                // docs/28 §1: drawer-less like Report; the screen's own Back leaves the group before it pops.
-                                is Screen.WatchTogether -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    // Captures the id, not [stack], so a push keeps this layer's callback equal.
-                                    val entryId = stack.ids[index]
-                                    DrawerlessLayer {
-                                        WatchTogetherScreen(
-                                            itemId = entry.itemId,
-                                            resumeTicks = entry.resumeTicks,
+                                    Screen.DiscoverRequests -> Drawer(Screen.DiscoverRequests) {
+                                        DiscoverRequestsScreen(
                                             isTop = isTop,
-                                            onExit = { go { it.popIfTop(entryId) } },
-                                            onChooseTitle = { go { it.push(Screen.Search) } },
+                                            onOpenDetail = openDiscoverDetail,
                                         )
                                     }
-                                }
 
-                                // docs/29 §9: the music pages, each under the drawer like Library.
-                                is Screen.MusicLibrary, is Screen.MusicAlbum, is Screen.MusicArtist, is Screen.MusicSongs, is Screen.MusicPlaylist ->
-                                    CompositionLocalProvider(
-                                        LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                    ) {
+                                    // Drawer-less, like Screen.Search: its query field owns D-pad Left.
+                                    Screen.DiscoverSearch -> DrawerlessLayer {
+                                        DiscoverSearchScreen(
+                                            isTop = isTop,
+                                            onOpenDetail = openDiscoverDetail,
+                                        )
+                                    }
+
+                                    // docs/21 §1.2: drawer-less like Search/DiscoverSearch (Back
+                                    // pops, no library rail); pushed from Settings › Troubleshooting
+                                    // or the post-crash dialog.
+                                    Screen.Report -> DrawerlessLayer { ReportScreen(onExit = { go { it.pop() } }, isTop = isTop) }
+
+                                    // docs/28 §1: drawer-less like Report; the screen's own Back leaves the group before it pops.
+                                    is Screen.WatchTogether -> {
+                                        // Captures the id, not [stack], so a push keeps this layer's callback equal.
+                                        val entryId = stack.ids[index]
+                                        DrawerlessLayer {
+                                            WatchTogetherScreen(
+                                                itemId = entry.itemId,
+                                                resumeTicks = entry.resumeTicks,
+                                                isTop = isTop,
+                                                onExit = { go { it.popIfTop(entryId) } },
+                                                onChooseTitle = { go { it.push(Screen.Search) } },
+                                            )
+                                        }
+                                    }
+
+                                    // docs/29 §9: the music pages, each under the drawer like Library.
+                                    is Screen.MusicLibrary, is Screen.MusicAlbum, is Screen.MusicArtist, is Screen.MusicSongs, is Screen.MusicPlaylist ->
                                         // docs/29 §9 Keys: page and channel keys change track on every music page.
                                         Box(Modifier.musicTrackKeys()) {
                                             Drawer(entry) {
@@ -1706,26 +1647,24 @@ private fun JellybeamRoot(
                                                 }
                                             }
                                         }
-                                    }
 
-                                // docs/29 §9 F/H: full screen, drawer-less like Report; each leaves on its own once nothing plays.
-                                Screen.MusicNowPlaying, Screen.MusicQueue -> CompositionLocalProvider(
-                                    LocalViewModelStoreOwner provides screenStoreOwners.getOrPut(entry.viewModelStoreKey(stack.ids[index])!!) { ScreenViewModelStoreOwner() },
-                                ) {
-                                    // Captures the id, not [stack], so a push keeps this layer's callback equal.
-                                    val entryId = stack.ids[index]
-                                    val leave = remember(entryId) { { go { it.popIfTop(entryId) } } }
-                                    Box(Modifier.musicTrackKeys()) {
-                                        if (entry == Screen.MusicNowPlaying) {
-                                            MusicNowPlayingScreen(isTop, musicNav, onOpenQueue = { go { it.push(Screen.MusicQueue) } }, onExit = leave)
-                                        } else {
-                                            MusicQueueScreen(isTop, musicNav, onExit = leave)
+                                    // docs/29 §9 F/H: full screen, drawer-less like Report; each leaves on its own once nothing plays.
+                                    Screen.MusicNowPlaying, Screen.MusicQueue -> {
+                                        // Captures the id, not [stack], so a push keeps this layer's callback equal.
+                                        val entryId = stack.ids[index]
+                                        val leave = remember(entryId) { { go { it.popIfTop(entryId) } } }
+                                        Box(Modifier.musicTrackKeys()) {
+                                            if (entry == Screen.MusicNowPlaying) {
+                                                MusicNowPlayingScreen(isTop, musicNav, onOpenQueue = { go { it.push(Screen.MusicQueue) } }, onExit = leave)
+                                            } else {
+                                                MusicQueueScreen(isTop, musicNav, onExit = leave)
+                                            }
                                         }
                                     }
-                                }
 
-                                // Unreachable: SignIn never appears on a Home-rooted stack.
-                                Screen.SignIn -> Unit
+                                    // Unreachable: SignIn never appears on a Home-rooted stack.
+                                    Screen.SignIn -> Unit
+                                }
                             }
                         }
                         }
@@ -1749,12 +1688,7 @@ private fun JellybeamRoot(
             } else {
                 // SignIn-rooted stack: a successful sign-in moves the core epoch, which takes the same
                 // reset as "Add server", since the drawer's account/library fetch already ran signed out.
-                when (current) {
-                    Screen.SignIn -> SignInSurface {
-                        SignInScreen(onSignedIn = {})
-                    }
-                    else -> Unit // unreachable: see NavBackStack's own construction sites
-                }
+                if (current == Screen.SignIn) SignInSurface { SignInScreen(onSignedIn = {}) }
             }
             }
         }
@@ -1819,48 +1753,17 @@ private fun CrashPromptDialog(onReportNow: () -> Unit, onLater: () -> Unit, onDi
                 style = TextStyle(fontFamily = JellybeamTheme.Archivo, fontWeight = FontWeight.Bold, color = JellybeamTheme.Panna, fontSize = 20.sp),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                CrashPromptButton(
+                ActionPill(
                     label = androidx.compose.ui.res.stringResource(R.string.crash_prompt_report_now),
                     onClick = onReportNow,
+                    maxLines = Int.MAX_VALUE,
                     modifier = Modifier.focusRequester(reportNowRequester),
                     primary = true,
                 )
-                CrashPromptButton(label = androidx.compose.ui.res.stringResource(R.string.crash_prompt_later), onClick = onLater)
-                CrashPromptButton(label = androidx.compose.ui.res.stringResource(R.string.crash_prompt_discard), onClick = onDiscard)
+                ActionPill(label = androidx.compose.ui.res.stringResource(R.string.crash_prompt_later), onClick = onLater, maxLines = Int.MAX_VALUE)
+                ActionPill(label = androidx.compose.ui.res.stringResource(R.string.crash_prompt_discard), onClick = onDiscard, maxLines = Int.MAX_VALUE)
             }
         }
-    }
-}
-
-/** [CrashPromptDialog]'s pill button -- same fill-on-focus recipe as
- * [tv.jellybeam.ui.discover.DiscoverDetailScreen]'s private `ActionPill`. */
-@Composable
-private fun CrashPromptButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, primary: Boolean = false) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isFocused by interactionSource.collectIsFocusedAsState()
-    val accent = LocalAccent.current
-    Box(
-        modifier = modifier
-            .background(if (isFocused) accent.accent else Color.Transparent, RoundedCornerShape(50))
-            .let {
-                if (!isFocused) {
-                    it.border(1.dp, if (primary) accent.accentInk else JellybeamTheme.Hairline, RoundedCornerShape(50))
-                } else {
-                    it
-                }
-            }
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 10.dp),
-    ) {
-        BasicText(
-            text = label,
-            style = TextStyle(
-                fontFamily = JellybeamTheme.Archivo,
-                fontWeight = FontWeight.SemiBold,
-                color = if (isFocused) accent.onAccent else JellybeamTheme.Panna,
-                fontSize = 14.sp,
-            ),
-        )
     }
 }
 

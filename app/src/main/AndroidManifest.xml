@@ -43,7 +43,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation"
+            android:configChanges="keyboard|keyboardHidden|navigation|screenSize|smallestScreenSize|screenLayout|orientation|density|fontScale|uiMode|colorMode"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
@@ -73,7 +73,7 @@
 
         <activity
             android:name=".player.PlaybackActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation|screenSize|smallestScreenSize|screenLayout|orientation"
+            android:configChanges="keyboard|keyboardHidden|navigation|screenSize|smallestScreenSize|screenLayout|orientation|density|fontScale|uiMode|colorMode|locale|layoutDirection"
             android:exported="false"
             android:launchMode="singleInstance"
             android:resizeableActivity="true"

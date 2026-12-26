@@ -117,7 +117,10 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
     // Movies are direct children of the Movies library folder.
     let expected_movies = corpus_movie_count();
     let movie_count = wait_for("movies", expected_movies, Duration::from_secs(30), || {
-        mirror.children(&movies_id, Sort::NameAsc, 0, 200).len()
+        mirror
+            .children_checked(&movies_id, Sort::NameAsc, 0, 200)
+            .unwrap_or_default()
+            .len()
     })
     .await;
     assert_eq!(
@@ -153,7 +156,9 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
     // The server only returns `ParentId` when explicitly requested (see
     // `rows::browse_parent_id`); assert the browse path works end to end against the real
     // server response, series -> seasons -> episodes.
-    let series_rows = mirror.children(&shows_id, Sort::NameAsc, 0, 200);
+    let series_rows = mirror
+        .children_checked(&shows_id, Sort::NameAsc, 0, 200)
+        .expect("children");
     assert_eq!(
         series_rows.len(),
         2,
@@ -166,7 +171,12 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
             &format!("seasons of {}", series.name),
             1,
             Duration::from_secs(15),
-            || mirror.children(&series.id, Sort::NameAsc, 0, 200).len(),
+            || {
+                mirror
+                    .children_checked(&series.id, Sort::NameAsc, 0, 200)
+                    .unwrap_or_default()
+                    .len()
+            },
         )
         .await;
         assert!(
@@ -176,9 +186,13 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
             series.id
         );
 
-        let season_rows = mirror.children(&series.id, Sort::NameAsc, 0, 200);
+        let season_rows = mirror
+            .children_checked(&series.id, Sort::NameAsc, 0, 200)
+            .expect("children");
         for season in &season_rows {
-            let episodes = mirror.children(&season.id, Sort::NameAsc, 0, 200);
+            let episodes = mirror
+                .children_checked(&season.id, Sort::NameAsc, 0, 200)
+                .expect("children");
             assert!(
                 !episodes.is_empty(),
                 "season {:?} ({}) under series {:?} should have at least one episode as a child, got 0",
@@ -203,7 +217,8 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
 
     // Detail view: blob round-trips through the mirror.
     let some_movie_id = mirror
-        .children(&movies_id, Sort::NameAsc, 0, 1)
+        .children_checked(&movies_id, Sort::NameAsc, 0, 1)
+        .expect("children")
         .first()
         .map(|c| c.id.clone());
     if let Some(id) = some_movie_id {

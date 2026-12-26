@@ -67,6 +67,22 @@ class QuickViewFormattingTest {
             time,
         )
 
+    /** docs/18 §3: only a button that plays names an item, so Random and Details preload nothing. */
+    @Test
+    fun `itemOf names what a play button plays and nothing for the others`() {
+        val own = testCard(id = "own", itemType = "Episode")
+        val next = testCard(id = "next", itemType = "Episode")
+        val row = BoardRow(
+            key = "k", kind = RowKind.RESUME, item = own, lastPlayedDate = null, buttons = emptyList(),
+            seasonMap = null, map = map(null, 1, 1), fact = null,
+        )
+        assertEquals(own, row.itemOf(RowAction.Resume))
+        assertEquals(own, row.itemOf(RowAction.FromStart))
+        assertEquals(next, row.itemOf(RowAction.Play(next, false)))
+        assertNull(row.itemOf(RowAction.RandomEpisode("show")))
+        assertNull(row.itemOf(RowAction.Details(own)))
+    }
+
     // ---- whenLabel (§1.2) ---------------------------------------------------
 
     @Test

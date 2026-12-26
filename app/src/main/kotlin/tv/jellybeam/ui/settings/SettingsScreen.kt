@@ -3,7 +3,6 @@ package tv.jellybeam.ui.settings
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -129,7 +128,7 @@ fun SettingsScreen(
     /** docs/21-user-reporting.md §1.2: pushes [tv.jellybeam.nav.Screen.Report]. No-op default for
      * other call sites (e.g. focus/section tests). */
     onReportProblem: () -> Unit = {},
-    viewModel: SettingsViewModel = viewModel(factory = SettingsViewModelFactory(AppGraph.gateway)),
+    viewModel: SettingsViewModel = viewModel { SettingsViewModel(AppGraph.gateway, AppGraph.settingsStore) },
 ) {
     val state by viewModel.state.collectAsState()
     val sections = remember { settingsSectionOrder() }

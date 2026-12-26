@@ -158,8 +158,8 @@ Target selection, a pure `route(command, live)`:
 | `PlayPause` | `togglePlayPause` | Toggle |
 | `Seek` | `seekToPositionMs` (group-aware) | `Transport(SeekTo)` |
 | `NextTrack` / `PreviousTrack` | Remote list, else `playNextEpisode` / `playPrevious` | `Transport(Next)` / `Transport(Previous)` |
-| `Rewind` / `FastForward` | `seek(∓skip)` using the skip settings (docs/12) | Seek ∓10 s |
-| `Stop` | `stopFromRemote` (leaves any group) | `MusicEvent.Stop` |
+| `Rewind` / `FastForward` | `seek(∓skip)` using the skip settings (docs/12) | Seek ∓10 s from the live position |
+| `Stop` | `stopFromRemote` (leaves any group; also while the title is still opening) | `MusicEvent.Stop` |
 
 The live player is reached through a new transport port on the existing
 `PlayerHandle`, so no second handle exists.

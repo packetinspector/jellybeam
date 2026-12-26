@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.signin
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.AppGraph
 import tv.jellybeam.data.CoreGateway
@@ -274,16 +273,4 @@ class SignInViewModel(
 internal fun singleUnsavedServerToPrefill(servers: List<DiscoveredServer>, touched: Boolean): DiscoveredServer? {
     if (touched) return null
     return servers.filter { !it.alreadySaved }.singleOrNull()
-}
-
-class SignInViewModelFactory(
-    private val gateway: CoreGateway,
-    private val strings: UiStrings,
-    private val reauthorizationTarget: ReauthorizationTarget? = null,
-) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(SignInViewModel::class.java))
-        return SignInViewModel(gateway, strings, reauthorizationTarget) as T
-    }
 }

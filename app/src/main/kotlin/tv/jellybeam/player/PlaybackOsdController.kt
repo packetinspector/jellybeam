@@ -91,7 +91,7 @@ class PlaybackOsdController(
 }
 
 /**
- * docs/12 §9, docs/28 §4: solo ([groupPhase] null) reveals on either edge; in a group only a member's Pause does, so a
+ * docs/12 §9, docs/28 §1: solo ([groupPhase] null) reveals on either edge; in a group only a member's Pause does, so a
  * seek's Waiting hold or a drift hold keeps hidden Left/Right as seeks.
  */
 fun pauseRevealsOsd(paused: Boolean, groupPhase: SyncPlayPhase?): Boolean =

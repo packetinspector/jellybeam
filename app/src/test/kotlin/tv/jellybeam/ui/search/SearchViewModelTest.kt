@@ -9,12 +9,14 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import kotlinx.coroutines.test.advanceTimeBy
 import tv.jellybeam.data.emptySeerrPage
 import uniffi.jellybeam_core.Card
+import uniffi.jellybeam_core.ChangeEvent
 import uniffi.jellybeam_core.SeerrAvailability
 import uniffi.jellybeam_core.SeerrCard
 import uniffi.jellybeam_core.SeerrMediaType
@@ -37,6 +39,24 @@ class SearchViewModelTest {
         assertTrue(fake.searchCalls.isEmpty())
     }
 
+    /** The next query is not called empty on the answer of the one before it. */
+    @Test
+    fun `no matches waits for the query on screen to be answered`() = runTest {
+        val viewModel = SearchViewModel(FakeCoreGateway(searchResultsByQuery = mapOf("quantum" to listOf(testCard(id = "q1")))))
+        fun noMatches() = viewModel.state.value.run { showNoMatches(query, answered, results, discover) }
+
+        viewModel.onQueryChange("quanx")
+        assertFalse(noMatches())
+        advanceUntilIdle()
+        assertTrue(noMatches())
+
+        viewModel.onQueryChange("quantum")
+        assertFalse(noMatches())
+        // Back to the answered query before the debounce: its answer still stands.
+        viewModel.onQueryChange("quanx")
+        assertTrue(noMatches())
+    }
+
     @Test
     fun `a query change debounces and then populates results`() = runTest {
         val results = listOf(testCard(id = "q1", name = "Quantum Static"))
@@ -50,7 +70,7 @@ class SearchViewModelTest {
 
         assertEquals(listOf(FakeCoreGateway.SearchCall("quantum", 60u)), fake.searchCalls)
         assertEquals(results, viewModel.state.value.results)
-        assertEquals(false, viewModel.state.value.isSearching)
+        assertEquals("quantum", viewModel.state.value.answered)
     }
 
     @Test
@@ -66,6 +86,31 @@ class SearchViewModelTest {
         advanceUntilIdle()
 
         assertEquals(listOf(SearchedKind.Films, SearchedKind.Music), viewModel.state.value.searched)
+    }
+
+    /** docs/16 §4.6: a title watched from a result shows it on return, without the text changing. */
+    @Test
+    fun `a change to a shown result re-reads the results once back on top`() = runTest {
+        val fake = FakeCoreGateway(searchResultsByQuery = mapOf("quantum" to listOf(testCard(id = "q1"), testCard(id = "q2"))))
+        val viewModel = SearchViewModel(fake)
+        viewModel.onQueryChange("quantum")
+        advanceUntilIdle()
+        val watched = testCard(id = "q1", played = true)
+        fake.cardsByItemId["q1"] = watched
+
+        fake.emitChange(ChangeEvent.Upserted(listOf("other"), null))
+        advanceUntilIdle()
+        assertEquals("another title's change asks nothing", 0, fake.cardsByIdsCalls)
+
+        viewModel.setActive(false)
+        fake.emitChange(ChangeEvent.Upserted(listOf("q1"), null))
+        advanceUntilIdle()
+        assertEquals("a hidden page waits", 0, fake.cardsByIdsCalls)
+        viewModel.setActive(true)
+        advanceUntilIdle()
+        // A title the mirror no longer has keeps its place, so the focused result never moves.
+        assertEquals(listOf(watched, testCard(id = "q2")), viewModel.state.value.results)
+        assertEquals(1, fake.searchCalls.size)
     }
 
     @Test
@@ -104,7 +149,7 @@ class SearchViewModelTest {
             fake.searchCalls.size,
         )
         assertEquals(emptyList<Card>(), viewModel.state.value.results)
-        assertEquals(false, viewModel.state.value.isSearching)
+        assertEquals("", viewModel.state.value.answered)
     }
 
     /**

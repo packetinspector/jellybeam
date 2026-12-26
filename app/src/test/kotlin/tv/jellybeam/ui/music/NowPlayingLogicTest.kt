@@ -79,7 +79,6 @@ class NowPlayingLogicTest {
         val m = model(now())
         assertEquals("Song b", m.title)
         assertEquals("Performer A", m.artistLine)
-        assertEquals("Album Artist", m.artistName)
         assertEquals("Synthetic Album · 2022 · Disc 1, track 2", m.meta)
         assertEquals("QUEUE │ 2 OF 5 │ 10 MIN", m.queueLine)
         assertEquals("Song c", m.upNext?.title)

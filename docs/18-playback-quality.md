@@ -271,6 +271,10 @@ Session threading rules shared by every path above:
   It is sent exactly once: a Stopped already on the wire is never re-queued,
   since Jellyfin can take over a second to answer one and would record a
   second stop.
+  The next session's Start waits for it, at most 3 s: Jellyfin's Stopped
+  clears the device's now-playing item whatever it names.
+- A session's reports say where it opened until the first position arrives,
+  so a slow or failed open never tells the server 0:00.
   The mirror write stays synchronous: it is the barrier a same-item
   resume reads through (docs/17 §6).
 - The synchronous `fetch_item_dto` reads the mirror on the caller's thread
@@ -310,12 +314,17 @@ Session threading rules shared by every path above:
   `onRenderedFirstFrame` or a 1500ms fallback timer, whichever comes first. `getMediaSegments`
   (auto-skip can fire at 0s) and `episodeNeighbors` stay immediate.
 - `PreloadOnDwell` (docs/13) now also fires from the Home hero region,
-  library grid cells, and `PlaybackViewModel.showCountdownCard` (once per
-  next-up item), alongside Home shelves and Detail. A fired item re-arms
+  library grid cells and QuickView's open row (the button in focus, when it
+  plays), alongside Home shelves and Detail. In the player,
+  `PlaybackViewModel.showCountdownCard` preloads the next episode with the same
+  re-arm and bound while its card shows, and resting on the OSD's Next or
+  Previous preloads what it would play once. A fired item re-arms
   itself every `PRELOAD_REARM_MILLIS` (mirrors §2's Rust TTL) while it
   stays focused, cancelled on unfocus, so a long dwell never plays against
-  a stale cache entry; it stops after `PRELOAD_MAX_FIRES` (~2.5 min), so an
-  idle screen stops asking the server.
+  a stale cache entry, and starts over on return from the player, whose Play
+  consumed the answer; a control a refresh retargets under focus moves its
+  preload to the new item (`RetargetPreload`); it stops after
+  `PRELOAD_MAX_FIRES` (~2.5 min), so an idle screen stops asking the server.
 - Settings: `SettingsViewModel.selectPlaybackQuality(PlaybackQuality)`;
   `ChipFieldRow` "Quality" first in the Playback section, key
   `playback/quality`, chips Direct Play / Auto / 20 Mbps / 8 Mbps /
@@ -357,8 +366,9 @@ Session threading rules shared by every path above:
     it."`
   - `fallBackToTranscode(reason)`: cancels any reconnect episode,
     snapshots the position, calls `gateway.prepareTranscodeFallback`,
-    loads the new plan (same tolerate/decoder preferences), re-seeds
-    `_positionTicks`, updates `playMethod`/`transcodeReason`, keeps every
+    loads the new plan (same tolerate/decoder preferences) where
+    `_positionTicks` is by then, so a seek made meanwhile counts, and
+    paused if the viewer paused, updates `playMethod`/`transcodeReason`, keeps every
     other session field (next-up, segments, trickplay). Failure → the
     fatal path with the core's message. The owner stays
     `SessionOwner.Playing` throughout (the core swapped reporting sessions itself).
@@ -420,6 +430,11 @@ Session threading rules shared by every path above:
   choice changed while one is in flight chains one more from the landed
   session. In a watch-together group none of these picks is allowed
   (docs/28 §1). Every renegotiation resends the session's copy policy (§2).
+- **Audio this TV can't decode is never switched to without a fallback.**
+  On Direct Play with no transcode allowed (§1) it would close the player, so a
+  pick shows the couldn't-switch notice and isn't remembered, and the start
+  decision isn't offered the track, whatever is remembered or preferred. Auto
+  still switches, and the failure becomes its transcode (§1.1).
 - **Every `load()` starts from a clean per-item track baseline.** `PlayerHolder`
   is a process-wide singleton with one `ExoPlayer`; without a reset, a
   previous item's applied decision (a per-series subtitle Off's
@@ -582,8 +597,8 @@ No buffer sizes change and no seek is dropped: a six-press burst still
 reaches the sum of the presses, through two seeks instead of six.
 
 Implementation: `player/SeekSerializer.kt` (pure, unit-tested) driven by
-`PlayerHolder.seekBy`, which is the one place every skip, glide commit and
-absolute seek reaches the player.
+`PlayerHolder.seekBy` (relative skips) and `PlayerHolder.seekTo` (exact
+targets), the only two ways a seek reaches the player.
 
 Validation logging, tag `JellybeamSeek`, numbers only, always on:
 
@@ -833,7 +848,7 @@ Play will do on this TV, so a file the TV can't play is visible before Play is p
 | `WON'T PLAY (X)` | No version passes and nothing will convert it: Direct Play mode, or Auto transcoding up front where the server forbids video transcoding for this user | warning (Ambra) |
 | none | No stream facts (the mirror's first paint, a Series) | — |
 
-**One rule set.** The verdict evaluates each `MediaSource` against the same `RawDeviceProfile`
+**One rule set.** The verdict evaluates each `MediaSource` against the same `DeviceProfile`
 `android_tv_profile` sends the server (`jellyfin_core::profile_miss`): the Direct Play
 profile's codec lists, then every video `CodecProfile` that applies (its `ApplyConditions`
 hold), condition by condition. A stream fact the server didn't send passes here, though the
@@ -877,6 +892,7 @@ past its encode. The player bounds what it asks for:
 | Case | Rule | Launches |
 |---|---|---|
 | The server's ffmpeg fails (HTTP 500, or 502/503/504 as a proxy relays it, on a segment or playlist) | One retry after 2 s, then "The server couldn't convert this video for this TV." Counted on Media3's `errorCount`, which an HLS retry never resets; variant exclusion is off for it. Only a 503 with Retry-After keeps the 90 s window. Direct Play keeps it for every 5xx: there it costs no ffmpeg. | ≤ 2 |
+| A response body cut off before its end (e.g. a proxy drops a paused stream) | Direct Play: a network failure, reopened at its byte offset within the 90 s retry window. Transcode: one retry after 2 s, then reported. A failure to open is classified as before. | ≤ 2 on a transcode |
 | A file whose streams end before its listed length | Two segments in a row with no video frame (no video PES; the server's past-the-end stub carries only tables and an audio packet, while every real segment starts with a keyframe, however black, silent or static) mean the server has no media from the first of them on. Counted on the loader thread as each whole read ends; a resumed read or bytes that aren't plain 188-byte TS prove nothing and break the run; a request the server holds past the 20 s read timeout counts as video-less only right after one that was (a held first post-end request stays a network error, bounded by the 90 s retry window); from then on that load never requests a segment at or past that point (a held load re-checks locally every 5 s, prepared or not, and never surfaces as an error; a back-skip, seek or retry never re-opens it). The gate keeps counting after a trip: a lower run trips again lower (a seek into the void, then back and playing forward), a higher one never raises the end. Buffered real media plays out; once tripped, a playing stall decides, outside a seek in flight (a seek's own stall belongs to the seek serializer until it lands or times out, then the buffering tick decides; the loader may never ask past the end when its buffer is full), never while paused (it decides once play resumes), and it ends the session by where it lands: within two segments of a known real end with everything up to it buffered, a normal end (reported at the full runtime, so watched, then next-up or exit; in a group, the group's end like a natural one); past the end, a quiet close resuming two segments before the real end (the last real segment can hold a single frame), so a resume plays out to a normal end; with no real media read on this load, "The server's conversion stopped producing video." A stall anywhere else is an ordinary rebuffer. The real end is known only when the run directly follows a segment read with media on this load (a resumed read counts), and is then the run's start; until then only a stall at or past the run's start ends it. Every later read raises the real end. A stop never reports a position in the stubs. Segment times come from the URL's runtimeTicks/actualSegmentLengthTicks, else index × 6 s. Transcode loads only: Direct Play reads pass through. | ≤ 2 past the end, per load (per stretch of stubs a seek lands in; Jellyfin 10.11 can hold a third request open indefinitely, which a third count would wait on forever) |
 | Playing and buffering with nothing loading or seeking, yet the position hasn't moved for 15 s, whatever is buffered (a copied last segment whose truncated final PES never delivers end of stream; a mid-file timestamp gap the renderers can't cross) | Safety net: first one re-seek to the position through the seek serializer, the viewer's manual fix (a `player.stallRecover` diag line), once per load; frozen 15 s again, or any player failure within a second of where that re-seek was spent (the held request's IO timeout), stop with "Playback stopped: the rest of this video couldn't be read." when everything up to the listed end is buffered, else "Playback stopped: this video couldn't continue past this point."; reported at the current position, never watched, with a `player.stalledForGood` diag line (position, buffered ahead, each audio/video renderer's state). Never before this load's first frame, counted again after a retry re-prepares (a cold software decoder can take tens of seconds over a full buffer), while paused (a pause restarts the 15 s), while a load or a seek is in flight, or while the position moves; timed on a monotonic clock. Group members too. | ≤ 2 |
 | A burst of skips during a slow encode | §5's landing timeout is 20 s on a Transcode plan, so held presses coalesce into one final seek. | ≤ 2 per burst |

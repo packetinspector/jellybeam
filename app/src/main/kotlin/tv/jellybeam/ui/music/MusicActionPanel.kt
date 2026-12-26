@@ -48,7 +48,6 @@ import tv.jellybeam.i18n.rememberUiStrings
 import tv.jellybeam.i18n.uppercaseUi
 import tv.jellybeam.player.music.EnqueueMode
 import tv.jellybeam.player.music.MusicEvent
-import tv.jellybeam.player.music.MusicSource
 import tv.jellybeam.ui.common.archivo
 import tv.jellybeam.ui.detail.ActionPanelFrame
 import tv.jellybeam.ui.detail.HeadingBand
@@ -100,22 +99,22 @@ internal fun MusicMenuViewModel.controls(onRemoved: (MusicMenuAction.RemoveFromP
 
 /** One screen's ··· menu view model; its playlist writes land on the process scope and confirm in the bar. */
 @Composable
-internal fun rememberMusicMenu(): MusicMenuViewModel = androidx.lifecycle.viewmodel.compose.viewModel(
-    key = "music-menu",
-    factory = MusicMenuViewModel.Factory(
+internal fun rememberMusicMenu(): MusicMenuViewModel = androidx.lifecycle.viewmodel.compose.viewModel(key = "music-menu") {
+    MusicMenuViewModel(
         AppGraph.gateway,
         AppGraph.processScope,
         // An owner nothing built holds no card to update.
         favorited = { item, favorite -> AppGraph.musicStarted.value?.favoriteChanged(item, favorite) },
-    ) { outcome ->
-        // Only a session's bar can show it; an owner nothing built stays unbuilt.
-        val owner = AppGraph.musicStarted.value ?: return@Factory
-        when (outcome) {
-            is PlaylistOutcome.Added -> owner.playlistAdded(outcome.playlist, outcome.again)
-            is PlaylistOutcome.Failed -> owner.playlistFailed(outcome.playlist)
-        }
-    },
-)
+        confirm = confirm@{ outcome ->
+            // Only a session's bar can show it; an owner nothing built stays unbuilt.
+            val owner = AppGraph.musicStarted.value ?: return@confirm
+            when (outcome) {
+                is PlaylistOutcome.Added -> owner.playlistAdded(outcome.playlist, outcome.again)
+                is PlaylistOutcome.Failed -> owner.playlistFailed(outcome.playlist)
+            }
+        },
+    )
+}
 
 /**
  * docs/29 §9 I1/I2: what the control that starts [seed]'s mix shows, from the owner's pending request; Back

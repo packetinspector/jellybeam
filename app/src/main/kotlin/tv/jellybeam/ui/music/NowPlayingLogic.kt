@@ -22,12 +22,8 @@ internal data class MusicQueueView(val now: MusicNow, val source: MusicSource, v
 
 /** `null` while nothing holds playback (docs/29 §8.4: these screens exist only with a session). */
 internal fun musicQueueView(flow: MusicFlow?, now: MusicNow?): MusicQueueView? {
-    val (session, active) = when (val phase = flow?.phase ?: return null) {
-        MusicFlow.Phase.Idle -> return null
-        is MusicFlow.Phase.Starting -> phase.session to false
-        is MusicFlow.Phase.Active -> phase.session to true
-    }
-    val snapshot = now?.takeIf { active }
+    val session = flow?.session ?: return null
+    val snapshot = now?.takeIf { flow.phase is MusicFlow.Phase.Active }
     val view = snapshot ?: MusicNow(
         queue = session.items,
         playOrder = session.items.indices.toList(),
@@ -46,9 +42,6 @@ internal data class NowPlayingModel(
     val itemId: String,
     val title: String,
     val artistLine: String,
-    /** The artist the link opens, by name; `null` hides the chevron. */
-    val artistName: String?,
-    val albumId: String?,
     val art: ArtSource,
     val meta: String,
     val queueLine: String,
@@ -64,7 +57,6 @@ internal data class NowPlayingModel(
     val shuffle: Boolean,
     val repeat: RepeatMode,
     val upNext: UpNext?,
-    val hasLyrics: Boolean,
     val isFavorite: Boolean,
 )
 
@@ -80,8 +72,6 @@ internal fun nowPlayingModel(view: MusicQueueView, card: (String) -> Card?, stri
         itemId = item,
         title = song?.name.orEmpty(),
         artistLine = song?.let(::musicArtistLine).orEmpty(),
-        artistName = song?.let { it.albumArtist?.ifEmpty { null } ?: it.artists.firstOrNull() },
-        albumId = song?.albumId,
         art = song?.let(::trackArtSource) ?: ArtSource.None,
         meta = song?.let { trackMetaLine(it, strings) }.orEmpty(),
         queueLine = queueLine(position, now.queue.size, durations, now.shuffle, strings),
@@ -95,7 +85,6 @@ internal fun nowPlayingModel(view: MusicQueueView, card: (String) -> Card?, stri
         shuffle = now.shuffle,
         repeat = now.repeat,
         upNext = upNextEntry(now)?.let { next -> card(now.queue[next].item) }?.let { UpNext(it.name, durationMs(it)?.let(::formatTrackTime)) },
-        hasLyrics = song?.hasLyrics == true,
         isFavorite = song?.isFavorite == true,
     )
 }
@@ -355,5 +344,3 @@ private fun nextFromHeader(name: SourceName, count: Int, shuffled: Boolean, stri
 }
 
 private fun durationMs(card: Card?): Long? = trackDurationMs(card).takeIf { it > 0L }
-
-private const val TICKS_PER_MS = 10_000L

@@ -83,7 +83,7 @@ fun ChannelFolderList(
     isTop: Boolean,
 ) {
     val accent = LocalAccent.current
-    var focusedIndex by remember { mutableStateOf<Int?>(null) }
+    var focusedId by remember { mutableStateOf<String?>(null) }
     val initialFocusRequester = remember { FocusRequester() }
     val listState = remember { LazyListState() }
 
@@ -159,7 +159,7 @@ fun ChannelFolderList(
                 key = { _, card -> card.id },
                 contentType = { _, card -> if (card.itemType == CHANNEL_FOLDER_ITEM_TYPE) CONTENT_TYPE_FOLDER else CONTENT_TYPE_RECORDING },
             ) { index, card ->
-                val isFocused by remember(index) { derivedStateOf { focusedIndex == index } }
+                val isFocused by remember(card.id) { derivedStateOf { focusedId == card.id } }
 
                 var rowModifier = Modifier
                     .fillMaxWidth()
@@ -169,9 +169,9 @@ fun ChannelFolderList(
                     .focusKey(memory, "card:${card.id}")
                     .onFocusChanged { focusState ->
                         if (focusState.isFocused) {
-                            focusedIndex = index
-                        } else if (focusedIndex == index) {
-                            focusedIndex = null
+                            focusedId = card.id
+                        } else if (focusedId == card.id) {
+                            focusedId = null
                         }
                     }
                 if (index == 0) {

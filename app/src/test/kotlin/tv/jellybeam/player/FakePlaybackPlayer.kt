@@ -68,7 +68,11 @@ class FakePlaybackPlayer : PlaybackPlayer {
         lastPlaybackRate = rate
     }
 
+    /** Every [seekBy] delta, in order; an exact seek is in [seekToCalls]. */
     val seekCalls = mutableListOf<Long>()
+
+    /** No seek of either kind reached the player. */
+    val soughtNothing: Boolean get() = seekCalls.isEmpty() && seekToCalls.isEmpty()
 
     var stopAndClearCallCount: Int = 0
         private set
@@ -140,6 +144,7 @@ class FakePlaybackPlayer : PlaybackPlayer {
         audioDecoderPreferences: AudioDecoderPreferences,
         fullAssStyling: Boolean,
         start: LoadStart,
+        playWhenReady: Boolean,
     ) {
         loadedPlan = plan
         lastLoadStart = start
@@ -155,19 +160,19 @@ class FakePlaybackPlayer : PlaybackPlayer {
         // As PlayerHolder.load: a group start sets the position and the play intent.
         val opening = loadOpening(plan.startPositionTicks, plan.playMethod == PlayMethodFfi.TRANSCODE, start)
         if (start !is LoadStart.Resume) positionTicks = PlaybackTicks.msToTicks(opening.startPositionMs)
-        playWhenReady = opening.playWhenReady
+        this.playWhenReady = playWhenReady && opening.playWhenReady
     }
 
     /** The [LoadStart] the last [load] received. */
     var lastLoadStart: LoadStart? = null
         private set
 
-    /** Every [seekGroup] target, in order; [groupLanded] is the owed report, for a test to fire: a seek without one keeps it. */
-    val groupSeekCalls = mutableListOf<Long>()
+    /** Every [seekTo] target, in order; [groupLanded] is the owed report, for a test to fire: a seek without one keeps it. */
+    val seekToCalls = mutableListOf<Long>()
     var groupLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)? = null
 
-    override fun seekGroup(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
-        groupSeekCalls += targetMs
+    override fun seekTo(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
+        seekToCalls += targetMs
         if (onLanded != null) groupLanded = onLanded
     }
 

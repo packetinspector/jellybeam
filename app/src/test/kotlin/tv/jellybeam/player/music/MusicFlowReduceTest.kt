@@ -206,7 +206,7 @@ class MusicFlowReduceTest {
     @Test
     fun `UserPlay retries a lost session and plays an online one`() {
         val lost = active.copy(phase = Active(s1, G, 2, Net.Lost))
-        assertStep(lost, UserPlay, active, RetryPrepare(G))
+        assertStep(lost, UserPlay, active, RetryPrepare(G), MusicEffect.RetryStart(TrackRef(1, 2)))
         assertStep(active, UserPlay, active, MusicEffect.Play(G))
         assertIgnored(UserPlay, idle, starting)
     }
@@ -677,13 +677,6 @@ class MusicFlowReduceTest {
         else -> null
     }
 
-    private val MusicFlow.session: MusicSession?
-        get() = when (val p = phase) {
-            Idle -> null
-            is Starting -> p.session
-            is Active -> p.session
-        }
-
     private data class Run(val state: MusicFlow, val effects: List<MusicEffect>)
 
     private fun run(from: MusicFlow, vararg events: MusicEvent): Run = events.fold(Run(from, emptyList())) { acc, event ->
@@ -706,5 +699,21 @@ class MusicFlowReduceTest {
         fun fetch(r: Long, source: MusicSource = SRC, shuffled: Boolean = false) = Pending.Fetch(r, E1, source, shuffled)
 
         fun play(r: Long, source: MusicSource = SRC) = MusicEvent.Play(r, source, E1)
+    }
+
+    /** docs/29 §8.4: the new queue plays, so the line must not still say the connection is lost. */
+    @Test
+    fun `a queue fetched while the network is lost starts online`() {
+        val lost = MusicFlow(Active(s1, G, 2, Net.Lost), fetch(5), lastSid = 1, lastTicket = 1)
+        assertEquals(Net.Online, (reduce(lost, Fetched(5, listOf("x"))).state.phase as Active).net)
+    }
+
+    /** docs/29 §9 H: OK on a queue row plays from there. */
+    @Test
+    fun `picking a queue row plays it, reconnecting a lost network`() {
+        val lost = active.copy(phase = Active(s1, G, 2, Net.Lost))
+        val pick = Transport(TransportOp.PlayAt(3))
+        assertStep(active, pick, active, Apply(G, TransportOp.PlayAt(3)), MusicEffect.Play(G))
+        assertStep(lost, pick, active, Apply(G, TransportOp.PlayAt(3)), RetryPrepare(G))
     }
 }

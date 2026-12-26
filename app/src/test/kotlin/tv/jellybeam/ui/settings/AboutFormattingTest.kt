@@ -87,30 +87,6 @@ class AboutFormattingTest {
         assertNull(AboutFormatting.parseRfc3339Millis("not-a-date"))
     }
 
-    // ---- hostOf ----------------------------------------------------------------
-
-    @Test
-    fun `hostOf strips the scheme and path`() {
-        assertEquals("jellyfin.example.test", AboutFormatting.hostOf("https://jellyfin.example.test/web/index.html"))
-    }
-
-    @Test
-    fun `hostOf keeps a non-default port`() {
-        assertEquals("jellyfin.example.test:8096", AboutFormatting.hostOf("http://jellyfin.example.test:8096"))
-    }
-
-    @Test
-    fun `hostOf drops the scheme's default port`() {
-        assertEquals("jellyfin.example.test", AboutFormatting.hostOf("https://jellyfin.example.test:443"))
-        assertEquals("jellyfin.example.test", AboutFormatting.hostOf("http://jellyfin.example.test:80"))
-    }
-
-    @Test
-    fun `hostOf returns null on unparseable or hostless input`() {
-        assertNull(AboutFormatting.hostOf("not a url"))
-        assertNull(AboutFormatting.hostOf("jellyfin.example.test"))
-    }
-
     /** Width in sp of [number] + gap + [unit] at [numberSp]. */
     private fun lineSp(number: String, unit: String, numberSp: Float) =
         number.length * 0.69f * numberSp + AboutFormatting.TILE_UNIT_GAP_SP + AboutFormatting.tileUnitWidthSp(unit.length)

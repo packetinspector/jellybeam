@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -36,7 +37,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -88,6 +88,7 @@ import tv.jellybeam.ui.focus.withPlacement
 import tv.jellybeam.ui.music.BlocksAmbient
 import tv.jellybeam.ui.nav.LocalDrawerFocusCoordinator
 import tv.jellybeam.ui.focus.requestFocusUntilSuccess
+import tv.jellybeam.ui.focus.scrollToKey
 import uniffi.jellybeam_core.SeerrAvailability
 import uniffi.jellybeam_core.SeerrCard
 import uniffi.jellybeam_core.SeerrMediaType
@@ -178,9 +179,7 @@ fun DiscoverDetailScreen(
      * Jellyfin Detail page; fails open if resolution fails. */
     onGoToLibrary: (itemId: String) -> Unit,
     isTop: Boolean = true,
-    viewModel: DiscoverDetailViewModel = viewModel(
-        factory = DiscoverDetailViewModelFactory(AppGraph.gateway, AppGraph.strings, mediaType, tmdbId),
-    ),
+    viewModel: DiscoverDetailViewModel = viewModel { DiscoverDetailViewModel(AppGraph.gateway, AppGraph.strings, mediaType, tmdbId) },
 ) {
     val focusGate = LocalFocusGate.current
     val state by viewModel.state.collectAsState()
@@ -194,31 +193,10 @@ fun DiscoverDetailScreen(
 
     // §5: scroll a not-yet-composed cast/shelf member into view by key before FocusRestorer
     // retries. Action pills are never virtualized, so a miss on "action:" is genuine.
-    memory.scrollTo = scrollTo@{ key ->
-        when {
-            key.startsWith("person:") -> {
-                val id = key.removePrefix("person:")
-                val index = state.cast.indexOfFirst { it.personId.toString() == id }
-                if (index < 0) return@scrollTo false
-                castListState.scrollToItem(index)
-                true
-            }
-            key.startsWith("shelf:$GROUP_SIMILAR/card:") -> {
-                val cardKey = key.removePrefix("shelf:$GROUP_SIMILAR/card:")
-                val index = state.similar.indexOfFirst { seerrCardKey(it.mediaType, it.tmdbId) == cardKey }
-                if (index < 0) return@scrollTo false
-                similarListState.scrollToItem(index)
-                true
-            }
-            key.startsWith("shelf:$GROUP_RECOMMENDED/card:") -> {
-                val cardKey = key.removePrefix("shelf:$GROUP_RECOMMENDED/card:")
-                val index = state.recommendations.indexOfFirst { seerrCardKey(it.mediaType, it.tmdbId) == cardKey }
-                if (index < 0) return@scrollTo false
-                recommendedListState.scrollToItem(index)
-                true
-            }
-            else -> false
-        }
+    memory.scrollTo = { key ->
+        castListState.scrollToKey(key, "person:", state.cast) { it.personId.toString() } ||
+            similarListState.scrollToKey(key, "shelf:$GROUP_SIMILAR/card:", state.similar) { seerrCardKey(it.mediaType, it.tmdbId) } ||
+            recommendedListState.scrollToKey(key, "shelf:$GROUP_RECOMMENDED/card:", state.recommendations) { seerrCardKey(it.mediaType, it.tmdbId) }
     }
 
     // §2 rule 3 per [DiscoverDetailPage]: a stale key whose cast/shelf group still has members
@@ -663,29 +641,15 @@ private fun CardShelf(
     keyPrefix: String,
     memory: FocusMemory,
 ) {
-    var focusedIndex by remember(title) { mutableStateOf<Int?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         ShelfTitle(title)
         ShelfRow(listState) {
-            itemsIndexed(cards, key = { _, card -> seerrCardKey(card.mediaType, card.tmdbId) }) { index, card ->
+            items(cards, key = { card -> seerrCardKey(card.mediaType, card.tmdbId) }) { card ->
                 val cardKey = remember(card.mediaType, card.tmdbId) { seerrCardKey(card.mediaType, card.tmdbId) }
-                val isFocused by remember(index) { derivedStateOf { focusedIndex == index } }
                 SeerrPosterCard(
-                    posterUrl = card.posterUrl,
-                    title = card.title,
-                    year = card.year,
-                    availability = card.availability,
-                    isFocused = isFocused,
+                    card = card,
                     onClick = { onOpenDetail(card.mediaType, card.tmdbId) },
-                    modifier = Modifier
-                        .focusKey(memory, "$keyPrefix$cardKey")
-                        .onFocusChanged { focusState ->
-                            if (focusState.isFocused) {
-                                focusedIndex = index
-                            } else if (focusedIndex == index) {
-                                focusedIndex = null
-                            }
-                        },
+                    modifier = Modifier.focusKey(memory, "$keyPrefix$cardKey"),
                 )
             }
         }
@@ -697,7 +661,7 @@ private fun CardShelf(
  * accent-bordered action per row when idle. `enabled = false` takes the pill out of focus;
  * `inert` keeps it focusable but ignores Select, so a busy state never strands focus (docs/15 §4). */
 @Composable
-private fun ActionPill(
+internal fun ActionPill(
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -705,6 +669,7 @@ private fun ActionPill(
     inert: Boolean = false,
     primary: Boolean = false,
     selected: Boolean = false,
+    maxLines: Int = 1,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
@@ -730,10 +695,10 @@ private fun ActionPill(
             .clickable(interactionSource = interactionSource, indication = null, enabled = enabled, onClick = { if (!inert) onClick() })
             .padding(horizontal = 18.dp, vertical = 10.dp),
     ) {
-        // Every pill label is a single line, ellipsized, never letter-wrapped.
+        // Every pill label is a single line, ellipsized, never letter-wrapped, unless its dialog lets it wrap.
         BasicText(
             text = label,
-            maxLines = 1,
+            maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,
             style = TextStyle(fontFamily = JellybeamTheme.Archivo, fontWeight = FontWeight.SemiBold, color = textColor, fontSize = 14.sp),
         )
@@ -896,11 +861,10 @@ private fun RequestOptionsDialog(
                 PickerRow(
                     label = stringResource(R.string.discover_request_dialog_server),
                     options = options.servers,
-                    selectedId = state.selectedServerId,
-                    idOf = SeerrServiceServer::serverId,
+                    isSelected = { it.serverId == state.selectedServerId },
                     nameOf = SeerrServiceServer::name,
                     firstChipModifier = Modifier.seedFocusIfFirst(),
-                    onSelect = { viewModel.selectServer(it) },
+                    onSelect = { viewModel.selectServer(it.serverId) },
                 )
             }
             val activeServer = options?.servers?.firstOrNull { it.serverId == state.selectedServerId } ?: options?.servers?.firstOrNull()
@@ -909,23 +873,20 @@ private fun RequestOptionsDialog(
                     PickerRow(
                         label = stringResource(R.string.discover_request_dialog_profile),
                         options = server.profiles,
-                        selectedId = state.selectedProfileId,
-                        idOf = SeerrProfile::id,
+                        isSelected = { it.id == state.selectedProfileId },
                         nameOf = SeerrProfile::name,
                         firstChipModifier = Modifier.seedFocusIfFirst(),
-                        onSelect = { viewModel.selectProfile(it) },
+                        onSelect = { viewModel.selectProfile(it.id) },
                     )
                 }
                 if (server.rootFolders.size > 1) {
                     PickerRow(
                         label = stringResource(R.string.discover_request_dialog_folder),
                         options = server.rootFolders,
-                        selectedId = null,
-                        idOf = { 0L },
+                        isSelected = { it.path == state.selectedRootFolder },
                         nameOf = SeerrRootFolder::path,
-                        selectedName = state.selectedRootFolder,
                         firstChipModifier = Modifier.seedFocusIfFirst(),
-                        onSelectByName = { viewModel.selectRootFolder(it) },
+                        onSelect = { viewModel.selectRootFolder(it.path) },
                     )
                 }
             }
@@ -983,7 +944,7 @@ private fun SeasonCheckbox(checked: Boolean, inert: Boolean) {
 }
 
 /**
- * A chip picker (server/profile), `id`-keyed. [FlowRow] wraps onto as many lines as needed rather
+ * A chip picker (server/profile/root folder). [FlowRow] wraps onto as many lines as needed rather
  * than overflowing the panel width. [firstChipModifier] applies to the selected chip (chip 0 if
  * none selected) -- see [RequestOptionsDialog]'s `seedFocusIfFirst`.
  */
@@ -993,53 +954,21 @@ private fun SeasonCheckbox(checked: Boolean, inert: Boolean) {
 private fun <T> PickerRow(
     label: String,
     options: List<T>,
-    selectedId: Long?,
-    idOf: (T) -> Long,
+    isSelected: (T) -> Boolean,
     nameOf: (T) -> String,
-    firstChipModifier: Modifier = Modifier,
-    onSelect: (Long) -> Unit,
+    firstChipModifier: Modifier,
+    onSelect: (T) -> Unit,
 ) {
     // Seeds the selected chip, falling back to chip 0 when nothing is selected.
-    val seedIndex = options.indexOfFirst { idOf(it) == selectedId }.coerceAtLeast(0)
+    val seedIndex = options.indexOfFirst(isSelected).coerceAtLeast(0)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         DialogKicker(label)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEachIndexed { index, option ->
                 ActionPill(
                     label = nameOf(option),
-                    onClick = { onSelect(idOf(option)) },
-                    selected = idOf(option) == selectedId,
-                    modifier = if (index == seedIndex) firstChipModifier else Modifier,
-                )
-            }
-        }
-    }
-}
-
-/** [PickerRow]'s name-keyed overload -- [SeerrRootFolder] has no server-issued numeric id, only
- * a path. Same [FlowRow]/[firstChipModifier] treatment as the other overload. */
-// firstChipModifier targets the seeded chip, not the row root; ModifierParameter doesn't apply.
-@SuppressLint("ModifierParameter")
-@Composable
-private fun <T> PickerRow(
-    label: String,
-    options: List<T>,
-    selectedId: Long?,
-    idOf: (T) -> Long,
-    nameOf: (T) -> String,
-    selectedName: String?,
-    firstChipModifier: Modifier = Modifier,
-    onSelectByName: (String) -> Unit,
-) {
-    val seedIndex = options.indexOfFirst { nameOf(it) == selectedName }.coerceAtLeast(0)
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        DialogKicker(label)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            options.forEachIndexed { index, option ->
-                ActionPill(
-                    label = nameOf(option),
-                    onClick = { onSelectByName(nameOf(option)) },
-                    selected = nameOf(option) == selectedName,
+                    onClick = { onSelect(option) },
+                    selected = isSelected(option),
                     modifier = if (index == seedIndex) firstChipModifier else Modifier,
                 )
             }

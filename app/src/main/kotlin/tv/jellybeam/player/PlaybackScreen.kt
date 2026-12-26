@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -115,6 +114,8 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import java.util.Locale
 import kotlin.math.roundToInt
+import tv.jellybeam.ui.cards.PRELOAD_DWELL_MILLIS
+import tv.jellybeam.ui.common.liveMaxWidth
 import tv.jellybeam.ui.music.LoadingDots
 import tv.jellybeam.AppGraph
 import tv.jellybeam.data.runCatchingCancellable
@@ -151,8 +152,7 @@ import uniffi.jellybeam_core.TrickplayTileFfi
 private object Osd {
     val SAFE_INSET = 48.dp
     val BLOCK_BOTTOM = 27.dp
-    val GAP_FULL = 7.dp
-    val GAP_MINIMAL = 7.dp
+    val GAP = 7.dp
     val SCRIM_HEIGHT_FULL = 200.dp
     val SCRIM_HEIGHT_MINIMAL = 160.dp
     val TITLE_MAX_WIDTH = 530.dp
@@ -163,8 +163,7 @@ private object Osd {
     val TIME_COL_FULL_LEFT_HOURS = 156.dp
     val TIME_COL_FULL_RIGHT = 160.dp
     val TIME_COL_MINIMAL = 65.dp
-    val TRACK_HEIGHT_FULL = 2.dp
-    val TRACK_HEIGHT_MINIMAL = 2.dp
+    val TRACK_HEIGHT = 2.dp
     val TRACK_CANVAS_HEIGHT = 13.dp
     val CHAPTER_TICK_WIDTH = 1.dp
     val BUTTON_TARGET = 44.dp
@@ -268,15 +267,7 @@ fun visibleControls(
 }
 
 /** `"1×"`, `"1.25×"`, `"0.75×"` -- trailing zeros trimmed, per docs/12 §12's option list. */
-fun formatSpeedLabel(rate: Float): String = when (rate) {
-    0.5f -> "0.5×"
-    0.75f -> "0.75×"
-    1f -> "1×"
-    1.25f -> "1.25×"
-    1.5f -> "1.5×"
-    2f -> "2×"
-    else -> "${rate.toString().trimEnd('0').trimEnd('.')}×"
-}
+fun formatSpeedLabel(rate: Float): String = "${rate.toString().trimEnd('0').trimEnd('.')}×"
 
 private enum class SeekDirection { BACK, FORWARD }
 
@@ -335,15 +326,14 @@ internal fun reconcileFocusedButton(focused: ControlButton?, visible: List<Contr
  * independently when absent; `null` when all are missing. Server codec strings are bare
  * (`"h264"`), so this uppercases verbatim (same convention as [StatsSheetFormat]'s VIDEO row).
  */
-internal fun directPlayCodecSummary(strings: UiStrings, detail: PlaybackOsdDetail?): String? {
+internal fun directPlayCodecSummary(strings: UiStrings, detail: PlaybackOsdDetail?, audioStreamIndex: Int? = null): String? {
     if (detail == null) return null
     val video = detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.VIDEO }
-    val audio = detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.AUDIO && it.isDefault }
-        ?: detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.AUDIO }
+    val audio = playingAudio(detail, audioStreamIndex)
     val parts = listOfNotNull(
         chipResolutionLabel(video?.width, video?.height),
         video?.codec?.takeIf { it.isNotBlank() }?.uppercase(Locale.US),
-        chipAudioLabel(strings, audio?.codec, audio?.channels),
+        StatsSheetFormat.codecChannelLabel(strings, audio?.codec, audio?.channels),
     )
     return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
 }
@@ -353,26 +343,8 @@ internal fun directPlayCodecSummary(strings: UiStrings, detail: PlaybackOsdDetai
 private fun chipResolutionLabel(width: Int?, height: Int?): String? {
     val classified = DetailFormatting.resolutionLabel(width, height)
     if (classified != null) return classified.lowercase(Locale.US)
-    val fallbackHeight = chipHeightFromWidth(width) ?: return null
+    val fallbackHeight = StatsSheetFormat.heightFromWidthFallback(width) ?: return null
     return "${fallbackHeight}p"
-}
-
-private fun chipHeightFromWidth(width: Int?): Int? {
-    val w = width?.takeIf { it > 0 } ?: return null
-    return when {
-        w >= 3800 -> 2160
-        w >= 2550 -> 1440
-        w >= 1800 -> 1080
-        w >= 1200 -> 720
-        w >= 700 -> 480
-        else -> 360
-    }
-}
-
-private fun chipAudioLabel(strings: UiStrings, codec: String?, channels: Int?): String? {
-    val name = codec?.takeIf { it.isNotBlank() }?.uppercase(Locale.US) ?: return null
-    val channelPart = channels?.let { StatsSheetFormat.channelLabel(strings, it) }
-    return if (channelPart != null) "$name $channelPart" else name
 }
 
 /**
@@ -399,9 +371,6 @@ private fun captionStyleCompat(style: SubtitleStyle, captioning: CaptioningManag
 }
 
 // -- Glyphs (no icon pack -- Canvas-drawn, plain shapes) -----------------
-
-/** Canvas-drawn OSD glyphs whose geometry doesn't need any external state. */
-private enum class SimpleGlyph { TRACKS, CHAPTERS, LIBRARY_INFO, STATS }
 
 private enum class TransportGlyph { PLAY, PAUSE }
 
@@ -557,37 +526,22 @@ internal fun DrawScope.drawSkipGlyph(forward: Boolean, tint: Color) {
     val barHeight = size.height * 0.78f
     val triWidth = size.width * 0.46f
     val top = (size.height - barHeight) / 2f
-    if (forward) {
-        drawRoundRect(
-            color = tint,
-            topLeft = Offset(size.width - barWidth, top),
-            size = Size(barWidth, barHeight),
-            cornerRadius = CornerRadius(barWidth * 0.3f),
-        )
-        val left = size.width - barWidth - triWidth
-        val path = Path().apply {
-            moveTo(left, top)
-            lineTo(left + triWidth, top + barHeight / 2f)
-            lineTo(left, top + barHeight)
-            close()
-        }
-        drawPath(path, tint)
-    } else {
-        drawRoundRect(
-            color = tint,
-            topLeft = Offset(0f, top),
-            size = Size(barWidth, barHeight),
-            cornerRadius = CornerRadius(barWidth * 0.3f),
-        )
-        val left = barWidth
-        val path = Path().apply {
-            moveTo(left + triWidth, top)
-            lineTo(left, top + barHeight / 2f)
-            lineTo(left + triWidth, top + barHeight)
-            close()
-        }
-        drawPath(path, tint)
+    val left = if (forward) size.width - barWidth - triWidth else barWidth
+    val baseX = if (forward) left else left + triWidth
+    val tipX = if (forward) left + triWidth else left
+    drawRoundRect(
+        color = tint,
+        topLeft = Offset(if (forward) size.width - barWidth else 0f, top),
+        size = Size(barWidth, barHeight),
+        cornerRadius = CornerRadius(barWidth * 0.3f),
+    )
+    val path = Path().apply {
+        moveTo(baseX, top)
+        lineTo(tipX, top + barHeight / 2f)
+        lineTo(baseX, top + barHeight)
+        close()
     }
+    drawPath(path, tint)
 }
 
 /** SPEED's own button content is a text label, not a Canvas glyph (docs/12 §8 row 6): live rate,
@@ -606,15 +560,8 @@ private fun SpeedButtonLabel(rate: Float, focusedTint: Color, modifier: Modifier
 }
 
 @Composable
-private fun SimpleGlyphIcon(glyph: SimpleGlyph, tint: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier.size(Osd.BUTTON_GLYPH)) {
-        when (glyph) {
-            SimpleGlyph.TRACKS -> drawTracksGlyph(tint)
-            SimpleGlyph.CHAPTERS -> drawChaptersGlyph(tint)
-            SimpleGlyph.LIBRARY_INFO -> drawLibraryInfoGlyph(tint)
-            SimpleGlyph.STATS -> drawStatsGlyph(tint)
-        }
-    }
+private fun SimpleGlyphIcon(draw: DrawScope.(Color) -> Unit, tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(Osd.BUTTON_GLYPH)) { draw(tint) }
 }
 
 /** docs/12 §8 row 7: "rounded rect + 2 rows of lines." */
@@ -849,14 +796,18 @@ internal fun PlaybackScreen(
     // reorder), feeding the speed/chapters menu anchor.
     val buttonCentersPx = remember { mutableStateOf(emptyMap<ControlButton, Float>()) }
 
+    /** [visibleControls] against [viewModel]'s current state, not this composition's stale
+     * [visibleButtons] -- used wherever a fresh read matters (e.g. the key handler). */
+    fun currentVisibleButtons(state: PlaybackUiState = viewModel.state.value): List<ControlButton> = visibleControls(
+        osdDetail = state.osdDetail,
+        hasPrev = state.hasPreviousEpisode,
+        hasNext = state.hasNextEpisode,
+        hasChapters = SeekGuard.chaptersButtonVisible(state.chapters.isNotEmpty(), state.seekability),
+        group = state.syncPlay != null,
+    )
+
     val visibleButtons = remember(state.osdDetail, state.hasPreviousEpisode, state.hasNextEpisode, state.chapters, state.seekability, state.syncPlay) {
-        visibleControls(
-            osdDetail = state.osdDetail,
-            hasPrev = state.hasPreviousEpisode,
-            hasNext = state.hasNextEpisode,
-            hasChapters = SeekGuard.chaptersButtonVisible(state.chapters.isNotEmpty(), state.seekability),
-            group = state.syncPlay != null,
-        )
+        currentVisibleButtons(state)
     }
 
     // docs/12 §9: seekability can drop the Chapters button under a ring resting on it.
@@ -883,16 +834,6 @@ internal fun PlaybackScreen(
         pickerFocusIndex = combined.indexOfFirst { it.selected }.let { if (it >= 0) it else 0 }
     }
 
-    /** [visibleControls] against [viewModel]'s current state, not this composition's stale
-     * [visibleButtons] snapshot -- used wherever a fresh read matters (e.g. the key handler). */
-    fun currentVisibleButtons(state: PlaybackUiState = viewModel.state.value): List<ControlButton> = visibleControls(
-        osdDetail = state.osdDetail,
-        hasPrev = state.hasPreviousEpisode,
-        hasNext = state.hasNextEpisode,
-        hasChapters = SeekGuard.chaptersButtonVisible(state.chapters.isNotEmpty(), state.seekability),
-        group = state.syncPlay != null,
-    )
-
     /** docs/28 §1: the waiting pill against [viewModel]'s current state, for the key handler. */
     fun currentLeaveShown(state: PlaybackUiState = viewModel.state.value): Boolean =
         state.leavePillVisible(state.syncPlay?.state?.value?.let { groupOsd(it, ownName = null) })
@@ -908,8 +849,19 @@ internal fun PlaybackScreen(
     fun revealOsdToPlayPause() {
         osd.onKeyEvent()
         osdVisible = true
-        val buttons = currentVisibleButtons()
-        focusedButton = if (buttons.contains(ControlButton.PLAY_PAUSE)) ControlButton.PLAY_PAUSE else buttons.firstOrNull()
+        focusedButton = resolveInvokerReturn(null, currentVisibleButtons())
+    }
+
+    // docs/18 §3: resting on Next or Previous negotiates ahead of the press, as a focused card does.
+    val focusedStep = when (focusedButton.takeIf { osdVisible }) {
+        ControlButton.NEXT_EPISODE -> ListStep.Next
+        ControlButton.PREV_EPISODE -> ListStep.Previous
+        else -> null
+    }
+    LaunchedEffect(focusedStep, state.itemName) {
+        if (focusedStep == null) return@LaunchedEffect
+        delay(PRELOAD_DWELL_MILLIS)
+        viewModel.preloadStep(focusedStep)
     }
 
     // docs/31 §4.5: a remote's OSD toggles take the paths Back, a wake key and the Speed/Chapters buttons take.
@@ -1000,8 +952,8 @@ internal fun PlaybackScreen(
         }
     }
 
-    // docs/28 §4: also keyed on the group's wait, since a group paused out of Waiting brings no new pause edge.
-    LaunchedEffect(state.isPaused, group?.waiting) {
+    // docs/28 §1: also keyed on the group's pause, since its Paused state can arrive after the player's own pause edge.
+    LaunchedEffect(state.isPaused, group?.paused) {
         // The phase is read at the edge, not from this composition, so a group seek's hold is seen as Waiting.
         osd.onPausedChanged(state.isPaused, (viewModel.state.value.syncPlay?.state?.value?.group as? SyncPlayGroup.Member)?.phase)
         // docs/12 §16: pausing under the delay control does not bring the OSD back.
@@ -1029,6 +981,8 @@ internal fun PlaybackScreen(
         osd.setPinned(pinned)
         // docs/12 §16: a pin edge (e.g. reconnecting) under the delay strip keeps the OSD hidden.
         if (viewModel.state.value.subtitleDelay != null) osd.hide()
+        // docs/17 §1: nor does the unpin of a surface that closed on the way into PiP bring it back.
+        if (inPictureInPicture && !pinned) osd.hide()
         osdVisible = osd.isVisible
     }
 
@@ -1054,6 +1008,18 @@ internal fun PlaybackScreen(
     val coversDelay = state.nextUp != null || state.stillWatching != null || inPictureInPicture
     LaunchedEffect(coversDelay) {
         if (coversDelay) viewModel.closeSubtitleDelay()
+    }
+
+    // docs/17 §1: an expand comes back with the OSD hidden, so a menu or sheet closes on the way into PiP. A card or
+    // the group's stall prompt needs the OSD to answer keys (docs/12 §13, docs/28 §6), so it keeps it.
+    LaunchedEffect(inPictureInPicture) {
+        if (inPictureInPicture) {
+            viewModel.closeSurface()
+            if (state.nextUp == null && state.stillWatching == null && group?.prompt != true) {
+                osd.hide()
+                osdVisible = false
+            }
+        }
     }
 
     LaunchedEffect(state.nextUp != null, state.stillWatching != null) {
@@ -1263,6 +1229,8 @@ internal fun PlaybackScreen(
                 }
             }
 
+            if (SkipSelectRouting.swallowsRepeat(event.key, event.nativeKeyEvent.repeatCount)) return@keyHandler true
+
             fun doSeek(direction: SeekDirection, showFeedback: Boolean = true) {
                 // docs/12 §9: a refused seek flashes nothing and shows the notice instead.
                 when (SeekGuard.route(current.seekability)) {
@@ -1331,7 +1299,6 @@ internal fun PlaybackScreen(
                 if (event.key in SELECT_KEYS) {
                     val undo = viewModel.state.value.skipUndo
                     val segment = activeSegment
-                    // A held Select must not skip and then undo itself.
                     when (
                         SkipSelectRouting.resolveSelect(
                             osdVisible = false,
@@ -1342,8 +1309,8 @@ internal fun PlaybackScreen(
                             stillWatchingShown = current.stillWatching != null,
                         )
                     ) {
-                        SelectRoute.UNDO -> if (event.nativeKeyEvent.repeatCount == 0 && undo != null) undoSkipNow()
-                        SelectRoute.SKIP_SEGMENT -> if (event.nativeKeyEvent.repeatCount == 0 && segment != null) skipSegmentNow(segment)
+                        SelectRoute.UNDO -> if (undo != null) undoSkipNow()
+                        SelectRoute.SKIP_SEGMENT -> if (segment != null) skipSegmentNow(segment)
                         SelectRoute.PLAY_NEXT, SelectRoute.ACTIVATE_FOCUSED, SelectRoute.REVEAL_OSD -> revealOsdToPlayPause()
                     }
                     return@keyHandler true
@@ -1491,8 +1458,7 @@ internal fun PlaybackScreen(
                         stillWatchingShown = current.stillWatching != null,
                     )
                     if (route == SelectRoute.PLAY_NEXT) {
-                        // A held Select's repeats (e.g. one that began under the delay chip, docs/12 §16) never start the next item.
-                        if (event.nativeKeyEvent.repeatCount == 0) viewModel.playNext()
+                        viewModel.playNext()
                     } else if (route == SelectRoute.SKIP_SEGMENT && segment != null) {
                         skipSegmentNow(segment)
                     } else if (route == SelectRoute.SKIP_SEGMENT && leaveShown) {
@@ -1696,8 +1662,9 @@ internal fun PlaybackScreen(
                         val durationMs = state.durationTicks?.let { PlaybackTicks.ticksToMs(it) }
                         val offsetX = if (durationMs != null && durationMs > 0L) {
                             val fraction = (preview.targetPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                            val raw = maxWidth * fraction - panelWidth / 2f
-                            raw.coerceIn(0.dp, (maxWidth - panelWidth).coerceAtLeast(0.dp))
+                            val barWidth = liveMaxWidth()
+                            val raw = barWidth * fraction - panelWidth / 2f
+                            raw.coerceIn(0.dp, (barWidth - panelWidth).coerceAtLeast(0.dp))
                         } else {
                             OSD_MARGIN
                         }
@@ -1720,7 +1687,6 @@ internal fun PlaybackScreen(
                 focusedButton = if (pillFocused) null else focusedButton,
                 groupHelper = groupHelper,
                 positionTicks = viewModel.positionTicks,
-                bufferedPositionTicks = viewModel.bufferedPositionTicks,
                 onButtonCentersMeasured = { buttonCentersPx.value = it },
                 modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().onSizeChanged { osdBlockHeightPx = it.height },
             )
@@ -1773,11 +1739,11 @@ internal fun PlaybackScreen(
             state.statsSheetLive?.let { live ->
                 val detail = state.playbackStatsDetail
                 if (detail != null) {
-                    val subtitleSelection = remember(detail, state.nonDefaultTrackActive) {
+                    val subtitleSelection = remember(detail, state.nonDefaultTrackActive, state.audioStreamIndex) {
                         viewModel.currentSubtitleSelection()
                     }
                     val subtitleDelayMs = viewModel.subtitleDelayMs
-                    val content = remember(strings, detail, subtitleSelection, state.statsServerName, state.playMethod, state.transcodeReason, subtitleDelayMs) {
+                    val content = remember(strings, detail, subtitleSelection, state.statsServerName, state.playMethod, state.transcodeReason, subtitleDelayMs, state.audioStreamIndex) {
                         StatsSheetFormat.build(
                             strings,
                             detail,
@@ -1788,6 +1754,7 @@ internal fun PlaybackScreen(
                             playMethod = state.playMethod,
                             transcodeReason = state.transcodeReason,
                             subtitleDelayMs = subtitleDelayMs,
+                            audioStreamIndex = state.audioStreamIndex,
                         )
                     }
                     OsdSheetContainer(kicker = strings.get(R.string.player_sheet_stats_kicker).uppercaseUi(), scrollState = sheetScrollState, modifier = Modifier.align(Alignment.TopEnd)) {
@@ -1913,13 +1880,13 @@ internal fun PlaybackScreen(
                 // docs/12 §16: the delay strip takes the slot while it is open.
                 SubtitleDelayStrip(delay = delayControl, flash = delayFlash, strings = strings, modifier = Modifier.align(Alignment.TopCenter))
             } else if (noticeShown) {
-                NoticeToast(text = noticeText, modifier = Modifier.align(Alignment.TopCenter))
+                TopToast(text = stringResource(noticeText), modifier = Modifier.align(Alignment.TopCenter))
             } else {
                 state.skipUndo?.takeIf {
                     SkipSelectRouting.undoToastVisible(true, osdVisible, state.nextUp != null || state.stillWatching != null)
                 }?.let { undo ->
-                    SkipUndoToast(
-                        label = SkipSegment.toastLabel(strings, undo.segmentType),
+                    TopToast(
+                        text = stringResource(R.string.player_skip_toast, SkipSegment.toastLabel(strings, undo.segmentType)),
                         modifier = Modifier.align(Alignment.TopCenter),
                     )
                 }
@@ -1938,7 +1905,7 @@ internal fun PlaybackScreen(
                     GroupReadout(group = it, osdVisible = osdVisible, sheetOpen = sheetOpen, onNoticeRead = viewModel::syncPlayNoticesShown)
                 }
                 state.bufferingInfo?.let { BufferingPill(info = it) }
-                state.reconnecting?.let { ReconnectingPill(info = it) }
+                state.reconnecting?.let { LoadingPill(text = stringResource(R.string.player_reconnecting_label, it.attempt)) }
             }
         }
         }
@@ -1985,7 +1952,7 @@ private fun OsdBottomScrim(osdDetail: OsdDetailSetting, modifier: Modifier = Mod
 }
 
 /** Title line(s), time+scrubber row, button row -- bottom-anchored at [Osd.BLOCK_BOTTOM] with
- * [Osd.GAP_FULL]/[Osd.GAP_MINIMAL] between them (§2).
+ * [Osd.GAP] between them (§2).
  */
 @Composable
 private fun OsdBlock(
@@ -1995,23 +1962,19 @@ private fun OsdBlock(
     focusedButton: ControlButton?,
     groupHelper: Boolean,
     positionTicks: StateFlow<Long>,
-    bufferedPositionTicks: StateFlow<Long>,
     onButtonCentersMeasured: (Map<ControlButton, Float>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val gap = if (state.osdDetail == OsdDetailSetting.FULL) Osd.GAP_FULL else Osd.GAP_MINIMAL
-
     Column(
         modifier = modifier
             .padding(horizontal = Osd.SAFE_INSET)
             .padding(bottom = Osd.BLOCK_BOTTOM),
-        verticalArrangement = Arrangement.spacedBy(gap),
+        verticalArrangement = Arrangement.spacedBy(Osd.GAP),
     ) {
         OsdTitleLine(state = state, directPlayDetail = directPlayDetail)
         LiveOsdTimeAndScrubber(
             state = state,
             positionTicks = positionTicks,
-            bufferedPositionTicks = bufferedPositionTicks,
         )
         if (groupHelper) GroupHelperLine()
         OsdButtonRow(
@@ -2023,21 +1986,18 @@ private fun OsdBlock(
     }
 }
 
-/** Keeps the 1Hz position/buffer subscriptions scoped to the time row, so the title/Direct Play
+/** Keeps the 1Hz position subscription scoped to the time row, so the title/Direct Play
  * line/button row don't recompose on every tick.
  */
 @Composable
 private fun LiveOsdTimeAndScrubber(
     state: PlaybackUiState,
     positionTicks: StateFlow<Long>,
-    bufferedPositionTicks: StateFlow<Long>,
 ) {
     val position by positionTicks.collectAsState()
-    val buffered by bufferedPositionTicks.collectAsState()
     OsdTimeAndScrubber(
         state = state,
         positionTicks = position,
-        bufferedTicks = buffered,
         durationTicks = state.durationTicks?.takeIf { it > 0L },
     )
 }
@@ -2078,7 +2038,7 @@ private fun OsdTitleLine(state: PlaybackUiState, directPlayDetail: PlaybackOsdDe
                 // shrink-wrap it) is what pushes the Direct Play line flush right in both cases.
                 Spacer(modifier = Modifier.width(12.dp))
                 Spacer(modifier = Modifier.weight(1f))
-                DirectPlayLine(playMethod = state.playMethod, detail = directPlayDetail)
+                DirectPlayLine(playMethod = state.playMethod, detail = directPlayDetail, audioStreamIndex = state.audioStreamIndex)
             }
             if (kicker != null) Spacer(modifier = Modifier.height(Osd.TITLE_KICKER_GAP))
             BasicText(
@@ -2117,12 +2077,12 @@ private fun OsdTitleLine(state: PlaybackUiState, directPlayDetail: PlaybackOsdDe
  * `TRANSCODE` in [JellybeamTheme.Ambra]; the codec summary is unchanged.
  */
 @Composable
-private fun DirectPlayLine(playMethod: PlayMethodFfi, detail: PlaybackOsdDetail?, modifier: Modifier = Modifier) {
+private fun DirectPlayLine(playMethod: PlayMethodFfi, detail: PlaybackOsdDetail?, audioStreamIndex: Int?, modifier: Modifier = Modifier) {
     val strings = rememberUiStrings()
     val transcoding = playMethod == PlayMethodFfi.TRANSCODE
     val text = buildString {
         append(strings.get(if (transcoding) R.string.player_osd_transcode else R.string.player_osd_direct_play).uppercaseUi())
-        directPlayCodecSummary(strings, detail)?.let { summary -> append(" · "); append(summary) }
+        directPlayCodecSummary(strings, detail, audioStreamIndex)?.let { summary -> append(" · "); append(summary) }
     }
     BasicText(
         text = text,
@@ -2144,7 +2104,6 @@ private fun DirectPlayLine(playMethod: PlayMethodFfi, detail: PlaybackOsdDetail?
 private fun OsdTimeAndScrubber(
     state: PlaybackUiState,
     positionTicks: Long,
-    bufferedTicks: Long,
     durationTicks: Long?,
     modifier: Modifier = Modifier,
 ) {
@@ -2182,7 +2141,6 @@ private fun OsdTimeAndScrubber(
         Spacer(modifier = Modifier.width(Osd.TIME_ROW_GAP))
         OsdScrubber(
             playedFraction = if (durationMs != null && durationMs > 0L) (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0).toFloat() else 0f,
-            bufferedFraction = if (durationMs != null && durationMs > 0L) (PlaybackTicks.ticksToMs(bufferedTicks).toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0).toFloat() else 0f,
             isFull = isFull,
             indeterminate = durationMs == null,
             chapterFractions = if (isFull) remember(state.chapters, durationTicks) { Chapters.tickFractions(state.chapters, durationTicks) } else emptyList(),
@@ -2229,25 +2187,22 @@ private fun OsdTimeAndScrubber(
 /**
  * docs/12 §7's scrubber track. The played fill is the only position indicator -- no buffered
  * fill, no thumb. Full also shows chapter ticks; Minimal omits them. Unknown duration renders an
- * empty static groove. [bufferedFraction] is unused -- still threaded down from
- * [PlaybackViewModel.bufferedPositionTicks], but no longer drawn.
+ * empty static groove.
  */
 @Composable
 private fun OsdScrubber(
     playedFraction: Float,
-    bufferedFraction: Float,
     isFull: Boolean,
     indeterminate: Boolean,
     chapterFractions: List<Float>,
     modifier: Modifier = Modifier,
 ) {
-    val trackHeight = if (isFull) Osd.TRACK_HEIGHT_FULL else Osd.TRACK_HEIGHT_MINIMAL
     val grooveColor = JellybeamTheme.Panna.copy(alpha = 0.14f)
     val tickColor = OsdColor.Surface.copy(alpha = 0.75f)
     val playedInk = LocalAccent.current.accentInk
 
     Canvas(modifier = modifier.fillMaxWidth().height(Osd.TRACK_CANVAS_HEIGHT)) {
-        val trackHeightPx = trackHeight.toPx()
+        val trackHeightPx = Osd.TRACK_HEIGHT.toPx()
         val centerY = size.height / 2f
         val cornerRadius = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f)
         val trackTop = centerY - trackHeightPx / 2f
@@ -2369,10 +2324,10 @@ private fun OsdControlButton(
             ControlButton.SKIP_FORWARD -> SeekGlyph(seconds = state.skipForwardMs / 1000L, back = false, tint = tint)
             ControlButton.NEXT_EPISODE -> EpisodeGlyph(forward = true, tint = tint)
             ControlButton.SPEED -> SpeedButtonLabel(rate = state.playbackRate, focusedTint = tint)
-            ControlButton.TRACKS -> SimpleGlyphIcon(glyph = SimpleGlyph.TRACKS, tint = tint)
-            ControlButton.CHAPTERS -> SimpleGlyphIcon(glyph = SimpleGlyph.CHAPTERS, tint = tint)
-            ControlButton.LIBRARY_INFO -> SimpleGlyphIcon(glyph = SimpleGlyph.LIBRARY_INFO, tint = tint)
-            ControlButton.STATS -> SimpleGlyphIcon(glyph = SimpleGlyph.STATS, tint = tint)
+            ControlButton.TRACKS -> SimpleGlyphIcon(draw = DrawScope::drawTracksGlyph, tint = tint)
+            ControlButton.CHAPTERS -> SimpleGlyphIcon(draw = DrawScope::drawChaptersGlyph, tint = tint)
+            ControlButton.LIBRARY_INFO -> SimpleGlyphIcon(draw = DrawScope::drawLibraryInfoGlyph, tint = tint)
+            ControlButton.STATS -> SimpleGlyphIcon(draw = DrawScope::drawStatsGlyph, tint = tint)
         }
         if (button == ControlButton.TRACKS && state.nonDefaultTrackActive) {
             // Hug the 22dp glyph's corner, not the 44dp target's -- the glyph is inset
@@ -2567,7 +2522,7 @@ private fun OsdAnchoredMenu(
 ) {
     val density = LocalDensity.current
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val screenWidthPx = with(density) { maxWidth.toPx() }
+        val screenWidthPx = constraints.maxWidth.toFloat()
         val menuWidthPx = with(density) { width.toPx() }
         val insetPx = with(density) { Osd.SAFE_INSET.toPx() }
         val rawX = anchorXPx - menuWidthPx / 2f
@@ -2761,7 +2716,7 @@ private fun GlideSurface(
                     .padding(bottom = controlZoneHeight(state.osdDetail))
                     .height(Osd.TRACK_CANVAS_HEIGHT),
             ) {
-                val trackHeightPx = Osd.TRACK_HEIGHT_FULL.toPx()
+                val trackHeightPx = Osd.TRACK_HEIGHT.toPx()
                 val centerY = size.height / 2f
                 val cornerRadius = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f)
                 val trackTop = centerY - trackHeightPx / 2f
@@ -2822,8 +2777,9 @@ private fun GlideSurface(
         ) {
             if (tileBitmap != null && meta != null) {
                 val panelWidth = TrickplayTransport.previewWidthDp(state.seekPreviewSize)
-                val raw = maxWidth * targetFraction - panelWidth / 2f
-                val offsetX = raw.coerceIn(0.dp, (maxWidth - panelWidth).coerceAtLeast(0.dp))
+                val barWidth = liveMaxWidth()
+                val raw = barWidth * targetFraction - panelWidth / 2f
+                val offsetX = raw.coerceIn(0.dp, (barWidth - panelWidth).coerceAtLeast(0.dp))
                 TrickplaySeekPreviewPanel(
                     meta = meta,
                     tileBitmap = tileBitmap,
@@ -3396,7 +3352,7 @@ private fun SkipPill(label: String, focused: Boolean, modifier: Modifier = Modif
 }
 
 @Composable
-private fun SkipUndoToast(label: String, modifier: Modifier = Modifier) {
+private fun TopToast(text: String, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .padding(top = 24.dp)
@@ -3404,22 +3360,7 @@ private fun SkipUndoToast(label: String, modifier: Modifier = Modifier) {
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
         BasicText(
-            text = stringResource(R.string.player_skip_toast, label),
-            style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Panna, fontSize = 13.sp),
-        )
-    }
-}
-
-@Composable
-private fun NoticeToast(@androidx.annotation.StringRes text: Int, modifier: Modifier = Modifier) {
-    Box(
-        modifier = modifier
-            .padding(top = 24.dp)
-            .background(JellybeamTheme.SurfacePanel, RoundedCornerShape(SKIP_UNDO_TOAST_RADIUS))
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-    ) {
-        BasicText(
-            text = stringResource(text),
+            text = text,
             style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Panna, fontSize = 13.sp),
         )
     }
@@ -3430,13 +3371,11 @@ private const val DELAY_ARROW_FLASH_MS = 150L
 /** The arrow a Left / Right press lights; [atMs] tells one press from the next. */
 private data class DelayFlash(val right: Boolean, val atMs: Long)
 
-private val DELAY_SCRIM = Color(0xFF070605)
-
 /** docs/12 §16: the strip's top-edge fade. */
 private val DELAY_SCRIM_BRUSH = Brush.verticalGradient(
-    0f to DELAY_SCRIM.copy(alpha = 0.75f),
-    0.6f to DELAY_SCRIM.copy(alpha = 0.55f),
-    1f to DELAY_SCRIM.copy(alpha = 0f),
+    0f to OsdColor.ScrimBase.copy(alpha = 0.75f),
+    0.6f to OsdColor.ScrimBase.copy(alpha = 0.55f),
+    1f to OsdColor.ScrimBase.copy(alpha = 0f),
 )
 
 /** docs/12 §16: a soft dark halo so the strip's text, and the group readout's, reads over bright video. */
@@ -3579,6 +3518,11 @@ private fun BufferingPill(info: BufferingInfo, modifier: Modifier = Modifier) {
     } else {
         stringResource(R.string.player_buffering_pill_percent, label, info.percent)
     }
+    LoadingPill(text, modifier)
+}
+
+@Composable
+private fun LoadingPill(text: String, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
             .background(JellybeamTheme.SurfaceRaised.copy(alpha = 0xee / 255f), RoundedCornerShape(SKIP_PILL_RADIUS))
@@ -3588,22 +3532,5 @@ private fun BufferingPill(info: BufferingInfo, modifier: Modifier = Modifier) {
     ) {
         LoadingDots()
         BasicText(text = text, style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Panna, fontSize = 13.sp))
-    }
-}
-
-@Composable
-private fun ReconnectingPill(info: ReconnectingInfo, modifier: Modifier = Modifier) {
-    Row(
-        modifier = modifier
-            .background(JellybeamTheme.SurfaceRaised.copy(alpha = 0xee / 255f), RoundedCornerShape(SKIP_PILL_RADIUS))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LoadingDots()
-        BasicText(
-            text = stringResource(R.string.player_reconnecting_label, info.attempt),
-            style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Panna, fontSize = 13.sp),
-        )
     }
 }

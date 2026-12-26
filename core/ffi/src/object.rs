@@ -115,6 +115,9 @@ struct PlaybackOwner {
     /// docs/28 §3.3: the Stopped reports `stop_playback` sent that may still be in flight,
     /// until a create awaits them; each pending one is kept, since each lands on its own.
     final_stops: Vec<FinalSettled>,
+    /// The newest of those stops, for the next session's Start to wait on: Jellyfin's Stopped
+    /// clears the device's now-playing item whatever it names.
+    last_stop: Option<FinalSettled>,
 }
 
 /// docs/18 §2.1: how long the logout waits for the account's final reports; a Stopped still
@@ -1069,6 +1072,7 @@ impl JellybeamCore {
         username: String,
         password: String,
     ) -> Result<AccountInfo, CoreError> {
+        let tag = self.account_epoch();
         let base = signin::ServerBase::parse(&server_url)?;
         let identity = self.client_identity(base.url());
         let (client, auth) = self
@@ -1082,7 +1086,7 @@ impl JellybeamCore {
             ))
             .map_err(|e| signin::classify_sign_in_error(base.host(), e))?;
 
-        self.install_authenticated_session(base.into_url(), client, auth)
+        self.install_authenticated_session(tag, base.into_url(), client, auth)
     }
 
     /// Replaces the credential for one already-saved account without
@@ -1170,6 +1174,7 @@ impl JellybeamCore {
         server_url: String,
         secret: String,
     ) -> Result<AccountInfo, CoreError> {
+        let tag = self.account_epoch();
         let base = signin::ServerBase::parse(&server_url)?;
         let identity = self.client_identity(base.url());
         let (client, auth) = self
@@ -1183,7 +1188,7 @@ impl JellybeamCore {
                 ),
             )
             .map_err(|e| signin::classify_sign_in_error(base.host(), e))?;
-        self.install_authenticated_session(base.into_url(), client, auth)
+        self.install_authenticated_session(tag, base.into_url(), client, auth)
     }
 
     /// Completes Quick Connect for a selected saved account. Unlike normal
@@ -2186,10 +2191,12 @@ impl JellybeamCore {
 
     /// docs/09: the record, its revision and the mirror's Next Up options change under the state
     /// lock, then a revision-ordered write persists it (a failure is logged, never raised); a
-    /// changed Next Up option asks the mirror's refresher to re-query without blocking.
+    /// changed Next Up option asks the mirror's refresher to re-query without blocking, and a
+    /// changed field Home reads fires [`ChangeEvent::Refresh`].
     pub fn set_settings(&self, new_settings: Settings) {
-        let (revision, mirror, preload_task, next_up_changed) = {
+        let (revision, mirror, preload_task, next_up_changed, home_listener) = {
             let mut state = self.lock_state();
+            let home_changed = home_reads(&state.settings) != home_reads(&new_settings);
             let next_up_changed = changed_next_up_options(&state.settings, &new_settings).is_some();
             state.settings = new_settings.clone();
             state.settings_revision += 1;
@@ -2205,6 +2212,7 @@ impl JellybeamCore {
                 state.account.bundle().map(|g| g.mirror.clone()),
                 preload_task,
                 next_up_changed,
+                state.listener.clone().filter(|_| home_changed),
             )
         };
         Self::abort_task(preload_task);
@@ -2218,6 +2226,11 @@ impl JellybeamCore {
 
         if let Some(mirror) = mirror.filter(|_| next_up_changed) {
             mirror.request_next_up_refresh();
+        }
+        if let Some(listener) = home_listener {
+            if let Err(error) = listener.on_change(ChangeEvent::Refresh) {
+                tracing::warn!(error = %error, "change listener threw on a Home setting change");
+            }
         }
     }
 
@@ -2470,15 +2483,17 @@ impl JellybeamCore {
     /// *different* session became active; a `play_session_id` mismatch is a
     /// lost race, logged at `debug`, returning without touching state.
     pub fn stop_playback(&self, play_session_id: String, position_ticks: i64) {
-        let (session, account, settled_tx) = {
+        let (session, account, settled) = {
             let mut state = self.lock_state();
             // A retired session is stopped here too: this is where the viewer actually left it.
             let session = match Self::take_session_or_revoke_locked(&mut state, &play_session_id) {
                 Some(Taken::Active(session) | Taken::Retired(session, _)) => session,
                 None => return,
             };
-            let settled_tx = Self::track_final_stop_locked(&mut state);
-            (session, Self::playback_account_locked(&state), settled_tx)
+            let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+            state.playback_owner.last_stop = Some(stopped_rx);
+            let settled = vec![Self::track_final_stop_locked(&mut state), stopped_tx];
+            (session, Self::playback_account_locked(&state), settled)
         };
 
         Self::stop_session_and_sync_mirror(
@@ -2487,7 +2502,7 @@ impl JellybeamCore {
             session,
             position_ticks,
             account,
-            vec![settled_tx],
+            settled,
         );
     }
 
@@ -2658,6 +2673,7 @@ impl JellybeamCore {
 
             let media_source_id = source.id.clone().unwrap_or_default();
             let ctx = jellyfin_core::ReportContext {
+                start_ticks: position_ticks,
                 item_id: item_id.clone(),
                 media_source_id: media_source_id.clone(),
                 play_session_id: play_session_id.clone(),
@@ -2801,10 +2817,10 @@ impl JellybeamCore {
             let replaced = Self::install_claimed_session_locked(
                 &mut state,
                 &claim,
-                || {
-                    // `ReportingSession::start` spawns its actor and needs a runtime context.
+                |predecessor| {
+                    // `ReportingSession::start_after` spawns its actor and needs a runtime context.
                     let _runtime_guard = self.runtime.enter();
-                    jellyfin_core::ReportingSession::start(client, ctx)
+                    jellyfin_core::ReportingSession::start_after(client, ctx, predecessor)
                 },
                 sidecars,
             )?;
@@ -2850,8 +2866,13 @@ impl JellybeamCore {
     pub fn on_foreground(&self) {
         self.presence
             .send_replace(media_cache::AppPresence::Foreground);
-        if let Ok(mirror) = self.require_mirror() {
-            mirror.request_user_state_refresh(media_cache::UserStateReason::Foreground);
+        if let Some(bundle) = self.lock_state().account.bundle() {
+            bundle
+                .mirror
+                .request_user_state_refresh(media_cache::UserStateReason::Foreground);
+            if let Some(handle) = &bundle.handle {
+                handle.wake();
+            }
         }
     }
 
@@ -3108,7 +3129,10 @@ impl JellybeamCore {
 
         // docs/07 Watch state, Ordering: this mark is the newest action on the item; a failed mark
         // drops the guard, so the paused Stopped resumes.
-        let superseded = self.runtime.block_on(jellyfin_core::supersede(&[&item_id]));
+        let superseded = self.runtime.block_on(jellyfin_core::supersede(
+            &jellyfin_core::account_key(&client),
+            &[&item_id],
+        ));
         let data = self.runtime.block_on(async {
             if played {
                 client.mark_played(&item_id).await
@@ -3157,7 +3181,10 @@ impl JellybeamCore {
         let covered: Vec<&str> = std::iter::once(scope_id.as_str())
             .chain(episode_ids.iter().map(String::as_str))
             .collect();
-        let superseded = self.runtime.block_on(jellyfin_core::supersede(&covered));
+        let superseded = self.runtime.block_on(jellyfin_core::supersede(
+            &jellyfin_core::account_key(&client),
+            &covered,
+        ));
         self.runtime.block_on(async {
             if played {
                 client.mark_played(&scope_id).await
@@ -3341,6 +3368,8 @@ impl JellybeamCore {
 pub(crate) struct Replaced {
     previous: Option<jellyfin_core::ReportingSession>,
     retired: Option<Retiring>,
+    /// Fires once `retired` has reported its Stopped, for the Start that follows it.
+    retired_settled: tokio::sync::oneshot::Sender<()>,
     account: SessionAccount,
 }
 
@@ -3837,6 +3866,7 @@ impl JellybeamCore {
             PlayMethodFfi::Transcode => jellyfin_api::ReportPlayMethod::Transcode,
         };
         let ctx = jellyfin_core::ReportContext {
+            start_ticks: start_ticks.unwrap_or(0),
             item_id: item_id.clone(),
             media_source_id: media_source_id.clone(),
             play_session_id: play_session_id.clone(),
@@ -3954,7 +3984,7 @@ impl JellybeamCore {
 
     /// Outside the lock: aborts the preload and ends the outgoing sessions with the same final
     /// writes as a stop (report, mirror), to the outgoing account. The installed one ends at its
-    /// last reported position (at most a second old); with none reported yet it is abandoned
+    /// last reported position (at most a second old), or where it opened; at 0 it is abandoned
     /// instead, since a Stopped at 0 would overwrite the resume point. The returned receivers
     /// settle when each final report has landed (docs/18 §2.1).
     fn dispose_account_reset(&self, reset: AccountReset) -> Vec<FinalSettled> {
@@ -4222,11 +4252,11 @@ impl JellybeamCore {
             Self::install_claimed_session_locked(
                 &mut state,
                 claim,
-                || {
-                    // `ReportingSession::start` spawns its actor and needs a runtime context,
+                |predecessor| {
+                    // `ReportingSession::start_after` spawns its actor and needs a runtime context,
                     // which a preload cache hit never entered.
                     let _runtime_guard = self.runtime.enter();
-                    jellyfin_core::ReportingSession::start(client.clone(), ctx)
+                    jellyfin_core::ReportingSession::start_after(client.clone(), ctx, predecessor)
                 },
                 sidecars,
             )?
@@ -4236,11 +4266,11 @@ impl JellybeamCore {
     }
 
     /// [`Self::install_claimed_session`] under the caller's lock; `start` runs only once `claim`
-    /// is found still the owner.
+    /// is found still the owner, and is given the Stopped its Start must follow, if one is due.
     pub(crate) fn install_claimed_session_locked(
         state: &mut State,
         claim: &PlaybackClaim,
-        start: impl FnOnce() -> jellyfin_core::ReportingSession,
+        start: impl FnOnce(Option<FinalSettled>) -> jellyfin_core::ReportingSession,
         sidecars: Option<crate::types::SessionSidecars>,
     ) -> Result<Replaced, CoreError> {
         if state.playback_owner.current_claim() != Some(claim) {
@@ -4249,7 +4279,13 @@ impl JellybeamCore {
         state.playback_owner.claim = None;
         state.playback_owner.installed_replaces = claim.retires.clone();
         let retired = state.playback_owner.retiring.take();
-        let session = start();
+        let (retired_settled, retired_rx) = tokio::sync::oneshot::channel();
+        let last_stop = state.playback_owner.last_stop.take();
+        let session = start(if retired.is_some() {
+            Some(retired_rx)
+        } else {
+            last_stop
+        });
         state.local_progress_checkpoint.reset();
         // The sidecars live and die with the session (docs/18 §3.2): one install, one clear.
         state.sidecars = sidecars;
@@ -4262,6 +4298,7 @@ impl JellybeamCore {
         Ok(Replaced {
             previous: state.reporting.replace(session),
             retired,
+            retired_settled,
             account,
         })
     }
@@ -4271,6 +4308,7 @@ impl JellybeamCore {
         let Replaced {
             previous,
             retired,
+            retired_settled,
             account,
         } = replaced;
         if let Some(previous) = previous {
@@ -4292,7 +4330,7 @@ impl JellybeamCore {
                 retired.session,
                 ticks,
                 account,
-                Vec::new(),
+                vec![retired_settled],
             );
         }
     }
@@ -4833,7 +4871,7 @@ impl JellybeamCore {
             return Ok(AccountInfo::of(&row));
         }
 
-        self.install_authenticated_session(target.server_url, client, auth)
+        self.install_authenticated_session(self.account_epoch(), target.server_url, client, auth)
     }
 
     /// Shared commit path for password and Quick Connect authentication. Like
@@ -4841,10 +4879,15 @@ impl JellybeamCore {
     /// [`Self::open_mirror`] is the one open per install.
     fn install_authenticated_session(
         &self,
+        tag: u64,
         server_url: String,
         client: jellyfin_api::JellyfinClient,
         auth: jellyfin_api::models::AuthenticationResult,
     ) -> Result<AccountInfo, CoreError> {
+        // docs/02: the newest account choice wins over a sign-in that answers late.
+        if tag != self.account_epoch() {
+            return Err(CoreError::AccountChanged);
+        }
         let user_id = client
             .user_id()
             .map(str::to_string)
@@ -5720,6 +5763,19 @@ fn shown_as_syncing(syncing: bool, playback_active: bool) -> bool {
     syncing && !playback_active
 }
 
+/// docs/09: every setting Home's snapshot or chrome is built from; a new one belongs here.
+fn home_reads(s: &Settings) -> impl PartialEq + '_ {
+    (
+        &s.hidden_library_ids,
+        s.hide_watched_in_latest,
+        s.home_shelf_size,
+        s.home_show_favorites,
+        s.home_resume_art,
+        s.show_clock,
+        (s.next_up_rewatching, s.next_up_cutoff_days),
+    )
+}
+
 fn changed_next_up_options(
     previous: &Settings,
     current: &Settings,
@@ -5862,12 +5918,7 @@ fn resolved_start_ticks(
 }
 
 /// Builds Jellybeam TV's device profile from stored
-/// [`jellyfin_core::AndroidTvCaps`], round-tripping
-/// `jellyfin_core::android_tv_profile`'s `RawDeviceProfile` through
-/// `serde_json::Value` into the real generated
-/// `jellyfin_api::models::DeviceProfile` -- same pattern as
-/// `jellyfin_core::build_device_profile`, duplicated here because that
-/// function is hardcoded to the mpv builder.
+/// [`jellyfin_core::AndroidTvCaps`].
 ///
 /// `tolerate_mislabeled_levels` is `Settings::tolerate_mislabeled_levels`
 /// (default `true`), passed straight through to `android_tv_profile`;
@@ -5877,32 +5928,11 @@ fn build_android_profile(
     tolerate_mislabeled_levels: bool,
     ass_sidecars: bool,
 ) -> jellyfin_api::models::DeviceProfile {
-    let mut raw = jellyfin_core::android_tv_profile(caps, tolerate_mislabeled_levels);
+    let mut profile = jellyfin_core::android_tv_profile(caps, tolerate_mislabeled_levels);
     if ass_sidecars {
-        jellyfin_core::allow_ass_sidecars(&mut raw);
+        jellyfin_core::allow_ass_sidecars(&mut profile);
     }
-    match serde_json::to_value(raw) {
-        Ok(value) => match serde_json::from_value(value) {
-            Ok(profile) => profile,
-            Err(err) => {
-                tracing::error!(
-                    ?err,
-                    "AndroidTvCaps RawDeviceProfile -> DeviceProfile round trip failed \
-                     after serializing successfully; falling back to an empty default \
-                     DeviceProfile (server will transcode nearly everything)"
-                );
-                jellyfin_api::models::DeviceProfile::default()
-            }
-        },
-        Err(err) => {
-            tracing::error!(
-                ?err,
-                "failed to serialize android_tv_profile to JSON; falling back to an \
-                 empty default DeviceProfile (server will transcode nearly everything)"
-            );
-            jellyfin_api::models::DeviceProfile::default()
-        }
-    }
+    profile
 }
 
 /// [`Settings::playback_quality`]'s effect on the negotiated
@@ -8956,6 +8986,11 @@ pub(crate) mod tests {
              INSERT INTO meta (key, value) VALUES ('next_up_ids', '[\"b2\"]');",
         )
         .expect("seeds views");
+        // Dates are (days from today, hour): docs/32 §3's 30-day window moves with the clock.
+        let date = |(days, hour): (i64, u32)| {
+            let day = chrono::Utc::now().date_naive() + chrono::Duration::days(days);
+            format!("{day}T{hour:02}:00:00Z")
+        };
         // (id, type, series, library, season, index, runtime min, position min, played,
         //  last played, favourite, date created)
         type Seed<'a> = (
@@ -8968,9 +9003,9 @@ pub(crate) mod tests {
             Option<i64>,
             i64,
             bool,
-            Option<&'a str>,
+            Option<(i64, u32)>,
             bool,
-            Option<&'a str>,
+            Option<(i64, u32)>,
         );
         let rows: [Seed<'_>; 17] = [
             (
@@ -9000,7 +9035,7 @@ pub(crate) mod tests {
                 Some(40),
                 0,
                 true,
-                Some("2026-11-20T10:00:00Z"),
+                Some((-5, 10)),
                 false,
                 None,
             ),
@@ -9014,7 +9049,7 @@ pub(crate) mod tests {
                 Some(40),
                 10,
                 false,
-                Some("2026-11-23T10:00:00Z"),
+                Some((-2, 10)),
                 false,
                 None,
             ),
@@ -9045,7 +9080,7 @@ pub(crate) mod tests {
                 Some(40),
                 0,
                 true,
-                Some("2026-11-22T10:00:00Z"),
+                Some((-3, 10)),
                 false,
                 None,
             ),
@@ -9076,7 +9111,7 @@ pub(crate) mod tests {
                 Some(40),
                 0,
                 true,
-                Some("2026-11-21T10:00:00Z"),
+                Some((-4, 10)),
                 false,
                 None,
             ),
@@ -9093,7 +9128,7 @@ pub(crate) mod tests {
                 Some(22),
                 10,
                 false,
-                Some("2026-11-24T09:00:00Z"),
+                Some((-1, 9)),
                 false,
                 None,
             ),
@@ -9107,9 +9142,9 @@ pub(crate) mod tests {
                 Some(100),
                 40,
                 false,
-                Some("2026-11-24T08:00:00Z"),
+                Some((-1, 8)),
                 false,
-                Some("2026-01-01T00:00:00Z"),
+                Some((-300, 0)),
             ),
             (
                 "new-movie",
@@ -9123,7 +9158,7 @@ pub(crate) mod tests {
                 false,
                 None,
                 false,
-                Some("2026-11-01T00:00:00Z"),
+                Some((-24, 0)),
             ),
             (
                 "show-n",
@@ -9137,7 +9172,7 @@ pub(crate) mod tests {
                 false,
                 None,
                 false,
-                Some("2026-11-02T00:00:00Z"),
+                Some((-23, 0)),
             ),
             (
                 "season-n1",
@@ -9199,9 +9234,9 @@ pub(crate) mod tests {
                     runtime.map(|m| m * MIN),
                     position * MIN,
                     played,
-                    last,
+                    last.map(date),
                     favourite,
-                    created,
+                    created.map(date),
                 ],
             )
             .expect("seeds an item");
@@ -9233,7 +9268,7 @@ pub(crate) mod tests {
     #[test]
     fn quickview_snapshot_draws_every_section_from_the_mirror() {
         let (dir, core) = core_with_open_mirror();
-        let _conn = seed_quickview(dir.path(), &core);
+        let conn = seed_quickview(dir.path(), &core);
         quickview_settings(&core, Vec::new());
 
         let home = ready_quickview(&core);
@@ -9254,10 +9289,14 @@ pub(crate) mod tests {
         );
         let show_a = &home.board[1];
         assert_eq!(show_a.item.id, "a2");
-        assert_eq!(
-            show_a.last_played_date.as_deref(),
-            Some("2026-11-23T10:00:00Z")
-        );
+        let newest_a: String = conn
+            .query_row(
+                "SELECT MAX(last_played_date) FROM items WHERE series_id = 'show-a'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("a played episode");
+        assert_eq!(show_a.last_played_date, Some(newest_a));
         assert_eq!(
             show_a.buttons.len(),
             5,
@@ -12441,6 +12480,7 @@ pub(crate) mod tests {
             "tok",
         );
         let ctx = jellyfin_core::ReportContext {
+            start_ticks: 0,
             item_id: "item-1".to_string(),
             media_source_id: "ms-1".to_string(),
             play_session_id: "attempt-a".to_string(),
@@ -12479,6 +12519,7 @@ pub(crate) mod tests {
             "tok",
         );
         let ctx = jellyfin_core::ReportContext {
+            start_ticks: 0,
             item_id: "item-1".to_string(),
             media_source_id: "ms-1".to_string(),
             play_session_id: "attempt-a".to_string(),
@@ -12594,6 +12635,48 @@ pub(crate) mod tests {
         .expect("same Jellyfin user may refresh its credential");
 
         assert!(core.lock_state().preload_cache.is_none());
+    }
+
+    /// docs/02: a sign-in still waiting on its server when the viewer picks another account does
+    /// not take the app away from it.
+    #[test]
+    fn a_late_sign_in_loses_to_a_newer_switch() {
+        let (dir, core) = core_in_tempdir();
+        seed_session(dir.path(), "http://server-b.test", "u2");
+        seed_session(dir.path(), "http://server-a.test", "u1");
+        core.restore_session().expect("A restores");
+        let mock = core.runtime.block_on(RouteMockServer::start());
+        let answer = serde_json::json!({
+            "User": { "Id": "00000000-0000-4000-8000-000000000003", "Name": "c" },
+            "AccessToken": "tok"
+        });
+        for (path, quick) in [
+            ("/Users/AuthenticateByName", false),
+            ("/Users/AuthenticateWithQuickConnect", true),
+        ] {
+            mock.route("POST", path, 200, answer.clone());
+            let held = mock.gate("POST", path, 0);
+            let signing = {
+                let (core, url) = (core.clone(), mock.base_url.clone());
+                std::thread::spawn(move || match quick {
+                    true => core.complete_quick_connect(url, "s".into()),
+                    false => core.sign_in(url, "c".into(), "p".into()),
+                })
+            };
+            wait_until(|| mock.hit_count("POST", path) >= 1, "auth in flight");
+            core.switch_session(0).expect("the viewer picks B");
+            held.open();
+            let result = signing.join().expect("thread");
+            assert!(matches!(result, Err(CoreError::AccountChanged)), "{path}");
+            let user = core
+                .lock_state()
+                .account
+                .installed()
+                .map(|i| i.account.user_id.clone());
+            assert_eq!(user.as_deref(), Some("u2"), "{path}");
+            let saved = core.list_accounts().len();
+            assert_eq!(saved, 2, "{path}: nothing saved");
+        }
     }
 
     /// docs/18 §2, §3.1: the fallback renegotiates the same source with the viewer's subtitle and
@@ -12826,6 +12909,119 @@ pub(crate) mod tests {
             request,
         );
         (request, result)
+    }
+
+    /// `(PositionTicks, IsPaused)` of every Start and Progress `play_session_id` sent.
+    fn reported_positions(mock: &PlaybackMockServer, play_session_id: &str) -> Vec<(i64, bool)> {
+        mock.routes
+            .request_bodies_containing("POST", "/Sessions/Playing")
+            .iter()
+            .filter(|body| body["PlaySessionId"] == play_session_id)
+            .map(|body| {
+                (
+                    body["PositionTicks"].as_i64().unwrap_or(-1),
+                    body["IsPaused"].as_bool().unwrap_or(false),
+                )
+            })
+            .collect()
+    }
+
+    /// docs/18 §2: until the first frame no position arrives, and the reports sent meanwhile name
+    /// where the session opened, never 0:00 over the server's resume point.
+    #[test]
+    fn a_resumed_session_reports_its_opening_position_before_the_first_frame() {
+        let (_dir, core, mock) = auto_core(vec![direct_play_fixture().1]);
+        mock.routes.route(
+            "GET",
+            "/Items",
+            200,
+            serde_json::json!({ "Items": [{
+                "Id": "00000000-0000-0000-0000-00000000f001",
+                "Name": "Test Movie", "Type": "Movie", "RunTimeTicks": 120 * MIN,
+                "UserData": {"Key": "k", "Played": false, "IsFavorite": false,
+                             "PlaybackPositionTicks": 60 * MIN}
+            }], "TotalRecordCount": 1 }),
+        );
+        let plan = core
+            .prepare_playback_now("item-1".to_string(), false)
+            .expect("plays");
+        assert_eq!(plan.start_position_ticks, 60 * MIN);
+        assert_start_reports(&mock, 1);
+        core.report_paused(plan.play_session_id.clone(), true);
+        wait_until(
+            || reported_positions(&mock, &plan.play_session_id).len() >= 2,
+            "the pause to be reported",
+        );
+        let reports = reported_positions(&mock, &plan.play_session_id);
+        assert!(reports.iter().all(|r| r.0 == 60 * MIN), "{reports:?}");
+    }
+
+    /// docs/18 §2.1: a track changed while paused hands over at the paused position, so the new
+    /// session never tells other clients 0:00.
+    #[test]
+    fn a_transcode_committed_while_paused_reports_the_paused_position() {
+        let (_dir, core, mock) = auto_core(vec![direct_play_fixture().1, transcode_fixture().1]);
+        let a = core
+            .prepare_playback_now("item-1".to_string(), false)
+            .expect("A plays");
+        core.report_position(a.play_session_id.clone(), 60 * MIN);
+        core.report_paused(a.play_session_id.clone(), true);
+        let (request, plan) = renegotiate(
+            &core,
+            &a.play_session_id,
+            TranscodeCauseFfi::Renegotiate,
+            60 * MIN,
+        );
+        let plan = plan.expect("prepares");
+        core.commit_transcode(plan.play_session_id.clone(), request)
+            .expect("commits");
+        core.report_paused(plan.play_session_id.clone(), true);
+        wait_until(
+            || reported_positions(&mock, &plan.play_session_id).len() >= 2,
+            "the pause to be reported",
+        );
+        let reports = reported_positions(&mock, &plan.play_session_id);
+        assert!(reports.iter().all(|r| r.0 == 60 * MIN), "{reports:?}");
+    }
+
+    /// docs/18 §2.1: Jellyfin's Stopped clears the device's now-playing item whatever it names, so
+    /// a next item's Start, or a committed transcode's, waits for the Stopped before it.
+    #[test]
+    fn the_next_start_waits_for_the_stopped_before_it() {
+        for commit in [false, true] {
+            let mut second = transcode_fixture().1;
+            second["PlaySessionId"] = format!("after-stop-{commit}").into();
+            let (_dir, core, mock) = auto_core(vec![direct_play_fixture().1, second]);
+            mock.routes.route_script(
+                "POST",
+                "/Sessions/Playing/Stopped",
+                vec![serde_json::json!({})],
+                vec![],
+            );
+            let held = mock.routes.gate("POST", "/Sessions/Playing/Stopped", 0);
+            let a = core
+                .prepare_playback_now("item-1".to_string(), false)
+                .expect("A plays");
+            assert_start_reports(&mock, 1);
+            if commit {
+                let (request, plan) = renegotiate(
+                    &core,
+                    &a.play_session_id,
+                    TranscodeCauseFfi::Renegotiate,
+                    60 * MIN,
+                );
+                let plan = plan.expect("prepares");
+                core.commit_transcode(plan.play_session_id, request)
+                    .expect("commits");
+            } else {
+                core.stop_playback(a.play_session_id.clone(), 60 * MIN);
+                core.prepare_playback_now("item-2".to_string(), false)
+                    .expect("B plays");
+            }
+            assert_start_reports(&mock, 1);
+            held.open();
+            assert_start_reports(&mock, 2);
+        }
     }
 
     /// docs/18 §2.1 (B2): a renegotiation that fails leaves the playing session installed,
@@ -14306,6 +14502,7 @@ pub(crate) mod tests {
                 "tok",
             );
             let ctx = jellyfin_core::ReportContext {
+                start_ticks: 0,
                 item_id: "item-1".to_string(),
                 media_source_id: "ms-1".to_string(),
                 play_session_id: "attempt-a".to_string(),
@@ -19164,6 +19361,7 @@ pub(crate) mod tests {
         );
         let _delivered = remote_recorder(&core);
         let ctx = jellyfin_core::ReportContext {
+            start_ticks: 0,
             item_id: "item-1".to_string(),
             media_source_id: "ms-1".to_string(),
             play_session_id: "attempt-a".to_string(),
@@ -19204,6 +19402,7 @@ pub(crate) mod tests {
             "tok",
         );
         let ctx = jellyfin_core::ReportContext {
+            start_ticks: 0,
             item_id: "item-1".to_string(),
             media_source_id: "ms-1".to_string(),
             play_session_id: "attempt-a".to_string(),
@@ -20304,6 +20503,41 @@ pub(crate) mod tests {
             _account: AccountIdentity,
         ) -> Result<(), crate::error::CallbackError> {
             Ok(())
+        }
+    }
+
+    /// docs/09: Home reads these fields into its snapshot, so a change to one asks it to re-read;
+    /// any other setting leaves it alone.
+    #[test]
+    fn only_a_setting_home_reads_asks_home_to_re_read() {
+        type Edit = fn(&mut Settings);
+        let edits: [(Edit, usize); 10] = [
+            (|s| s.hidden_library_ids = vec!["v-hidden".to_string()], 1),
+            (|s| s.hide_watched_in_latest = !s.hide_watched_in_latest, 1),
+            (|s| s.home_shelf_size += 1, 1),
+            (|s| s.home_show_favorites = !s.home_show_favorites, 1),
+            (
+                |s| s.home_resume_art = crate::settings::ResumeArt::Poster,
+                1,
+            ),
+            (|s| s.show_clock = !s.show_clock, 1),
+            (|s| s.next_up_rewatching = !s.next_up_rewatching, 1),
+            (|s| s.next_up_cutoff_days = Some(7), 1),
+            (|s| s.normalization_enabled = !s.normalization_enabled, 0),
+            (|_| {}, 0),
+        ];
+        for (i, (edit, refreshes)) in edits.into_iter().enumerate() {
+            let (_dir, core) = core_in_tempdir();
+            let counter = Arc::new(RefreshCounter::default());
+            core.set_change_listener(counter.clone());
+            let mut settings = core.get_settings();
+            edit(&mut settings);
+            core.set_settings(settings);
+            assert_eq!(
+                counter.0.load(std::sync::atomic::Ordering::SeqCst),
+                refreshes,
+                "edit {i}"
+            );
         }
     }
 

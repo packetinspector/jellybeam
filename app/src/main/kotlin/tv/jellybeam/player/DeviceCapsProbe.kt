@@ -112,18 +112,25 @@ fun mapCodecInfo(codec: VideoCodecId, info: ProbedCodecInfo): VideoCaps? {
         VideoCodecId.H264 -> mapAvc(info)
         VideoCodecId.HEVC -> mapHevc(info)
         VideoCodecId.AV1 -> mapAv1(info)
-        VideoCodecId.VP8, VideoCodecId.VP9, VideoCodecId.MPEG2_VIDEO, VideoCodecId.VC1 ->
-            VideoCaps(
-                codec = codec,
-                profiles = emptyList(),
-                maxLevel = null,
-                profileLevels = emptyList(),
-                maxWidth = info.maxWidth?.toUInt(),
-                maxHeight = info.maxHeight?.toUInt(),
-                unsupportedVideoRanges = emptyList(),
-            )
+        VideoCodecId.VP8, VideoCodecId.VP9, VideoCodecId.MPEG2_VIDEO, VideoCodecId.VC1 -> videoCaps(codec, info)
     }
 }
+
+private fun videoCaps(
+    codec: VideoCodecId,
+    info: ProbedCodecInfo,
+    profiles: List<String> = emptyList(),
+    profileLevels: List<ProfileLevelCaps> = emptyList(),
+    unsupportedRanges: Set<String> = emptySet(),
+) = VideoCaps(
+    codec = codec,
+    profiles = profiles,
+    maxLevel = null,
+    profileLevels = profileLevels,
+    maxWidth = info.maxWidth?.toUInt(),
+    maxHeight = info.maxHeight?.toUInt(),
+    unsupportedVideoRanges = unsupportedRanges.toList(),
+)
 
 // baseline/main/high always advertised once an AVC decoder exists, plus "high 10" iff supported.
 private fun mapAvc(info: ProbedCodecInfo): VideoCaps {
@@ -145,15 +152,7 @@ private fun mapAvc(info: ProbedCodecInfo): VideoCaps {
         jellyfinLevel(AVC_LEVELS, maxRawLevelForProfile(info.profileLevels, CodecProfileLevel.AVCProfileHigh))?.let { ProfileLevelCaps("high", it) },
         jellyfinLevel(AVC_LEVELS, maxRawLevelForProfile(info.profileLevels, CodecProfileLevel.AVCProfileHigh10))?.let { ProfileLevelCaps("high 10", it) },
     )
-    return VideoCaps(
-        codec = VideoCodecId.H264,
-        profiles = profiles,
-        maxLevel = null,
-        profileLevels = profileLevels,
-        maxWidth = info.maxWidth?.toUInt(),
-        maxHeight = info.maxHeight?.toUInt(),
-        unsupportedVideoRanges = emptyList(),
-    )
+    return videoCaps(VideoCodecId.H264, info, profiles, profileLevels)
 }
 
 // "main" always, +"main 10" iff supported, plus the nested HDR/DV exclude-set below.
@@ -204,15 +203,7 @@ private fun mapHevc(info: ProbedCodecInfo): VideoCaps {
         }
     }
 
-    return VideoCaps(
-        codec = VideoCodecId.HEVC,
-        profiles = profiles,
-        maxLevel = null,
-        profileLevels = profileLevels,
-        maxWidth = info.maxWidth?.toUInt(),
-        maxHeight = info.maxHeight?.toUInt(),
-        unsupportedVideoRanges = unsupportedRanges.toList(),
-    )
+    return videoCaps(VideoCodecId.HEVC, info, profiles, profileLevels, unsupportedRanges)
 }
 
 // AV1 is presence-gated only, but gets the same HDR/DV exclude-set treatment as HEVC.
@@ -246,15 +237,7 @@ private fun mapAv1(info: ProbedCodecInfo): VideoCaps {
         }
     }
 
-    return VideoCaps(
-        codec = VideoCodecId.AV1,
-        profiles = emptyList(),
-        maxLevel = null,
-        profileLevels = emptyList(),
-        maxWidth = info.maxWidth?.toUInt(),
-        maxHeight = info.maxHeight?.toUInt(),
-        unsupportedVideoRanges = unsupportedRanges.toList(),
-    )
+    return videoCaps(VideoCodecId.AV1, info, unsupportedRanges = unsupportedRanges)
 }
 
 // docs/18: the joint size check runs at the cinema floor, so a 24 fps 4K film isn't pushed to

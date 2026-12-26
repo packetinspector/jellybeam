@@ -251,11 +251,13 @@ object AppGraph {
         // JellybeamTheme's 600/700/800 Archivo faces likewise parse on the main thread the first
         // time Home's content frame uses them. Both are touched here instead, off-main, fired
         // after core construction above rather than gating or preceding it.
+        // The theme is created here, on main: made by that thread while a first frame composes, its state would crash the frame.
+        val fonts = JellybeamTheme.fontResourceIds
         processScope.launch(Dispatchers.IO) {
             runCatchingCancellable {
                 Coil.imageLoader(appContext).diskCache?.openSnapshot("warm")?.close()
             }
-            JellybeamTheme.fontResourceIds.forEach { id -> runCatchingCancellable { ResourcesCompat.getFont(appContext, id) } }
+            fonts.forEach { id -> runCatchingCancellable { ResourcesCompat.getFont(appContext, id) } }
         }
 
         // docs/21 §2.1/§2.2: once the core exists, wire the Rust WARN/ERROR forwarder and apply
@@ -417,7 +419,7 @@ class JellybeamApp : Application(), ImageLoaderFactory {
      * Every art request is an opaque poster/backdrop/thumb -- [Bitmap.Config.RGB_565] halves
      * decode memory with no visible banding at TV distance. `respectCacheHeaders` is off since
      * the server's image endpoint sends no cache-friendly headers for an already-resized,
-     * server-cached rendition. [perfImageEventListener] is attached unconditionally; it no-ops
+     * server-cached rendition. [PerfImageEventListener] is attached unconditionally; it no-ops
      * cheaply itself rather than being gated at attachment.
      */
     override fun newImageLoader(): ImageLoader =
@@ -437,7 +439,7 @@ class JellybeamApp : Application(), ImageLoaderFactory {
                     .maxSizeBytes(IMAGE_DISK_CACHE_MAX_BYTES)
                     .build()
             }
-            .eventListener(perfImageEventListener)
+            .eventListener(PerfImageEventListener)
             .build()
 }
 
@@ -483,8 +485,3 @@ private object PerfImageEventListener : EventListener {
         startTimesMs.remove(request)
     }
 }
-
-/** [JellybeamApp.newImageLoader]'s single shared listener instance -- one [PerfAccumulator], one
- * summary stream, for every image this process ever loads.
- */
-private val perfImageEventListener: EventListener = PerfImageEventListener

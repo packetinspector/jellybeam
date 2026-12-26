@@ -1,5 +1,6 @@
 package tv.jellybeam.ui.watchtogether
 
+import androidx.lifecycle.ViewModelStore
 import kotlinx.coroutines.CompletableDeferred
 import uniffi.jellybeam_core.Card
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -195,6 +196,19 @@ class WatchTogetherViewModelTest {
         assertEquals(TogetherState.Done(GroupOutcome.Silent), rig.viewModel.state.value)
         assertEquals(listOf<SyncPlayInput>(SyncPlayInput.Leave), rig.gateway.syncPlayInputs)
         assertEquals(null, SyncPlayExecutor.current.value)
+    }
+
+    /** docs/28 §3.4: Home from the lobby clears its view model, so the room can't stay open with nobody in it. */
+    @Test
+    fun `a lobby dropped for good leaves its group`() = vmTest { rig ->
+        rig.viewModel.setActive(true)
+        advanceUntilIdle()
+        assertTrue(rig.viewModel.state.value is TogetherState.Member)
+
+        ViewModelStore().apply { put("lobby", rig.viewModel) }.clear()
+        advanceUntilIdle()
+
+        assertEquals(listOf<SyncPlayInput>(SyncPlayInput.Leave), rig.gateway.syncPlayInputs)
     }
 
     @Test

@@ -22,11 +22,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -38,43 +38,38 @@ import tv.jellybeam.AppForeground
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
 import tv.jellybeam.ui.cards.ArtBox
-import tv.jellybeam.ui.cards.CardTitleText
 import tv.jellybeam.ui.cards.IMAGE_LOAD_MAX_RETRIES
 import tv.jellybeam.ui.cards.PlaceholderTile
+import tv.jellybeam.ui.cards.PosterTitleBlock
 import tv.jellybeam.ui.cards.POSTER_CELL_WIDTH
 import tv.jellybeam.ui.cards.imageRetryDelayMs
-import uniffi.jellybeam_core.SeerrAvailability
+import uniffi.jellybeam_core.SeerrCard
 
 /**
- * A Seerr title's poster tile -- same [ArtBox]/[CardTitleText] geometry/focus recipe as
- * [tv.jellybeam.ui.cards.PosterCard] (docs/07 §1), not that composable directly: it's hard-coupled to
- * a
+ * A Seerr title's poster tile -- same [ArtBox]/[PosterTitleBlock] geometry/focus recipe as
+ * [tv.jellybeam.ui.cards.PosterCard] (docs/07 §1), not that composable directly: it's hard-coupled to a
  * Jellyfin [uniffi.jellybeam_core.Card], whereas a Seerr card's art is already a fully-built URL
  * (docs/14 "Image URLs"). Corner badge per [availabilityBadge].
  */
 @Composable
 fun SeerrPosterCard(
-    posterUrl: String?,
-    title: String,
-    year: Int?,
-    availability: SeerrAvailability,
-    isFocused: Boolean,
+    card: SeerrCard,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     width: Dp = POSTER_CELL_WIDTH,
 ) {
     val height = width * 1.5f
-    val badge = remember(availability) { availabilityBadge(availability) }
+    var isFocused by remember { mutableStateOf(false) }
 
     Column(
-        modifier = modifier.clickable(onClick = onClick),
+        modifier = modifier.onFocusChanged { isFocused = it.isFocused }.clickable(onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         ArtBox(width = width, height = height, isFocused = isFocused) {
-            SeerrPosterArt(posterUrl = posterUrl, title = title, modifier = Modifier.fillMaxSize())
-            SeerrAvailabilityBadgeOverlay(badge)
+            SeerrPosterArt(posterUrl = card.posterUrl, title = card.title, modifier = Modifier.fillMaxSize())
+            SeerrAvailabilityBadgeOverlay(availabilityBadge(card.availability))
         }
-        SeerrPosterTitleBlock(width = width, title = title, year = year, isFocused = isFocused)
+        PosterTitleBlock(width = width, title = card.title, meta = card.year?.toString(), isFocused = isFocused)
     }
 }
 
@@ -183,25 +178,5 @@ private fun BoxScope.SeerrAvailabilityBadgeOverlay(badge: SeerrAvailabilityBadge
                 style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = JellybeamTheme.Panna2, fontSize = 10.sp),
             )
         }
-    }
-}
-
-/** [tv.jellybeam.ui.cards.PosterCard]'s `PosterTitleBlock`, re-created since that one is `private` to
- * its file.
- */
-@Composable
-private fun SeerrPosterTitleBlock(width: Dp, title: String, year: Int?, isFocused: Boolean) {
-    val titleColor = if (isFocused) JellybeamTheme.Panna else JellybeamTheme.Panna2
-    val metaColor = if (isFocused) JellybeamTheme.Panna2 else JellybeamTheme.Grigio
-
-    Column(modifier = Modifier.width(width)) {
-        CardTitleText(title = title, color = titleColor)
-        BasicText(
-            text = year?.toString().orEmpty(),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.height(16.dp),
-            style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = metaColor, fontSize = 11.sp),
-        )
     }
 }

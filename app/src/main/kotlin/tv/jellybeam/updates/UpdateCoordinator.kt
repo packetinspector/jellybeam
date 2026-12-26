@@ -84,7 +84,7 @@ class UpdateCoordinator(private val context: Context) {
         while (currentCoroutineContext().isActive && !unavailable) {
             val snapshot = withContext(Dispatchers.IO) { core.snapshot() }
             if (unavailable) return
-            if (shouldPublish(seenGeneration, seenRevision, snapshot.generation, snapshot.revision)) {
+            if (shouldPublish(seenGeneration, seenRevision, snapshot.generation, snapshot.revision, mutable.value?.availableNotice == true, snapshot.availableNotice)) {
                 seenGeneration = snapshot.generation
                 seenRevision = snapshot.revision
                 mutable.value = snapshot

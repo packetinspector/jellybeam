@@ -1370,6 +1370,14 @@ impl Member {
         let local = match self.local().copied() {
             // docs/28 §4: only a fresh start reloads the ended title; a rejoin snapshot or a queue edit doesn't.
             Some(Local::Stopped) if same_item && (reset || !restart) => Local::Stopped,
+            // docs/28 §4: the player takes no directive before its item has loaded, so the seek waits for it.
+            Some(Local::Loading { .. }) if same_item && restart => Local::Loading {
+                held: Some(Command::Seek(Cue {
+                    pid: entry.pid,
+                    ticks: start_ticks,
+                    when_ms: snapshot.last_update_ms,
+                })),
+            },
             Some(local) if same_item && local != Local::Stopped => {
                 if restart {
                     Local::Seeking {

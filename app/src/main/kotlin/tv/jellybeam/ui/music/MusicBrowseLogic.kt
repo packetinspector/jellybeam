@@ -184,6 +184,12 @@ internal fun musicSortStrip(tab: MusicTab, count: Long?, strings: UiStrings): St
     return strings.get(R.string.music_sort_strip, counted, order).uppercaseUi()
 }
 
+/** docs/29 §7: [held] then the rows of [more] not already in it: offset pages overlap after a mirror change, and a row's id is its lazy key. */
+internal fun <T> plusNew(held: List<T>, more: List<T>, id: (T) -> String): List<T> {
+    val known = held.mapTo(HashSet(), id)
+    return held + more.filter { known.add(id(it)) }
+}
+
 /** Rows read by [readPages]; [more] when the last page came back full, so the list may go on. */
 internal class PagedRows<T>(val rows: List<T>, val more: Boolean)
 
@@ -191,11 +197,13 @@ internal class PagedRows<T>(val rows: List<T>, val more: Boolean)
  * docs/29 §7: up to [want] rows from [from], asked for [MusicLibraryViewModel.PAGE] at a time and stopping at a
  * short page, so a refresh of a long list never becomes one oversized call; `null` when any page can't be read.
  */
-internal suspend fun <T> readPages(from: Int, want: Int, page: suspend (offset: UInt, limit: UInt) -> List<T>?): PagedRows<T>? {
-    val rows = ArrayList<T>()
-    while (rows.size < want) {
-        val next = page((from + rows.size).toUInt(), MusicLibraryViewModel.PAGE.toUInt()) ?: return null
-        rows += next
+internal suspend fun <T> readPages(from: Int, want: Int, id: (T) -> String, page: suspend (offset: UInt, limit: UInt) -> List<T>?): PagedRows<T>? {
+    var rows = emptyList<T>()
+    var read = 0
+    while (read < want) {
+        val next = page((from + read).toUInt(), MusicLibraryViewModel.PAGE.toUInt()) ?: return null
+        read += next.size
+        rows = plusNew(rows, next, id)
         if (next.size < MusicLibraryViewModel.PAGE) return PagedRows(rows, more = false)
     }
     return PagedRows(rows, more = true)
@@ -313,13 +321,8 @@ internal enum class AlbumPlayKey { Play, Pause, Resume }
 
 /** docs/29 §9 J1: Play on the album that is already the playing source pauses or resumes it rather than restarting. */
 internal fun albumPlayKey(flow: MusicFlow?, isPlaying: Boolean, albumId: String): AlbumPlayKey {
-    val source = when (val phase = flow?.phase) {
-        null, MusicFlow.Phase.Idle -> null
-        is MusicFlow.Phase.Starting -> phase.session.source
-        is MusicFlow.Phase.Active -> phase.session.source
-    }
     return when {
-        source != MusicSource.Album(albumId) -> AlbumPlayKey.Play
+        flow?.session?.source != MusicSource.Album(albumId) -> AlbumPlayKey.Play
         isPlaying -> AlbumPlayKey.Pause
         else -> AlbumPlayKey.Resume
     }
@@ -327,8 +330,6 @@ internal fun albumPlayKey(flow: MusicFlow?, isPlaying: Boolean, albumId: String)
 
 /** The system zone, read where a formatter needs one. */
 internal fun deviceZone(): ZoneId = ZoneId.systemDefault()
-
-private const val TICKS_PER_MS = 10_000L
 
 /** The server writes one id with or without dashes and in either case (a create's reply vs. a list's rows), so ids compare on their characters past the dashes. */
 internal fun sameItemId(a: String, b: String): Boolean = a.replace("-", "").equals(b.replace("-", ""), ignoreCase = true)

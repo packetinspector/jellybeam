@@ -30,7 +30,8 @@ SyncPlay. It needs no server change, no new port, and no plugin.
   alone for a moment. While the group waits, the OSD shows a "Waiting for
   everyone…" pill with Leave. A seek's own short wait never wakes the OSD,
   so repeated Left/Right taps keep seeking; a stall that reaches the §6
-  prompt brings the OSD up.
+  prompt brings the OSD up. A member's pause brings it up too, however late the
+  group's paused state arrives.
 - **The end of the queue** returns to the lobby, and the viewer stays in
   the group.
 - **When the host leaves the lobby,** each guest leaves too and sees "The
@@ -197,6 +198,9 @@ a pure reducer over states Idle, Creating, Joining, Member and Leaving.
   (docs/18 §5.2) would loop forever. A seek that never reports landing
   reports where the player is after the 2.5 s landing timeout, since an
   owed report holds the group, and an off-target one is re-sent anyway.
+- **A viewer's seek counts as an ask until it lands**, whichever control sent
+  it: the next relative skip adds to the last target, not to the old position.
+  One the group has not run after 20 s failed, and skips count from the player.
 - **Drift correction is hold-or-seek, never playback rate**, because rate
   changes under passthrough audio are unverified.
   - It acts at |drift| ≥ 400 ms, evaluates at most every 1.5 s, and locks

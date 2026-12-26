@@ -63,6 +63,8 @@ import tv.jellybeam.LocalAccent
 import tv.jellybeam.R
 import tv.jellybeam.i18n.rememberUiStrings
 import tv.jellybeam.i18n.uppercaseUi
+import tv.jellybeam.ui.common.liveMaxWidth
+import tv.jellybeam.ui.common.serverHostLabel
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.theme.JellybeamWordmark
 import uniffi.jellybeam_core.MirrorItemCounts
@@ -134,7 +136,7 @@ internal fun AboutSnapScope(snap: AboutScrollSnap?, content: @Composable () -> U
  */
 @Composable
 internal fun AboutSectionContent(
-    viewModel: AboutViewModel = viewModel(factory = AboutViewModelFactory(AppGraph.gateway)),
+    viewModel: AboutViewModel = viewModel { AboutViewModel(AppGraph.gateway) },
     scrollSnap: AboutScrollSnap? = null,
     paneTopInset: Dp = 0.dp,
 ) {
@@ -267,7 +269,7 @@ private fun ServerAboutContent(snapshot: ServerInfoSnapshot, state: AboutUiState
             },
             modifier = Modifier.weight(1f),
         ) {
-            StatRow(stringResource(R.string.settings_about_row_name), snapshot.serverName ?: AboutFormatting.hostOf(serverUrl) ?: unknown, emphasized = true)
+            StatRow(stringResource(R.string.settings_about_row_name), snapshot.serverName ?: serverHostLabel(serverUrl) ?: unknown, emphasized = true)
             StatRow(stringResource(R.string.settings_about_row_version), snapshot.serverVersion ?: unknown, emphasized = true)
             if (details != null) {
                 val productValue = if (details.systemInfoAvailable) {
@@ -277,7 +279,7 @@ private fun ServerAboutContent(snapshot: ServerInfoSnapshot, state: AboutUiState
                 }
                 StatRow(stringResource(R.string.settings_about_row_product), productValue)
             }
-            StatRow(stringResource(R.string.settings_about_row_address), AboutFormatting.hostOf(serverUrl) ?: unknown)
+            StatRow(stringResource(R.string.settings_about_row_address), serverHostLabel(serverUrl) ?: unknown)
             StatRow(stringResource(R.string.settings_about_row_account), snapshot.userName ?: unknown)
             mirror?.counts?.let { LibraryTiles(it, numberFormat) }
         }
@@ -386,7 +388,7 @@ private fun LibraryTiles(counts: MirrorItemCounts, numberFormat: NumberFormat) {
     }
     BoxWithConstraints {
         // One number size for every tile, set by the tightest, so large libraries shrink together.
-        val tileInnerWidth = (maxWidth - TILE_GAP * (TILES_PER_ROW - 1)) / TILES_PER_ROW - TILE_HPADDING * 2
+        val tileInnerWidth = (liveMaxWidth() - TILE_GAP * (TILES_PER_ROW - 1)) / TILES_PER_ROW - TILE_HPADDING * 2
         val tileInnerSp = tileInnerWidth.value / LocalDensity.current.fontScale
         val numberSp = AboutFormatting.inlineTileNumberSp(tiles, tileInnerSp)
         LibraryTileRows(tiles.map { it.number to AboutFormatting.inlineTileUnit(it, numberSp, tileInnerSp) }, numberSp)

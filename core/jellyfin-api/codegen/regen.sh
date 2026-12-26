@@ -9,7 +9,8 @@
 #                            # PINNED_SPEC_URL; does NOT regenerate models.rs
 #                            # by itself -- see the printed instructions
 #
-# Requires: python3, rustfmt, cargo-typify (cargo install cargo-typify --locked)
+# Requires: python3, rustfmt, cargo-typify 0.7.0, the version that wrote models.rs; others write different code
+# (cargo install cargo-typify --version 0.7.0 --locked)
 #
 # Graduated from spikes/s3-openapi/regen.sh -- see spikes/s3-openapi/SPIKE.md
 # for the full design rationale (why typify, why additionalProperties:false
@@ -131,7 +132,7 @@ python3 extract_subset.py ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} -o jellyfin-schema
 
 echo "==> Running cargo-typify"
 command -v cargo-typify >/dev/null || {
-  echo "cargo-typify not found; install with: cargo install cargo-typify --locked" >&2
+  echo "cargo-typify not found; install with: cargo install cargo-typify --version 0.7.0 --locked" >&2
   exit 1
 }
 cargo typify jellyfin-schemas-subset.json -o ../src/models.rs -B

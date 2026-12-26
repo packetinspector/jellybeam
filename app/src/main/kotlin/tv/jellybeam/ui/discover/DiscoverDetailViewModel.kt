@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.discover
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.data.CoreGateway
 import tv.jellybeam.data.displayMessage
@@ -78,24 +77,6 @@ private enum class MutationKind(val event: DiscoverDetailTransientEvent) {
     Cancel(DiscoverDetailTransientEvent.REQUEST_CANCELLED),
 }
 
-/** The fields [DiscoverDetailViewModel] takes from either a movie or a TV detail. */
-private class LoadedDetail(
-    val card: SeerrCard,
-    val runtimeMinutes: Int?,
-    val genres: List<SeerrGenre>,
-    val cast: List<SeerrPersonRef>,
-    val similar: List<SeerrCard>,
-    val recommendations: List<SeerrCard>,
-    val trailerUrl: String?,
-    val criticsScore: Int?,
-    val audienceScore: Int?,
-    val activeRequest: SeerrActiveRequest?,
-    val canRequest: Boolean,
-    val canRequest4k: Boolean,
-    val seasons: List<SeerrSeasonStatus>,
-    val onWatchlist: Boolean?,
-)
-
 /**
  * Backs [DiscoverDetailScreen] (docs/14): a submit or cancel runs through [mutate], which `busy` admits one at a
  * time and merges into the detail on screen; a failure shows beside the card and re-reads the title. Main-confined.
@@ -122,65 +103,49 @@ class DiscoverDetailViewModel(
     /** Reads the title and publishes it; false when the read failed and its error is published instead. */
     private suspend fun loadDetail(): Boolean {
         try {
-            val detail = if (mediaType == SeerrMediaType.MOVIE) {
-                gateway.seerrMovie(tmdbId).let {
-                    LoadedDetail(
-                        card = it.card,
-                        runtimeMinutes = it.runtimeMinutes,
-                        genres = it.genres,
-                        cast = it.cast,
-                        similar = it.similar,
-                        recommendations = it.recommendations,
-                        trailerUrl = it.trailerUrl,
-                        criticsScore = it.criticsScore,
-                        audienceScore = it.audienceScore,
-                        activeRequest = it.activeRequest,
-                        canRequest = it.canRequest,
-                        canRequest4k = it.canRequest4k,
-                        seasons = emptyList(),
-                        onWatchlist = it.onWatchlist,
+            if (mediaType == SeerrMediaType.MOVIE) {
+                val detail = gateway.seerrMovie(tmdbId)
+                _state.update {
+                    it.copy(
+                        isLoading = false,
+                        error = null,
+                        card = detail.card,
+                        runtimeMinutes = detail.runtimeMinutes,
+                        genres = detail.genres,
+                        cast = detail.cast,
+                        similar = distinctSeerrCards(detail.similar),
+                        recommendations = distinctSeerrCards(detail.recommendations),
+                        trailerUrl = detail.trailerUrl,
+                        criticsScore = detail.criticsScore,
+                        audienceScore = detail.audienceScore,
+                        activeRequest = detail.activeRequest,
+                        canRequest = detail.canRequest,
+                        canRequest4k = detail.canRequest4k,
+                        onWatchlist = detail.onWatchlist,
                     )
                 }
             } else {
-                gateway.seerrTv(tmdbId).let {
-                    LoadedDetail(
-                        card = it.card,
-                        runtimeMinutes = null,
-                        genres = it.genres,
-                        cast = it.cast,
-                        similar = it.similar,
-                        recommendations = it.recommendations,
-                        trailerUrl = it.trailerUrl,
-                        criticsScore = it.criticsScore,
-                        audienceScore = it.audienceScore,
-                        activeRequest = it.activeRequest,
-                        canRequest = it.canRequest,
-                        canRequest4k = it.canRequest4k,
-                        seasons = it.seasons,
-                        onWatchlist = it.onWatchlist,
+                val detail = gateway.seerrTv(tmdbId)
+                _state.update {
+                    it.copy(
+                        isLoading = false,
+                        error = null,
+                        card = detail.card,
+                        genres = detail.genres,
+                        cast = detail.cast,
+                        similar = distinctSeerrCards(detail.similar),
+                        recommendations = distinctSeerrCards(detail.recommendations),
+                        trailerUrl = detail.trailerUrl,
+                        criticsScore = detail.criticsScore,
+                        audienceScore = detail.audienceScore,
+                        activeRequest = detail.activeRequest,
+                        canRequest = detail.canRequest,
+                        canRequest4k = detail.canRequest4k,
+                        seasons = detail.seasons,
+                        onWatchlist = detail.onWatchlist,
+                        seasonSelection = seasonSelectionFor(it.seasons, detail.seasons, it.seasonSelection),
                     )
                 }
-            }
-            _state.update {
-                it.copy(
-                    isLoading = false,
-                    error = null,
-                    card = detail.card,
-                    runtimeMinutes = detail.runtimeMinutes,
-                    genres = detail.genres,
-                    cast = detail.cast,
-                    similar = distinctSeerrCards(detail.similar),
-                    recommendations = distinctSeerrCards(detail.recommendations),
-                    trailerUrl = detail.trailerUrl,
-                    criticsScore = detail.criticsScore,
-                    audienceScore = detail.audienceScore,
-                    activeRequest = detail.activeRequest,
-                    canRequest = detail.canRequest,
-                    canRequest4k = detail.canRequest4k,
-                    seasons = detail.seasons,
-                    onWatchlist = detail.onWatchlist,
-                    seasonSelection = seasonSelectionFor(it.seasons, detail.seasons, it.seasonSelection),
-                )
             }
             return true
         } catch (e: CoreException) {
@@ -365,18 +330,5 @@ class DiscoverDetailViewModel(
     fun confirmCancel() {
         val requestId = _state.value.activeRequest?.requestId ?: return
         mutate(MutationKind.Cancel) { gateway.seerrCancelRequestDetail(mediaType, tmdbId, requestId) }
-    }
-}
-
-class DiscoverDetailViewModelFactory(
-    private val gateway: CoreGateway,
-    private val strings: UiStrings,
-    private val mediaType: SeerrMediaType,
-    private val tmdbId: Long,
-) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(DiscoverDetailViewModel::class.java))
-        return DiscoverDetailViewModel(gateway, strings, mediaType, tmdbId) as T
     }
 }

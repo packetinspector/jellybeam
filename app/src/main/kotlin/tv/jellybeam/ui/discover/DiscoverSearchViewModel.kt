@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.discover
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.data.CoreGateway
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,13 +76,5 @@ class DiscoverSearchViewModel(private val gateway: CoreGateway) : ViewModel() {
                 }
             }
         }
-    }
-}
-
-class DiscoverSearchViewModelFactory(private val gateway: CoreGateway) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(DiscoverSearchViewModel::class.java))
-        return DiscoverSearchViewModel(gateway) as T
     }
 }

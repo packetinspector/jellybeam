@@ -15,6 +15,6 @@ pub use client::{BrowseFilters, LoginArgs, SeerrAuthMethod, SeerrClient};
 pub use error::SeerrError;
 pub use models::{
     CreditCast, CreditCrew, MediaInfo, MediaRequest, MediaResult, MovieDetails, PublicSettings,
-    RelatedVideo, RequestCreateBody, RequestUpdateBody, RequestUser, Season, ServarrInstance,
-    ServiceDetail, TvDetails, User, WatchlistItem, WatchlistPage,
+    RelatedVideo, RequestBody, RequestUser, Season, ServarrInstance, ServiceDetail, TvDetails,
+    User, WatchlistItem, WatchlistPage,
 };

@@ -586,6 +586,7 @@
     <string name="library_reset">Effacer</string>
     <string name="library_any">Tous</string>
     <string name="library_no_titles_match">Aucun titre ne correspond</string>
+    <string name="library_empty">Rien ici pour le moment</string>
 
     <!-- Settings > Updates. -->
     <string name="settings_section_updates">Mises à jour</string>

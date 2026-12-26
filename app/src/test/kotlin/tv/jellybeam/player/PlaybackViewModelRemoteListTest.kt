@@ -138,6 +138,30 @@ class PlaybackViewModelRemoteListTest {
     private fun FakeCoreGateway.factsList(session: String): ReportListFfi? = (reportFactsCalls.last { it.first == session }.second as ReportFactsFfi.Video).list
 
     @Test
+    fun `a step is preloaded as what it would play, and an edge preloads nothing`() = runTest(timeout = 10.seconds) {
+        val gateway = gateway(listPlan("e1", "Episode", "s"), next = mapOf("e1" to "eX"))
+        val vm = build(gateway, FakePlaybackPlayer(), "e1", RemoteQueue(listOf("e1", "e2"), 0))
+        session(vm) {
+            vm.preloadStep(ListStep.Previous)
+            runCurrent()
+            assertEquals(emptyList<String>(), gateway.preloadPlaybackCalls)
+            vm.preloadStep(ListStep.Next)
+            runCurrent()
+            assertEquals("the list wins over the episode neighbour", listOf("e2"), gateway.preloadPlaybackCalls)
+        }
+        val solo = gateway(listPlan("e1", "Episode", "s"), next = mapOf("e1" to "eX"))
+        val soloVm = build(solo, FakePlaybackPlayer(), "e1")
+        session(soloVm) {
+            soloVm.preloadStep(ListStep.Next)
+            runCurrent()
+            assertEquals(listOf("eX"), solo.preloadPlaybackCalls)
+        }
+        soloVm.preloadStep(ListStep.Next)
+        runCurrent()
+        assertEquals("an ended session preloads nothing more", listOf("eX"), solo.preloadPlaybackCalls)
+    }
+
+    @Test
     fun `next and previous walk the remote list, then the episode neighbour takes over and ends the list`() = runTest(timeout = 10.seconds) {
         val plans = arrayOf(listPlan("e1", "Episode", "s"), listPlan("e2", "Episode", "s"), listPlan("e9", "Episode", "s"))
         val gateway = gateway(*plans, next = mapOf("e1" to "eX", "e2" to "e9"))
@@ -744,8 +768,8 @@ class PlaybackViewModelRemoteListTest {
 
 /** As ExoPlayer, whose media item change flushes its listener events, an emptied track list among them, before [load] returns. */
 private class LoadAnnouncesTracksPlayer(private val fake: FakePlaybackPlayer) : PlaybackPlayer by fake {
-    override fun load(plan: PlaybackPlan, tolerateMislabeledLevels: Boolean, audioDecoderPreferences: AudioDecoderPreferences, fullAssStyling: Boolean, start: LoadStart) {
-        fake.load(plan, tolerateMislabeledLevels, audioDecoderPreferences, fullAssStyling, start)
+    override fun load(plan: PlaybackPlan, tolerateMislabeledLevels: Boolean, audioDecoderPreferences: AudioDecoderPreferences, fullAssStyling: Boolean, start: LoadStart, playWhenReady: Boolean) {
+        fake.load(plan, tolerateMislabeledLevels, audioDecoderPreferences, fullAssStyling, start, playWhenReady)
         fake.fireTracksChanged(Tracks.EMPTY)
     }
 }

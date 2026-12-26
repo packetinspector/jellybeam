@@ -224,7 +224,8 @@ Owner: `PlaybackOsdController`, ticked every 250ms.
 - Select is two-stage: while hidden it only reveals; while visible it
   activates the focused button. Play / Pause activation is derived from
   `playWhenReady` at press time, so the flash and the glyph never
-  disagree with the player.
+  disagree with the player. A held Select or Menu acts once: its repeats do
+  nothing, whatever the first press opened, closed or revealed.
 - Hidden OSD, Left / Right: a silent seek by the configured interval, on
   the first press of a key only (key repeat is still ignored for this tap
   seek itself). No reveal, no flash, no trickplay lookup.
@@ -264,6 +265,9 @@ Owner: `PlaybackOsdController`, ticked every 250ms.
   as a no-op while any nested surface, the up-next or still-watching card,
   or a hold-to-seek glide is active, and when the item has no markers or
   nothing lies ahead.
+- **Seeks to a known time** (chapter, skip pill, auto-skip, Undo, scrub
+  commit, remote) go to that time, never to a delta from the once-a-second
+  position. Relative skips add up from the player's own position.
 - **Unseekable files** (`SeekGuard`, pure and tested): seekability is
   unknown until Media3's timeline window stops being a placeholder, and
   re-read on every state or timeline change and at each seek. While unknown,
@@ -500,7 +504,8 @@ delay so it is seen in full: it appears delay + credits from the end, its countd
 runs out where the credits start, and the next episode starts there instead of the
 skip. A seek that lands inside auto-skipped credits before the card showed advances
 straight to the next episode with no card flash, and a file that ends while the
-decision is in flight waits for it instead of exiting.
+decision is in flight waits for it instead of exiting. A file that ends before the
+decision was even asked for (a skip that reaches the end) asks for it then.
 
 Still watching: eyebrow "STILL WATCHING", title "Are you still there?", third line
 is the next episode's `S1 E2 · Name` label, action label "Keep Watching". The rule

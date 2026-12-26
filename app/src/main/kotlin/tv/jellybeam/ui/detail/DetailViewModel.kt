@@ -1,8 +1,6 @@
 package tv.jellybeam.ui.detail
 
-import android.content.Context
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.AppGraph
 import tv.jellybeam.R
@@ -12,7 +10,6 @@ import tv.jellybeam.data.SettingsStore
 import tv.jellybeam.data.runCatchingCancellable
 import tv.jellybeam.i18n.UiStrings
 import tv.jellybeam.ui.common.ChangeRefreshScheduler
-import tv.jellybeam.ui.common.canOpenTrailer
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -26,7 +23,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -217,7 +213,7 @@ class DetailViewModel(
     private val random: Random = Random.Default,
     /** docs/09: the settings owner [DetailUiState.showVirtualEpisodes] is derived from. */
     private val settingsStore: SettingsStore = AppGraph.settingsStore,
-    /** docs/19 §1.3: whether an installed app can open a remote trailer link; tests inject it, Android answers via [canOpenTrailer]. */
+    /** docs/19 §1.3: whether an installed app can open a remote trailer link; tests inject it, Android answers via [tv.jellybeam.ui.common.canOpenTrailer]. */
     private val canOpenTrailer: (String) -> Boolean = { false },
 ) : ViewModel() {
 
@@ -333,10 +329,12 @@ class DetailViewModel(
         // may hide its Removed, so it probes the mirror (a failed probe never closes the page).
         if (card.itemType != SERIES_ITEM_TYPE && card.itemType != BOXSET_ITEM_TYPE) {
             viewModelScope.launch {
+                // A live-only item was never mirrored, so its absence from a Refresh says nothing; only a mirrored card names a library.
+                val mirrored = async { card.libraryId != null || probeCardPresence { gateway.cardById(card.id) } != CardPresence.Gone }
                 gateway.changeEvents().buffer(Channel.UNLIMITED).first { event ->
                     when (event) {
                         is ChangeEvent.Removed -> card.id in event.ids
-                        ChangeEvent.Refresh -> probeCardPresence { gateway.cardById(card.id) } == CardPresence.Gone
+                        ChangeEvent.Refresh -> mirrored.await() && probeCardPresence { gateway.cardById(card.id) } == CardPresence.Gone
                         else -> false
                     }
                 }
@@ -486,7 +484,8 @@ class DetailViewModel(
         if (seq <= publishedSummarySeq) return
         publishedSummarySeq = seq
         recordRead(ReadSource.SUMMARY, seq, ok = !failed)
-        _state.update { it.copy(seriesPlay = summary?.target, seasonStats = summary?.seasons.orEmpty(), summarySettled = true) }
+        // A failed read says nothing, so a Retry keeps the button and counts already shown.
+        _state.update { if (failed) it.copy(summarySettled = true) else it.copy(seriesPlay = summary?.target, seasonStats = summary?.seasons.orEmpty(), summarySettled = true) }
         summaryResolved = true
         syncSelection(resyncEpisodes = true)
     }
@@ -552,14 +551,8 @@ class DetailViewModel(
         // docs/11 item 11: re-fetched unconditionally -- a watched-state flip anywhere in the
         // series can move the Play pick and the counts.
         val seq = ++summarySeq
-        val summary = try {
-            gateway.seriesSummary(seriesId, replay = false)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Keep what is on screen; an unsettled page still has its initial read in flight, which fails open itself.
-            return
-        }
+        // A failure keeps what is on screen; an unsettled page still has its initial read in flight, which fails open itself.
+        val summary = runCatchingCancellable { gateway.seriesSummary(seriesId, replay = false) }.getOrElse { return }
         publishSummary(seq, summary)
     }
 
@@ -982,26 +975,6 @@ class DetailViewModel(
             _state.update { it.copy(toast = null) }
         }
     }
-
-    /** Dismisses the toast immediately, e.g. if a screen wants to clear it early. */
-    fun dismissToast() {
-        toastJob?.cancel()
-        _state.update { it.copy(toast = null) }
-    }
-}
-
-class DetailViewModelFactory(
-    private val gateway: CoreGateway,
-    private val card: Card,
-    private val strings: UiStrings,
-    /** The application context [canOpenTrailer] resolves handlers against. */
-    private val appContext: Context,
-) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(DetailViewModel::class.java))
-        return DetailViewModel(gateway, card, strings, canOpenTrailer = { url -> canOpenTrailer(appContext, url) }) as T
-    }
 }
 
 /** The series lists whose read outcome [DetailUiState.listError] follows (docs/07 §5). */
@@ -1030,10 +1003,5 @@ internal enum class CardPresence { Gone, Present, Failed }
 
 /** [read] as a [CardPresence]: `null` is Gone, any non-cancellation failure is Failed, never Gone. */
 internal suspend fun probeCardPresence(read: suspend () -> Card?): CardPresence =
-    try {
-        if (read() == null) CardPresence.Gone else CardPresence.Present
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        CardPresence.Failed
-    }
+    runCatchingCancellable { read() }
+        .fold(onSuccess = { if (it == null) CardPresence.Gone else CardPresence.Present }, onFailure = { CardPresence.Failed })

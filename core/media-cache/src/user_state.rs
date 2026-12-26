@@ -108,14 +108,17 @@ pub(crate) struct LocalLeaves {
     pub known: HashSet<String>,
 }
 
-/// One pass over the leaf rows (docs/07 Watch state); in-progress is the Continue Watching predicate.
-pub(crate) fn read_local_leaves(conn: &Connection) -> rusqlite::Result<LocalLeaves> {
-    let sql = format!(
+fn local_leaves_sql() -> String {
+    format!(
         "SELECT id, played, CASE WHEN {} THEN 1 ELSE 0 END FROM items WHERE item_type IN ({})",
         crate::watch_grace::in_progress_sql!(),
         LEAF_TYPES.map(|t| format!("'{t}'")).join(",")
-    );
-    let mut stmt = conn.prepare(&sql)?;
+    )
+}
+
+/// One pass over the leaf rows (docs/07 Watch state); in-progress is the Continue Watching predicate.
+pub(crate) fn read_local_leaves(conn: &Connection) -> rusqlite::Result<LocalLeaves> {
+    let mut stmt = conn.prepare(&local_leaves_sql())?;
     let mut out = LocalLeaves::default();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -169,6 +172,21 @@ pub(crate) fn read_parents(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pass runs at launch, on every reconnect and every 5 minutes, so it must not read the table.
+    #[test]
+    fn local_leaves_read_the_leaf_index_alone() {
+        let (_dir, conn) = crate::schema::open_test_db();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", local_leaves_sql()))
+            .and_then(|mut s| s.query_map([], |r| r.get(3))?.collect())
+            .expect("plan");
+        assert!(
+            plan.iter()
+                .all(|l| l.contains("COVERING INDEX idx_items_leaves")),
+            "{plan:?}"
+        );
+    }
 
     fn sorted_leaves(i: &UserStateInput) -> Vec<String> {
         let mut leaves = changed_leaves(i);

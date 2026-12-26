@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.home.classic
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.StateFlow
 import tv.jellybeam.data.CoreGateway
@@ -74,16 +73,4 @@ private fun mergeShelves(current: List<HomeShelf>, incoming: List<HomeShelf>): L
         if (existing != null && existing == shelf) existing else shelf
     }
     return if (merged == current) current else merged
-}
-
-class ClassicHomeViewModelFactory(
-    private val gateway: CoreGateway,
-    private val strings: UiStrings,
-    private val launchWarmup: LaunchWarmup? = null,
-) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(ClassicHomeViewModel::class.java))
-        return ClassicHomeViewModel(gateway, strings, launchWarmup = launchWarmup) as T
-    }
 }

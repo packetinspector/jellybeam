@@ -26,11 +26,8 @@ internal data class MusicBarModel(
  * player publishes, the session's start row stands in; [card] is the owner's song metadata.
  */
 internal fun musicBarModel(flow: MusicFlow?, now: MusicNow?, card: (String) -> Card?): MusicBarModel? {
-    val (session, active) = when (val phase = flow?.phase ?: return null) {
-        MusicFlow.Phase.Idle -> return null
-        is MusicFlow.Phase.Starting -> phase.session to null
-        is MusicFlow.Phase.Active -> phase.session to phase
-    }
+    val session = flow?.session ?: return null
+    val active = flow.phase as? MusicFlow.Phase.Active
     val snapshot = now?.takeIf { active != null }
     val item = snapshot?.queue?.getOrNull(snapshot.current)?.item ?: session.items[session.start].item
     val song = card(item)
@@ -47,7 +44,7 @@ internal fun musicBarModel(flow: MusicFlow?, now: MusicNow?, card: (String) -> C
     )
 }
 
-private const val TICKS_PER_MS = 10_000L
+internal const val TICKS_PER_MS = 10_000L
 
 /** The bar's second line: the artist, a temporary [Notice], or a lost connection that stays until resume (§3.4). */
 internal sealed interface BarLine2 {

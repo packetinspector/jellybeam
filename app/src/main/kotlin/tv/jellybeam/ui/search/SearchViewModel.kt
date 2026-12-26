@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.search
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.data.CoreGateway
 import kotlinx.coroutines.Job
@@ -14,7 +13,9 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import tv.jellybeam.data.runCatchingCancellable
+import tv.jellybeam.ui.common.ChangeRefreshScheduler
 import uniffi.jellybeam_core.Card
+import uniffi.jellybeam_core.ChangeEvent
 
 /** Debounce window on query changes: short, since it is keystroke-driven. */
 private const val QUERY_DEBOUNCE_MS = 300L
@@ -30,7 +31,8 @@ private const val DISCOVER_DEBOUNCE_MS = 700L
 
 data class SearchUiState(
     val query: String = "",
-    val isSearching: Boolean = false,
+    /** The query [results] answer; `null` before the first answer. */
+    val answered: String? = null,
     val results: List<Card> = emptyList(),
     val discover: DiscoverSection = DiscoverSection.Hidden,
     /** Seerr is connected, so the empty hint names Discover too. */
@@ -79,6 +81,22 @@ class SearchViewModel(private val gateway: CoreGateway) : ViewModel() {
      * fires and "No matches" never flashes ahead of a pending Seerr answer. */
     private var seerrConfigured = false
 
+    private val active = MutableStateFlow(true)
+
+    fun setActive(active: Boolean) {
+        this.active.value = active
+    }
+
+    /** docs/16 §4.6: a mirror change to a shown result re-reads the shown ones, so a watched badge is current on return. */
+    @Suppress("unused") // runs in viewModelScope
+    private val changeRefreshScheduler = ChangeRefreshScheduler(
+        scope = viewModelScope,
+        events = gateway.changeEvents(),
+        active = active,
+        refresh = ::rereadShownResults,
+        affects = ::affectsShownResults,
+    )
+
     init {
         queryChanges
             .debounce(QUERY_DEBOUNCE_MS)
@@ -113,6 +131,24 @@ class SearchViewModel(private val gateway: CoreGateway) : ViewModel() {
         if (configured) dispatchDiscover(_state.value.query) else cancelDiscover(DiscoverSection.Hidden)
     }
 
+    private fun affectsShownResults(event: ChangeEvent): Boolean {
+        val shown = _state.value.results
+        return when (event) {
+            is ChangeEvent.Upserted -> shown.any { it.id in event.ids }
+            ChangeEvent.Refresh -> shown.isNotEmpty()
+            is ChangeEvent.Removed, ChangeEvent.ViewsChanged -> false
+        }
+    }
+
+    /**
+     * Only the shown cards change, never which or their order, so the focused result keeps its place and a
+     * newer query's answer landing meanwhile keeps its own titles.
+     */
+    private suspend fun rereadShownResults() {
+        val fresh = gateway.cardsByIds(_state.value.results.map { it.id }).associateBy { it.id }
+        _state.update { state -> state.copy(results = state.results.map { fresh[it.id] ?: it }) }
+    }
+
     /** Runs once per debounced query; synchronous up to launching the gateway call, so the
      * debounced collector is never blocked waiting on a slow search -- the race [latestGeneration]
      * exists to resolve.
@@ -122,16 +158,15 @@ class SearchViewModel(private val gateway: CoreGateway) : ViewModel() {
         latestGeneration = generation
 
         if (query.isBlank()) {
-            _state.update { it.copy(isSearching = false, results = emptyList()) }
+            _state.update { it.copy(answered = query, results = emptyList()) }
             return
         }
 
-        _state.update { it.copy(isSearching = true) }
         viewModelScope.launch {
             val results = gateway.search(query, SEARCH_LIMIT)
             if (generation == latestGeneration) {
                 val searched = searchedKinds(gateway.viewsState.value)
-                _state.update { it.copy(isSearching = false, results = results, discover = displayed(discoverRaw, results), searched = searched) }
+                _state.update { it.copy(answered = query, results = results, discover = displayed(discoverRaw, results), searched = searched) }
             }
         }
     }
@@ -173,12 +208,4 @@ class SearchViewModel(private val gateway: CoreGateway) : ViewModel() {
 
     private fun displayed(raw: DiscoverSection, library: List<Card>): DiscoverSection =
         if (raw is DiscoverSection.Results) discoverSectionFor(library, raw.cards) else raw
-}
-
-class SearchViewModelFactory(private val gateway: CoreGateway) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(SearchViewModel::class.java))
-        return SearchViewModel(gateway) as T
-    }
 }

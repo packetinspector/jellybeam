@@ -64,9 +64,9 @@ internal const val SLOW_POLL_MS = 5_000L
 internal fun pollIntervalMs(phase: String, resumed: Boolean, playback: Boolean): Long =
     if (resumed && !playback && phase in busyPhases) FAST_POLL_MS else SLOW_POLL_MS
 
-/** Snapshot publication is skipped when neither generation nor revision moved. */
-internal fun shouldPublish(seenGeneration: ULong?, seenRevision: ULong?, generation: ULong, revision: ULong): Boolean =
-    seenGeneration != generation || seenRevision != revision
+/** Snapshot publication is skipped when nothing moved; [notice] counts too, since Later runs out by the clock alone (docs/26 §1). */
+internal fun shouldPublish(seenGeneration: ULong?, seenRevision: ULong?, generation: ULong, revision: ULong, seenNotice: Boolean, notice: Boolean): Boolean =
+    seenGeneration != generation || seenRevision != revision || seenNotice != notice
 
 /** docs/26 §4: a second press must not start a second preparation or act on a replaced generation. */
 internal fun mayContinueInstall(workActive: Boolean, currentGeneration: ULong?, generation: ULong): Boolean =

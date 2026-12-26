@@ -173,60 +173,6 @@ class CardFormattingTest {
     }
 
     @Test
-    fun `resume meta line joins season episode and remaining`() {
-        val card = testCard(
-            itemType = "Episode",
-            parentIndexNumber = 3,
-            indexNumber = 9,
-            runtimeTicks = 30L * 60 * 10_000_000,
-            positionTicks = 18L * 60 * 10_000_000,
-        )
-        assertEquals("S3 E9 · 12m left", CardFormatting.resumeMetaLine(strings, card))
-    }
-
-    @Test
-    fun `resume meta line is just remaining time for a movie`() {
-        val card = testCard(
-            itemType = "Movie",
-            runtimeTicks = 120L * 60 * 10_000_000,
-            positionTicks = 90L * 60 * 10_000_000,
-        )
-        assertEquals("30m left", CardFormatting.resumeMetaLine(strings, card))
-    }
-
-    @Test
-    fun `resume meta line uses virtual status label for a virtual episode`() {
-        val card = testCard(
-            itemType = "Episode",
-            parentIndexNumber = 2,
-            indexNumber = 4,
-            isVirtual = true,
-            premiereDate = null,
-        )
-        assertEquals("S2 E4 · Missing", CardFormatting.resumeMetaLine(strings, card))
-    }
-
-    @Test
-    fun `resume meta line is null with nothing to show`() {
-        val card = testCard(itemType = "Movie")
-        assertNull(CardFormatting.resumeMetaLine(strings, card))
-    }
-
-    @Test
-    fun `resume meta line drops left for an unstarted episode`() {
-        // Next Up cards are unstarted (positionTicks == 0): meta line reads as plain runtime, not
-        // "X left".
-        val card = testCard(
-            itemType = "Episode",
-            parentIndexNumber = 3,
-            indexNumber = 9,
-            runtimeTicks = 30L * 60 * 10_000_000,
-            positionTicks = 0,
-        )
-        assertEquals("S3 E9 · 30m", CardFormatting.resumeMetaLine(strings, card))
-    }
-
-    @Test
     fun `resume timing label is the remaining time`() {
         val card = testCard(
             itemType = "Episode",
@@ -532,25 +478,6 @@ class CardFormattingTest {
     @Test
     fun `hero is not resumable when unstarted`() {
         assertEquals(false, CardFormatting.heroIsResumable(testCard(positionTicks = 0)))
-    }
-
-    @Test
-    fun `play button is playable for a non-virtual item`() {
-        val card = testCard(isVirtual = false)
-        assertEquals(PlayButtonState.Playable, CardFormatting.playButtonState(strings, card))
-    }
-
-    @Test
-    fun `play button is unavailable with the airs-date label for a future virtual episode`() {
-        val now = Instant.parse("2026-01-01T00:00:00Z")
-        val card = testCard(isVirtual = true, premiereDate = "2026-01-31T00:00:00Z")
-        assertEquals(PlayButtonState.Unavailable("Airs Jan 31"), CardFormatting.playButtonState(strings, card, now, Locale.US))
-    }
-
-    @Test
-    fun `play button is unavailable with the missing label for a virtual episode with no premiere date`() {
-        val card = testCard(isVirtual = true, premiereDate = null)
-        assertEquals(PlayButtonState.Unavailable("Missing"), CardFormatting.playButtonState(strings, card))
     }
 
     @Test

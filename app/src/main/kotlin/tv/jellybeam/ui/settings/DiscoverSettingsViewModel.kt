@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.settings
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.data.CoreGateway
 import tv.jellybeam.data.displayMessage
@@ -85,13 +84,5 @@ class DiscoverSettingsViewModel(private val gateway: CoreGateway, private val st
                 DiscoverSettingsUiState(isLoading = false, status = notConfiguredStatus())
             }
         }
-    }
-}
-
-class DiscoverSettingsViewModelFactory(private val gateway: CoreGateway, private val strings: UiStrings) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(DiscoverSettingsViewModel::class.java))
-        return DiscoverSettingsViewModel(gateway, strings) as T
     }
 }

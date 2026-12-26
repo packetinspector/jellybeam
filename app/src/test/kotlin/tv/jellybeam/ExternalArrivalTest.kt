@@ -15,10 +15,16 @@ class ExternalArrivalTest {
     /** docs/17 §3: a recreate keeps the last intent, already handled, so it neither arrives nor toasts again. */
     @Test
     fun `only a fresh create's intent arrives`() {
-        assertEquals(play, createArrival(restored = false, play))
-        assertEquals(ExternalPlaybackIntentResult.NotExternal, createArrival(restored = true, play))
-        assertEquals(ExternalPlaybackIntentResult.NotExternal, createArrival(restored = true, ExternalPlaybackIntentResult.Invalid))
-        assertEquals(ExternalPlaybackIntentResult.Invalid, createArrival(restored = false, ExternalPlaybackIntentResult.Invalid))
+        assertEquals(play, createArrival(restored = false, fromRecents = false, play))
+        assertEquals(ExternalPlaybackIntentResult.NotExternal, createArrival(restored = true, fromRecents = false, play))
+        assertEquals(ExternalPlaybackIntentResult.NotExternal, createArrival(restored = true, fromRecents = false, ExternalPlaybackIntentResult.Invalid))
+        assertEquals(ExternalPlaybackIntentResult.Invalid, createArrival(restored = false, fromRecents = false, ExternalPlaybackIntentResult.Invalid))
+    }
+
+    /** docs/17 §3: Recents reopens a closed app with the intent that first started it. */
+    @Test
+    fun `reopening from Recents does not replay the first launch`() {
+        assertEquals(ExternalPlaybackIntentResult.NotExternal, createArrival(restored = false, fromRecents = true, play))
     }
 
     @Test

@@ -290,48 +290,14 @@ internal fun ToggleRow(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isFocused by interactionSource.collectIsFocusedAsState()
-    val descriptionAlpha by animateFloatAsState(
-        targetValue = if (isFocused) 1f else 0f,
-        animationSpec = tween(SETTINGS_DESCRIPTION_FADE_MS),
-        label = "toggleRowDescriptionAlpha",
-    )
-    val memory = LocalSettingsFocusMemory.current
-    val entryTarget = LocalSettingsPaneEntryKey.current
-
-    RowCard(
-        isFocused = isFocused,
-        height = SETTINGS_ROW_HEIGHT,
-        modifier = modifier
-            .let { if (!enabled) it.alpha(SETTINGS_DISABLED_ALPHA) else it }
-            .let { if (memory != null) it.focusKey(memory, key) else it }
-            .let { it.paneEntry(entryTarget, key) }
-            .clickable(interactionSource = interactionSource, indication = null, onClick = { if (enabled) onToggle() }),
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            BasicText(
-                text = label,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = rowLabelStyle(),
-            )
-            BasicText(
-                text = description,
-                maxLines = SETTINGS_DESCRIPTION_MAX_LINES,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.graphicsLayer { alpha = descriptionAlpha },
-                style = settingsDescriptionStyle(),
-            )
-        }
-        ToggleSwitch(isOn = value)
-    }
+    ActionRow(label, description, onToggle, key, modifier, enabled) { ToggleSwitch(isOn = value) }
 }
 
 /**
  * An action row -- [ToggleRow]'s shape without the switch, for a plain click target instead of a
  * boolean ("Report a problem"/"Clear log", docs/21-user-reporting.md §6). [enabled] = false dims
- * to [SETTINGS_DISABLED_ALPHA] and no-ops [onClick], but the row stays focusable.
+ * to [SETTINGS_DISABLED_ALPHA] and no-ops [onClick], but the row stays focusable. [trailing] sits
+ * at the row's end.
  */
 @Composable
 internal fun ActionRow(
@@ -341,6 +307,7 @@ internal fun ActionRow(
     key: String,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    trailing: @Composable () -> Unit = {},
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
@@ -376,6 +343,7 @@ internal fun ActionRow(
                 style = settingsDescriptionStyle(),
             )
         }
+        trailing()
     }
 }
 

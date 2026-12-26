@@ -1,11 +1,12 @@
-//! Richly-typed model of Jellyfin's `DeviceProfile` JSON contract; field names match the pinned
-//! OpenAPI spec (server v12.0.0).
-//!
-//! [`android_tv_profile`] builds a [`RawDeviceProfile`]; `ffi` round-trips it through
-//! `serde_json::Value` into `jellyfin_api::models::DeviceProfile` (identical JSON keys). Tests
-//! here assert against [`RawDeviceProfile`] directly.
+//! Builds Jellybeam TV's `DeviceProfile`, in the generated model the PlaybackInfo request is
+//! serialized from, and judges a source against it.
 
-use jellyfin_api::models::{MediaSourceInfo, MediaStream, MediaStreamType};
+use jellyfin_api::models::{
+    CodecProfile, CodecType, DeviceProfile, DirectPlayProfile, DlnaProfileType, EncodingContext,
+    MediaSourceInfo, MediaStream, MediaStreamProtocol, MediaStreamType, ProfileCondition,
+    ProfileConditionType, ProfileConditionValue, SubtitleDeliveryMethod, SubtitleProfile,
+    TranscodeSeekInfo, TranscodingProfile,
+};
 use serde::{Deserialize, Serialize};
 
 /// HLS/TS video codecs the transcoder falls back to (VideoToolbox hardware-encodes both).
@@ -19,213 +20,6 @@ const HLS_SEGMENT_LENGTH_SECS: i32 = 6;
 /// progressive MP3 (seekable, gapless-tagged), never per-track HLS; 320 kbps is MP3's ceiling.
 const AUDIO_TRANSCODE_CODEC: &str = "mp3";
 const AUDIO_TRANSCODE_BITRATE: i32 = 320_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DlnaProfileType {
-    Audio,
-    Video,
-    Photo,
-    Subtitle,
-    Lyric,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MediaStreamProtocol {
-    #[serde(rename = "http")]
-    Http,
-    #[serde(rename = "hls")]
-    Hls,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TranscodeSeekInfo {
-    Auto,
-    Bytes,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EncodingContext {
-    Streaming,
-    Static,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CodecType {
-    Video,
-    VideoAudio,
-    Audio,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SubtitleDeliveryMethod {
-    Encode,
-    Embed,
-    External,
-    Hls,
-    Drop,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProfileConditionType {
-    Equals,
-    NotEquals,
-    LessThanEqual,
-    GreaterThanEqual,
-    EqualsAny,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProfileConditionValue {
-    AudioChannels,
-    AudioBitrate,
-    AudioProfile,
-    Width,
-    Height,
-    Has64BitOffsets,
-    PacketLength,
-    VideoBitDepth,
-    VideoBitrate,
-    VideoFramerate,
-    VideoLevel,
-    VideoProfile,
-    VideoTimestamp,
-    IsAnamorphic,
-    RefFrames,
-    NumAudioStreams,
-    NumVideoStreams,
-    IsSecondaryAudio,
-    VideoCodecTag,
-    IsAvc,
-    IsInterlaced,
-    AudioSampleRate,
-    AudioBitDepth,
-    VideoRangeType,
-    NumStreams,
-    VideoRotation,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ProfileCondition {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub condition: Option<ProfileConditionType>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub property: Option<ProfileConditionValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_required: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct DirectPlayProfile {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_codec: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub video_codec: Option<String>,
-    #[serde(rename = "Type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<DlnaProfileType>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct TranscodingProfile {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
-    #[serde(rename = "Type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<DlnaProfileType>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub video_codec: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_codec: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<MediaStreamProtocol>,
-    pub estimate_content_length: bool,
-    pub enable_mpegts_m2_ts_mode: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transcode_seek_info: Option<TranscodeSeekInfo>,
-    pub copy_timestamps: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<EncodingContext>,
-    pub enable_subtitles_in_manifest: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_audio_channels: Option<String>,
-    pub min_segments: i32,
-    pub segment_length: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub break_on_non_key_frames: Option<bool>,
-    #[serde(default)]
-    pub conditions: Vec<ProfileCondition>,
-    pub enable_audio_vbr_encoding: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ContainerProfile {
-    #[serde(rename = "Type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<DlnaProfileType>,
-    #[serde(default)]
-    pub conditions: Vec<ProfileCondition>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sub_container: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct CodecProfile {
-    #[serde(rename = "Type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<CodecType>,
-    #[serde(default)]
-    pub conditions: Vec<ProfileCondition>,
-    #[serde(default)]
-    pub apply_conditions: Vec<ProfileCondition>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codec: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sub_container: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct SubtitleProfile {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub method: Option<SubtitleDeliveryMethod>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub didl_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct RawDeviceProfile {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_streaming_bitrate: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_static_bitrate: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub music_streaming_transcoding_bitrate: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_static_music_bitrate: Option<i32>,
-    pub direct_play_profiles: Vec<DirectPlayProfile>,
-    pub transcoding_profiles: Vec<TranscodingProfile>,
-    pub container_profiles: Vec<ContainerProfile>,
-    pub codec_profiles: Vec<CodecProfile>,
-    pub subtitle_profiles: Vec<SubtitleProfile>,
-}
 
 /// Jellyfin falls back to a server-side default cap (~8 Mbps) when `MaxStreamingBitrate` is
 /// omitted; "no cap" must be an explicit huge number instead (1 Gbps, matching jellyfin-web).
@@ -247,22 +41,20 @@ fn transcoding_profile(caps: &AndroidTvCaps) -> TranscodingProfile {
         .join(",");
     TranscodingProfile {
         container: Some("ts".to_string()),
-        kind: Some(DlnaProfileType::Video),
+        type_: Some(DlnaProfileType::Video),
         video_codec: Some(video_codec),
         audio_codec: Some(TRANSCODE_AUDIO_CODECS.to_string()),
         protocol: Some(MediaStreamProtocol::Hls),
-        estimate_content_length: false,
         enable_mpegts_m2_ts_mode: true,
         transcode_seek_info: Some(TranscodeSeekInfo::Auto),
-        copy_timestamps: false,
         context: Some(EncodingContext::Streaming),
         enable_subtitles_in_manifest: true,
         max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS.to_string()),
         min_segments: 1,
         segment_length: HLS_SEGMENT_LENGTH_SECS,
-        break_on_non_key_frames: Some(true),
-        conditions: Vec::new(),
+        break_on_non_key_frames: true,
         enable_audio_vbr_encoding: true,
+        ..Default::default()
     }
 }
 
@@ -270,9 +62,7 @@ fn subtitle_profile(format: &str, method: SubtitleDeliveryMethod) -> SubtitlePro
     SubtitleProfile {
         format: Some(format.to_string()),
         method: Some(method),
-        didl_mode: None,
-        language: None,
-        container: None,
+        ..Default::default()
     }
 }
 
@@ -423,40 +213,30 @@ fn android_audio_direct_play_profile() -> DirectPlayProfile {
     DirectPlayProfile {
         container: Some(ANDROID_DIRECT_PLAY_AUDIO_CONTAINERS.join(",")),
         audio_codec: Some(ANDROID_DIRECT_PLAY_AUDIO_CODECS.join(",")),
-        video_codec: None,
-        kind: Some(DlnaProfileType::Audio),
+        type_: Some(DlnaProfileType::Audio),
+        ..Default::default()
     }
 }
 
 fn audio_transcoding_profile() -> TranscodingProfile {
     TranscodingProfile {
         container: Some(AUDIO_TRANSCODE_CODEC.to_string()),
-        kind: Some(DlnaProfileType::Audio),
-        video_codec: None,
+        type_: Some(DlnaProfileType::Audio),
         audio_codec: Some(AUDIO_TRANSCODE_CODEC.to_string()),
         protocol: Some(MediaStreamProtocol::Http),
-        estimate_content_length: false,
-        enable_mpegts_m2_ts_mode: false,
         transcode_seek_info: Some(TranscodeSeekInfo::Auto),
-        copy_timestamps: false,
         context: Some(EncodingContext::Streaming),
-        enable_subtitles_in_manifest: false,
         max_audio_channels: Some("2".to_string()),
-        min_segments: 0,
-        segment_length: 0,
-        break_on_non_key_frames: None,
-        conditions: Vec::new(),
+        // The generated default is `true`.
         enable_audio_vbr_encoding: false,
+        ..Default::default()
     }
 }
 
 /// Builds Jellybeam TV's device profile for the given probed capabilities (named "Jellybeam TV" so
 /// the server can disambiguate it from this app's other clients). `tolerate_mislabeled_levels` defaults `true`.
-pub fn android_tv_profile(
-    caps: &AndroidTvCaps,
-    tolerate_mislabeled_levels: bool,
-) -> RawDeviceProfile {
-    RawDeviceProfile {
+pub fn android_tv_profile(caps: &AndroidTvCaps, tolerate_mislabeled_levels: bool) -> DeviceProfile {
+    DeviceProfile {
         name: Some("Jellybeam TV".to_string()),
         // Must be explicit, never omitted (see
         // [`UNCAPPED_STREAMING_BITRATE`]).
@@ -464,9 +244,7 @@ pub fn android_tv_profile(
             caps.max_streaming_bitrate
                 .unwrap_or(UNCAPPED_STREAMING_BITRATE),
         )),
-        max_static_bitrate: None,
         music_streaming_transcoding_bitrate: Some(AUDIO_TRANSCODE_BITRATE),
-        max_static_music_bitrate: None,
         // The server matches a profile by its `Type`, so the audio entries never touch video.
         direct_play_profiles: vec![
             android_direct_play_profile(caps),
@@ -474,9 +252,9 @@ pub fn android_tv_profile(
         ],
         // HLS/ts fallback, reached only when direct play/stream both fail.
         transcoding_profiles: vec![transcoding_profile(caps), audio_transcoding_profile()],
-        container_profiles: Vec::new(),
         codec_profiles: android_codec_profiles(caps, tolerate_mislabeled_levels),
         subtitle_profiles: android_subtitle_profiles(),
+        ..Default::default()
     }
 }
 
@@ -503,7 +281,20 @@ fn android_direct_play_profile(caps: &AndroidTvCaps) -> DirectPlayProfile {
         container: Some(ANDROID_DIRECT_PLAY_CONTAINERS.join(",")),
         audio_codec: Some(ANDROID_DIRECT_PLAY_AUDIO_CODECS.join(",")),
         video_codec: Some(video_codec),
-        kind: Some(DlnaProfileType::Video),
+        type_: Some(DlnaProfileType::Video),
+    }
+}
+
+fn required(
+    condition: ProfileConditionType,
+    property: ProfileConditionValue,
+    value: String,
+) -> ProfileCondition {
+    ProfileCondition {
+        condition: Some(condition),
+        property: Some(property),
+        value: Some(value),
+        is_required: Some(true),
     }
 }
 
@@ -513,111 +304,49 @@ fn android_video_codec_profiles(
     video: &VideoCodecCaps,
     tolerate_mislabeled_levels: bool,
 ) -> Vec<CodecProfile> {
-    let codec = Some(video.codec.as_str().to_string());
-    let video_condition = |condition, property, value: String| CodecProfile {
-        kind: Some(CodecType::Video),
-        codec: codec.clone(),
-        container: None,
-        sub_container: None,
-        apply_conditions: Vec::new(),
-        conditions: vec![ProfileCondition {
-            condition: Some(condition),
-            property: Some(property),
-            value: Some(value),
-            is_required: Some(true),
-        }],
+    use ProfileConditionType::{Equals, EqualsAny, LessThanEqual, NotEquals};
+    use ProfileConditionValue::{Height, VideoLevel, VideoProfile, VideoRangeType, Width};
+    let profile = |apply_conditions, conditions| CodecProfile {
+        type_: Some(CodecType::Video),
+        codec: Some(video.codec.as_str().to_string()),
+        apply_conditions,
+        conditions,
+        ..Default::default()
     };
 
     let mut profiles = Vec::new();
 
     if !video.profiles.is_empty() {
-        profiles.push(video_condition(
-            ProfileConditionType::EqualsAny,
-            ProfileConditionValue::VideoProfile,
-            video.profiles.join("|"),
-        ));
+        let listed = required(EqualsAny, VideoProfile, video.profiles.join("|"));
+        profiles.push(profile(vec![], vec![listed]));
     }
 
     if !tolerate_mislabeled_levels {
+        let ceiling = |level: i32| vec![required(LessThanEqual, VideoLevel, level.to_string())];
         if let Some(level) = video.max_level {
-            profiles.push(video_condition(
-                ProfileConditionType::LessThanEqual,
-                ProfileConditionValue::VideoLevel,
-                level.to_string(),
-            ));
+            profiles.push(profile(vec![], ceiling(level)));
         }
-
-        for ceiling in &video.profile_levels {
-            profiles.push(CodecProfile {
-                kind: Some(CodecType::Video),
-                codec: codec.clone(),
-                container: None,
-                sub_container: None,
-                apply_conditions: vec![ProfileCondition {
-                    condition: Some(ProfileConditionType::Equals),
-                    property: Some(ProfileConditionValue::VideoProfile),
-                    value: Some(ceiling.profile.clone()),
-                    is_required: Some(true),
-                }],
-                conditions: vec![ProfileCondition {
-                    condition: Some(ProfileConditionType::LessThanEqual),
-                    property: Some(ProfileConditionValue::VideoLevel),
-                    value: Some(ceiling.max_level.to_string()),
-                    is_required: Some(true),
-                }],
-            });
+        for level in &video.profile_levels {
+            let applies = required(Equals, VideoProfile, level.profile.clone());
+            profiles.push(profile(vec![applies], ceiling(level.max_level)));
         }
     }
 
-    let mut resolution_conditions = Vec::new();
-    if let Some(width) = video.max_width {
-        resolution_conditions.push(ProfileCondition {
-            condition: Some(ProfileConditionType::LessThanEqual),
-            property: Some(ProfileConditionValue::Width),
-            value: Some(width.to_string()),
-            is_required: Some(true),
-        });
-    }
-    if let Some(height) = video.max_height {
-        resolution_conditions.push(ProfileCondition {
-            condition: Some(ProfileConditionType::LessThanEqual),
-            property: Some(ProfileConditionValue::Height),
-            value: Some(height.to_string()),
-            is_required: Some(true),
-        });
-    }
-    if !resolution_conditions.is_empty() {
-        profiles.push(CodecProfile {
-            kind: Some(CodecType::Video),
-            codec: codec.clone(),
-            container: None,
-            sub_container: None,
-            apply_conditions: Vec::new(),
-            conditions: resolution_conditions,
-        });
+    let limits: Vec<_> = [(Width, video.max_width), (Height, video.max_height)]
+        .into_iter()
+        .filter_map(|(property, max)| Some(required(LessThanEqual, property, max?.to_string())))
+        .collect();
+    if !limits.is_empty() {
+        profiles.push(profile(vec![], limits));
     }
 
     if !video.unsupported_video_ranges.is_empty() {
         // A bare `NotEquals VideoRangeType` always fails server-side; gated behind ApplyConditions.
         let joined = video.unsupported_video_ranges.join("|");
-        profiles.push(CodecProfile {
-            kind: Some(CodecType::Video),
-            codec: codec.clone(),
-            container: None,
-            sub_container: None,
-            apply_conditions: vec![ProfileCondition {
-                condition: Some(ProfileConditionType::EqualsAny),
-                property: Some(ProfileConditionValue::VideoRangeType),
-                value: Some(joined.clone()),
-                is_required: Some(true),
-            }],
-            conditions: vec![ProfileCondition {
-                condition: Some(ProfileConditionType::NotEquals),
-                property: Some(ProfileConditionValue::VideoRangeType),
-                value: Some(joined),
-                is_required: Some(true),
-            }],
-        });
+        profiles.push(profile(
+            vec![required(EqualsAny, VideoRangeType, joined.clone())],
+            vec![required(NotEquals, VideoRangeType, joined)],
+        ));
     }
 
     profiles
@@ -635,17 +364,13 @@ fn android_codec_profiles(
         .collect();
     if let Some(bitrate) = caps.max_streaming_bitrate {
         profiles.push(CodecProfile {
-            kind: Some(CodecType::Video),
-            codec: None,
-            container: None,
-            sub_container: None,
-            apply_conditions: Vec::new(),
-            conditions: vec![ProfileCondition {
-                condition: Some(ProfileConditionType::LessThanEqual),
-                property: Some(ProfileConditionValue::VideoBitrate),
-                value: Some(bitrate.to_string()),
-                is_required: Some(true),
-            }],
+            type_: Some(CodecType::Video),
+            conditions: vec![required(
+                ProfileConditionType::LessThanEqual,
+                ProfileConditionValue::VideoBitrate,
+                bitrate.to_string(),
+            )],
+            ..Default::default()
         });
     }
     profiles
@@ -655,7 +380,7 @@ fn android_codec_profiles(
 ///
 /// Only for a negotiation that may answer Direct Play: in a transcode the server would then hand
 /// out even an embedded ASS track as a sidecar instead of burning it in (§3.1).
-pub fn allow_ass_sidecars(profile: &mut RawDeviceProfile) {
+pub fn allow_ass_sidecars(profile: &mut DeviceProfile) {
     for format in ANDROID_ASS_SUBTITLE_FORMATS {
         profile
             .subtitle_profiles
@@ -733,7 +458,7 @@ impl Verdict {
 /// `IsRequired` unknown: the cell never claims "won't play" without evidence. The container is
 /// not judged (a remux direct-streams); the audio judged is the server's default track (its
 /// `DefaultAudioStreamIndex`, else `IsDefault`, else the first).
-pub fn profile_miss(profile: &RawDeviceProfile, source: &MediaSourceInfo) -> Verdict {
+pub fn profile_miss(profile: &DeviceProfile, source: &MediaSourceInfo) -> Verdict {
     let of_type = |kind| {
         source
             .media_streams
@@ -772,7 +497,7 @@ pub fn profile_miss(profile: &RawDeviceProfile, source: &MediaSourceInfo) -> Ver
     let direct = profile
         .direct_play_profiles
         .iter()
-        .find(|p| p.kind == Some(DlnaProfileType::Video));
+        .find(|p| p.type_ == Some(DlnaProfileType::Video));
     if let Some(direct) = direct {
         if !listed(direct.video_codec.as_deref(), wire) {
             return miss(MissKind::VideoCodec, video_codec);
@@ -784,7 +509,7 @@ pub fn profile_miss(profile: &RawDeviceProfile, source: &MediaSourceInfo) -> Ver
     profile
         .codec_profiles
         .iter()
-        .filter(|p| p.kind == Some(CodecType::Video) && listed(p.codec.as_deref(), wire))
+        .filter(|p| p.type_ == Some(CodecType::Video) && listed(p.codec.as_deref(), wire))
         .filter(|p| {
             p.apply_conditions
                 .iter()
@@ -824,6 +549,7 @@ fn judge(cond: &ProfileCondition, s: &MediaStream) -> Option<Result<(), ProfileM
         ProfileConditionType::NotEquals => !listed(),
         ProfileConditionType::LessThanEqual => numbers().map(|(h, w)| h <= w)?,
         ProfileConditionType::GreaterThanEqual => numbers().map(|(h, w)| h >= w)?,
+        ProfileConditionType::Unrecognized => return None,
     };
     Some(if holds {
         Ok(())
@@ -908,7 +634,7 @@ mod tests {
 
     /// Whether a song of `container`/`codec` direct plays, matched the way the server matches a
     /// `Type: Audio` DirectPlayProfile: any of the source's comma-listed containers, the codec.
-    fn audio_direct_plays(profile: &RawDeviceProfile, container: &str, codec: &str) -> bool {
+    fn audio_direct_plays(profile: &DeviceProfile, container: &str, codec: &str) -> bool {
         let listed = |list: &Option<String>, value: &str| {
             list.as_deref()
                 .is_some_and(|list| list.split(',').any(|entry| entry == value))
@@ -916,7 +642,7 @@ mod tests {
         profile
             .direct_play_profiles
             .iter()
-            .filter(|p| p.kind == Some(DlnaProfileType::Audio))
+            .filter(|p| p.type_ == Some(DlnaProfileType::Audio))
             .any(|p| {
                 container.split(',').any(|c| listed(&p.container, c))
                     && listed(&p.audio_codec, codec)
@@ -950,7 +676,7 @@ mod tests {
         let audio_targets: Vec<_> = profile
             .transcoding_profiles
             .iter()
-            .filter(|p| p.kind == Some(DlnaProfileType::Audio))
+            .filter(|p| p.type_ == Some(DlnaProfileType::Audio))
             .collect();
         assert_eq!(audio_targets.len(), 1);
         assert_eq!(audio_targets[0].container.as_deref(), Some("mp3"));
@@ -971,7 +697,7 @@ mod tests {
         assert_eq!(v["TranscodingProfiles"][1]["Type"], "Audio");
     }
 
-    fn ass_methods(profile: &RawDeviceProfile) -> Vec<Vec<String>> {
+    fn ass_methods(profile: &DeviceProfile) -> Vec<Vec<String>> {
         let v = serde_json::to_value(profile).expect("test assertion");
         let profiles = v["SubtitleProfiles"].as_array().expect("test assertion");
         ANDROID_ASS_SUBTITLE_FORMATS
@@ -1027,7 +753,7 @@ mod tests {
         }
     }
 
-    fn methods_of(profile: &RawDeviceProfile, format: &str) -> Vec<String> {
+    fn methods_of(profile: &DeviceProfile, format: &str) -> Vec<String> {
         let v = serde_json::to_value(profile).expect("profile always serializes");
         v["SubtitleProfiles"]
             .as_array()
@@ -1410,15 +1136,7 @@ mod tests {
     #[test]
     fn android_bitrate_cap_only_when_constrained() {
         let unconstrained = android_json(&AndroidTvCaps::default(), true);
-        assert!(!unconstrained["CodecProfiles"]
-            .as_array()
-            .expect("test assertion")
-            .iter()
-            .any(|p| p["Conditions"]
-                .as_array()
-                .expect("test assertion")
-                .iter()
-                .any(|c| c["Property"] == "VideoBitrate")));
+        assert!(unconstrained.get("CodecProfiles").is_none());
 
         let constrained = android_json(
             &AndroidTvCaps {
@@ -1460,10 +1178,7 @@ mod tests {
             );
         }
         // No video caps at all means no per-codec CodecProfiles either.
-        assert!(v["CodecProfiles"]
-            .as_array()
-            .expect("test assertion")
-            .is_empty());
+        assert!(v.get("CodecProfiles").is_none());
     }
 
     #[test]

@@ -130,8 +130,6 @@ CREATE INDEX IF NOT EXISTS idx_items_grid_runtime ON items(parent_id, NULLIF(run
 -- Music (schema v18): partial, so a library without music pays nothing on its writes.
 CREATE INDEX IF NOT EXISTS idx_items_album_tracks ON items(album_id, parent_index_number, index_number)
     WHERE album_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_items_songs_name ON items(library_id, sort_name COLLATE NOCASE, id)
-    WHERE item_type = 'Audio';
 -- `music::has_normalization_gain`: empty without served gains, so a video-only mirror's probe seeks.
 CREATE INDEX IF NOT EXISTS idx_items_gain ON items(normalization_gain)
     WHERE normalization_gain IS NOT NULL;
@@ -335,8 +333,9 @@ pub(crate) fn read_meta(conn: &Connection, key: &str) -> Option<String> {
 pub(crate) enum IndexGroup {
     /// docs/16 §2.7: the favorites scope and its "last played" ordering.
     Favorites,
-    /// docs/07 §1: Continue Watching's rows only, in its order. SQLite picks it for `resume()`
-    /// on its own once built; until then that query walks `idx_items_resume_by_last_played`.
+    /// docs/07 §1: Continue Watching's rows only, in its order, plus two covering watch-state
+    /// reads: the sweep's leaves (`user_state::read_local_leaves`) and a series' started episodes
+    /// (`query::unstarted_sql`). SQLite picks each on its own once built; until then their queries run slower, never empty.
     Resume,
     /// `latest_grouped_series` with hide-watched on: the grouped-episode index widened by the
     /// columns `watched_sql!` reads, so the grouping stays COVERING. Until built, the query
@@ -346,17 +345,21 @@ pub(crate) enum IndexGroup {
     /// draws a skeleton and asks for it (`sync::index_group_builder`); a viewer who never opens
     /// QuickView never pays for it on sync writes.
     QuickView,
+    /// docs/29 §9 A: the Songs tab's title order and Recently played. Until built, those queries
+    /// sort every song of the library per page; never answers empty.
+    Music,
 }
 
 /// The [`IndexGroup::LatestWatched`] index's name, for `INDEXED BY`.
 pub(crate) const LATEST_WATCHED_INDEX: &str = "idx_items_latest_series_watched";
 
 impl IndexGroup {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Favorites,
         Self::Resume,
         Self::LatestWatched,
         Self::QuickView,
+        Self::Music,
     ];
 
     /// `(name, CREATE INDEX IF NOT EXISTS ...)` for every index in the group.
@@ -381,14 +384,30 @@ impl IndexGroup {
                      ON items(parent_id, last_played_date) WHERE last_played_date IS NOT NULL",
                 ),
             ],
-            Self::Resume => &[(
-                "idx_items_in_progress",
-                concat!(
-                    "CREATE INDEX IF NOT EXISTS idx_items_in_progress \
-                     ON items(last_played_date DESC, updated_at DESC, id ASC) WHERE ",
-                    crate::watch_grace::in_progress_sql!()
+            Self::Resume => &[
+                (
+                    "idx_items_in_progress",
+                    concat!(
+                        "CREATE INDEX IF NOT EXISTS idx_items_in_progress \
+                         ON items(last_played_date DESC, updated_at DESC, id ASC) WHERE ",
+                        crate::watch_grace::in_progress_sql!()
+                    ),
                 ),
-            )],
+                // The WHERE repeats `user_state::LEAF_TYPES`, which SQLite must match verbatim.
+                (
+                    "idx_items_leaves",
+                    "CREATE INDEX IF NOT EXISTS idx_items_leaves \
+                     ON items(item_type, id, played, playback_position_ticks, runtime_ticks) \
+                     WHERE item_type IN ('Movie','Episode','Video','MusicVideo')",
+                ),
+                // Has any episode of a series been started: `query::unstarted_sql`, asked per series.
+                (
+                    "idx_items_series_started",
+                    "CREATE INDEX IF NOT EXISTS idx_items_series_started \
+                     ON items(series_id, played, playback_position_ticks, runtime_ticks) \
+                     WHERE item_type = 'Episode' AND series_id IS NOT NULL",
+                ),
+            ],
             // A new name, not a widened `idx_items_latest_series`: CREATE INDEX IF NOT EXISTS
             // would no-op on an existing mirror.
             Self::LatestWatched => &[(
@@ -418,6 +437,21 @@ impl IndexGroup {
                      WHERE played = 0 AND (is_virtual = 0 AND item_type IN ('Episode', 'Movie'))",
                 ),
             ],
+            Self::Music => &[
+                // Replaces the `sort_name` index, which no query orders by.
+                (
+                    "idx_items_songs_title",
+                    "DROP INDEX IF EXISTS idx_items_songs_name; \
+                     CREATE INDEX IF NOT EXISTS idx_items_songs_title \
+                     ON items(library_id, name COLLATE NOCASE, id) WHERE item_type = 'Audio'",
+                ),
+                (
+                    "idx_items_songs_played",
+                    "CREATE INDEX IF NOT EXISTS idx_items_songs_played \
+                     ON items(library_id, last_played_date DESC, id DESC) \
+                     WHERE item_type = 'Audio' AND played = 1",
+                ),
+            ],
         }
     }
 
@@ -425,7 +459,7 @@ impl IndexGroup {
     /// waits for that layout's first use, so an unused layout never taxes sync writes.
     pub(crate) const fn app_wide(self) -> bool {
         match self {
-            Self::Favorites | Self::Resume | Self::LatestWatched => true,
+            Self::Favorites | Self::Resume | Self::LatestWatched | Self::Music => true,
             Self::QuickView => false,
         }
     }
@@ -494,6 +528,7 @@ mod tests {
             IndexGroup::Favorites.bit()
                 | IndexGroup::Resume.bit()
                 | IndexGroup::LatestWatched.bit()
+                | IndexGroup::Music.bit()
         );
 
         conn.execute(
@@ -504,7 +539,8 @@ mod tests {
         conn.execute_batch(
             "DROP INDEX idx_items_favorite; DROP INDEX idx_items_series_played; \
              DROP INDEX idx_items_parent_played; DROP INDEX idx_items_in_progress; \
-             DROP INDEX idx_items_latest_series_watched;",
+             DROP INDEX idx_items_leaves; DROP INDEX idx_items_series_started; DROP INDEX idx_items_latest_series_watched; \
+             DROP INDEX idx_items_songs_title; DROP INDEX idx_items_songs_played;",
         )
         .expect("drop");
         drop(conn);
@@ -560,6 +596,26 @@ mod tests {
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
             .expect("index names");
         assert_eq!(names, ["idx_items_unwatched_band"]);
+    }
+
+    /// A mirror that built the older `sort_name` index sheds it with the build.
+    #[test]
+    fn the_music_build_replaces_the_old_song_index() {
+        let (_dir, conn) = open_test_db();
+        conn.execute_batch(
+            "DROP INDEX idx_items_songs_title; \
+             CREATE INDEX idx_items_songs_name ON items(library_id, sort_name COLLATE NOCASE, id) \
+             WHERE item_type = 'Audio';",
+        )
+        .expect("the older mirror's index");
+        assert!(!IndexGroup::Music.is_built(&conn));
+        IndexGroup::Music.build(&conn).expect("rebuild");
+        assert!(IndexGroup::Music.is_built(&conn));
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'idx_items_songs%' ORDER BY 1")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .expect("index names");
+        assert_eq!(names, ["idx_items_songs_played", "idx_items_songs_title"]);
     }
 
     #[test]

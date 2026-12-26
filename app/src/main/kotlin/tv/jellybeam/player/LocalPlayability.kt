@@ -38,6 +38,12 @@ internal object LocalPlayability {
         unsupportedType(tracks, C.TRACK_TYPE_VIDEO, FailedTrackFfi.VIDEO, "video")
             ?: unsupportedType(tracks, C.TRACK_TYPE_AUDIO, FailedTrackFfi.AUDIO, "audio")
 
+    /** docs/18 §3.1: whether the track [id] names in [tracks] is one this device has no decoder for. */
+    fun undecodable(tracks: Tracks, id: Long): Boolean {
+        val at = TrackMapping.resolve(tracks, id) ?: return false
+        return tracks.groups[at.groupIndex].getTrackSupport(at.trackIndex) in UNSUPPORTED_TRACK_SUPPORT
+    }
+
     /** docs/18 §2: a renderer error names its failing format's type; anything else is unattributed. */
     fun failedTrack(error: PlaybackException): FailedTrackFfi {
         val mime = (error as? ExoPlaybackException)

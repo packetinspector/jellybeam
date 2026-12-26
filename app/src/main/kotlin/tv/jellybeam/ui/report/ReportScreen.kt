@@ -7,11 +7,7 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,7 +43,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -65,6 +62,7 @@ import tv.jellybeam.data.runCatchingCancellable
 import tv.jellybeam.diag.ReportServer
 import tv.jellybeam.diag.ReportSnapshot
 import tv.jellybeam.diag.SummaryInputs
+import tv.jellybeam.ui.discover.ActionPill
 import tv.jellybeam.ui.focus.LocalFocusGate
 import tv.jellybeam.ui.focus.requestFocusUntilSuccess
 import tv.jellybeam.ui.music.BlocksAmbient
@@ -100,6 +98,27 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 }
 
 /**
+ * docs/21 §4: serves one report per stay in the foreground, closed on the way out, also when that lands mid-start.
+ * Returning builds the next one.
+ */
+internal suspend fun LifecycleOwner.serveWhileStarted(
+    reset: () -> Unit,
+    started: (ReportServer.Info) -> Unit,
+    expired: () -> Unit,
+    build: suspend () -> ReportServer,
+) = repeatOnLifecycle(Lifecycle.State.STARTED) {
+    reset()
+    val server = build()
+    try {
+        started(withContext(Dispatchers.IO) { server.start() })
+        delay(REPORT_EXPIRY_MS)
+    } finally {
+        server.close()
+    }
+    expired()
+}
+
+/**
  * docs/21-user-reporting.md §1.2/§4/§5: the LAN report page's TV side. Builds one frozen
  * [ReportSnapshot] on first composition, serves it from a [ReportServer] for as long as this
  * screen is visible, and shows a QR code plus the same URL as text -- the phone does everything
@@ -120,7 +139,6 @@ fun ReportScreen(
     var logDownloaded by remember { mutableStateOf(false) }
     var showLoggingOffDialog by remember { mutableStateOf(false) }
     val accent = LocalAccent.current
-    val serverHolder = remember { arrayOfNulls<ReportServer>(1) }
 
     // docs/21 §1.2 step 3: the report screen holds the display awake for as long as it's visible.
     DisposableEffect(Unit) {
@@ -129,70 +147,53 @@ fun ReportScreen(
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
-    // Stops the server the moment this screen leaves the foreground for any reason (docs/21 §4's
-    // lifetime rule) -- Home/launcher/Assistant/playback-start all route through onStop. `close()`
-    // is idempotent, so this racing the expiry timer's own close below is harmless.
+    // docs/21 §4: every return to the foreground serves a new snapshot under a new token.
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) serverHolder[0]?.close()
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    // Closes on dispose (Back/pop) independent of the ON_STOP path above -- both call the same
-    // idempotent close().
-    DisposableEffect(Unit) {
-        onDispose { serverHolder[0]?.close() }
-    }
-
-    LaunchedEffect(Unit) {
-        val snapshot = withContext(Dispatchers.IO) {
-            val packageManager = context.packageManager
-            val packageInfo = packageManager.getPackageInfo(context.packageName, 0)
-            val settings = runCatchingCancellable { gateway.getSettings() }.getOrNull()
-            val inputs = SummaryInputs(
-                appVersion = packageInfo.versionName ?: "unknown",
-                buildNumber = PackageInfoCompat.getLongVersionCode(packageInfo),
-                androidRelease = android.os.Build.VERSION.RELEASE ?: "unknown",
-                sdkInt = android.os.Build.VERSION.SDK_INT,
-                manufacturer = android.os.Build.MANUFACTURER,
-                model = android.os.Build.MODEL,
-                serverVersion = runCatchingCancellable { gateway.serverVersion() }.getOrNull(),
-                serverCount = runCatchingCancellable { gateway.listAccounts().size }.getOrDefault(1).coerceAtLeast(1),
-                playbackMode = playbackModeName(settings?.playbackQuality),
-            )
-            ReportSnapshot(inputs, AppGraph.diag, AppGraph.crash)
-        }
-
-        val listener = object : ReportServer.Listener {
-            // Called from the server's own background thread (docs/21 §4) -- state writes must
-            // reach Compose's main-thread snapshot observer, hence the explicit post.
-            override fun onPageServed() {
-                mainThreadHandler.post { if (status == ReportStatus.WAITING) status = ReportStatus.OPENED }
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.serveWhileStarted(
+            reset = {
+                status = ReportStatus.WAITING
+                reportUrl = null
+                noNetwork = false
+            },
+            started = { info -> if (info.url == null) noNetwork = true else reportUrl = info.url },
+            expired = { status = ReportStatus.EXPIRED },
+        ) {
+            val snapshot = withContext(Dispatchers.IO) {
+                val packageManager = context.packageManager
+                val packageInfo = packageManager.getPackageInfo(context.packageName, 0)
+                val settings = runCatchingCancellable { gateway.getSettings() }.getOrNull()
+                val inputs = SummaryInputs(
+                    appVersion = packageInfo.versionName ?: "unknown",
+                    buildNumber = PackageInfoCompat.getLongVersionCode(packageInfo),
+                    androidRelease = android.os.Build.VERSION.RELEASE ?: "unknown",
+                    sdkInt = android.os.Build.VERSION.SDK_INT,
+                    manufacturer = android.os.Build.MANUFACTURER,
+                    model = android.os.Build.MODEL,
+                    serverVersion = runCatchingCancellable { gateway.serverVersion() }.getOrNull(),
+                    serverCount = runCatchingCancellable { gateway.listAccounts().size }.getOrDefault(1).coerceAtLeast(1),
+                    playbackMode = playbackModeName(settings?.playbackQuality),
+                )
+                ReportSnapshot(inputs, AppGraph.diag, AppGraph.crash)
             }
 
-            override fun onLogServed() {
-                mainThreadHandler.post {
-                    status = ReportStatus.DOWNLOADED
-                    logDownloaded = true
+            val listener = object : ReportServer.Listener {
+                // Called from the server's own background thread (docs/21 §4) -- state writes must
+                // reach Compose's main-thread snapshot observer, hence the explicit post.
+                override fun onPageServed() {
+                    mainThreadHandler.post { if (status == ReportStatus.WAITING) status = ReportStatus.OPENED }
+                }
+
+                override fun onLogServed() {
+                    mainThreadHandler.post {
+                        status = ReportStatus.DOWNLOADED
+                        logDownloaded = true
+                    }
                 }
             }
-        }
 
-        val server = ReportServer(snapshot, listener = listener)
-        serverHolder[0] = server
-        val info = withContext(Dispatchers.IO) { server.start() }
-        if (info.url == null) {
-            noNetwork = true
-        } else {
-            reportUrl = info.url
+            ReportServer(snapshot, listener = listener)
         }
-
-        delay(REPORT_EXPIRY_MS)
-        server.close()
-        status = ReportStatus.EXPIRED
     }
 
     // docs/21 §1.2 step 7: only when a download actually happened this visit, and only if logging
@@ -342,46 +343,15 @@ private fun LoggingOffDialog(isTop: Boolean, onTurnOff: () -> Unit, onKeepLoggin
                 style = TextStyle(fontFamily = JellybeamTheme.Archivo, fontWeight = FontWeight.Bold, color = JellybeamTheme.Panna, fontSize = 20.sp),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                LoggingOffDialogButton(
+                ActionPill(
                     label = stringResource(R.string.report_turn_off_logging_keep),
                     onClick = onKeepLogging,
+                    maxLines = Int.MAX_VALUE,
                     modifier = Modifier.focusRequester(keepLoggingRequester),
                 )
-                LoggingOffDialogButton(label = stringResource(R.string.report_turn_off_logging_confirm), onClick = onTurnOff, primary = true)
+                ActionPill(stringResource(R.string.report_turn_off_logging_confirm), onTurnOff, primary = true, maxLines = Int.MAX_VALUE)
             }
         }
-    }
-}
-
-/** [LoggingOffDialog]'s pill button -- same fill-on-focus recipe as
- * [tv.jellybeam.ui.discover.DiscoverDetailScreen]'s private `ActionPill`. */
-@Composable
-private fun LoggingOffDialogButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, primary: Boolean = false) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isFocused by interactionSource.collectIsFocusedAsState()
-    val accent = LocalAccent.current
-    Box(
-        modifier = modifier
-            .background(if (isFocused) accent.accent else Color.Transparent, RoundedCornerShape(50))
-            .let {
-                if (!isFocused) {
-                    it.border(1.dp, if (primary) accent.accentInk else JellybeamTheme.Hairline, RoundedCornerShape(50))
-                } else {
-                    it
-                }
-            }
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 10.dp),
-    ) {
-        BasicText(
-            text = label,
-            style = TextStyle(
-                fontFamily = JellybeamTheme.Archivo,
-                fontWeight = FontWeight.SemiBold,
-                color = if (isFocused) accent.onAccent else JellybeamTheme.Panna,
-                fontSize = 14.sp,
-            ),
-        )
     }
 }
 

@@ -922,6 +922,45 @@ fn a_lazy_rebuild_that_lands_after_a_disconnect_is_not_cached() {
     assert!(cached_seerr(&core).is_some());
 }
 
+/// Two shelves opening at once on a cold start fill one handle, so neither is fetched again.
+#[test]
+fn two_cold_calls_share_one_handle() {
+    let (dir, core) = core_in_tempdir();
+    seed_session(dir.path(), "http://jellyfin.test", "user-a");
+    core.restore_session().expect("account A restores");
+    let (base, log) = core.runtime().block_on(routed_seerr_server(|req| {
+        match (req.method.as_str(), req.route()) {
+            // Slow, so both rebuilds are under way before either lands.
+            ("POST", "/api/v1/auth/local") => MockReply::json(200, ME)
+                .cookie("c")
+                .delayed(Duration::from_millis(300)),
+            (_, "/api/v1/auth/me") => MockReply::json(200, ME),
+            ("GET", "/api/v1/discover/watchlist") => MockReply::json(
+                200,
+                r#"{"page":1,"totalPages":1,"totalResults":0,"results":[]}"#,
+            ),
+            ("GET", r) if r.starts_with("/api/v1/discover/") => MockReply::json(200, ONE_CARD_PAGE),
+            _ => MockReply::json(404, "{}"),
+        }
+    }));
+    let mut config = load_config(dir.path());
+    config.upsert(SeerrConfigEntry {
+        seerr_url: base,
+        method: SeerrAuthMethod::Local,
+        ..sample_entry("http://jellyfin.test", "user-a")
+    });
+    save_config(dir.path(), &config).expect("save");
+    std::thread::scope(|s| {
+        s.spawn(|| core.seerr_home().expect("home"));
+        s.spawn(|| core.seerr_watchlist().expect("watchlist"));
+    });
+    let logins = mock_count(&log, "POST", "/api/v1/auth/local");
+    assert_eq!(logins, 2, "both rebuilt");
+    let installed = cached_seerr(&core).expect("cached");
+    assert!(installed.cached_home().is_some());
+    assert!(installed.cached_watchlist(Instant::now()).is_some());
+}
+
 #[test]
 fn a_lazy_rebuild_that_lands_after_an_account_switch_is_not_cached() {
     let (dir, core) = core_in_tempdir();

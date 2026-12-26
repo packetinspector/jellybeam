@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.watchtogether
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -372,6 +371,11 @@ internal class WatchTogetherViewModel(
     /** Whether the screen is top; only [setActive] writes it, and async answers carry it into [reduce]. */
     private var shown = false
 
+    /** docs/28 §3.4: Home, or anything else that drops the lobby, leaves a group still waiting in it. */
+    override fun onCleared() {
+        (_state.value as? TogetherState.Member)?.exec?.send(GroupEvent.LobbyClosed)
+    }
+
     /** ruling K1: nothing runs before the first activation; the room list polls only between these. */
     fun setActive(active: Boolean) {
         shown = active
@@ -392,6 +396,7 @@ internal class WatchTogetherViewModel(
             }
             TogetherEffect.CancelEntry -> entryJob?.cancel()
             is TogetherEffect.Watch -> viewModelScope.launch {
+                effect.exec.send(GroupEvent.LobbyOpened)
                 // Every state before Gone reaches the lobby's memory; Gone ends the membership.
                 val gone = effect.exec.state.first { exec ->
                     if (exec.stage != Stage.Gone) send(observed(effect.exec, exec, nowMs()))
@@ -454,28 +459,25 @@ internal class WatchTogetherViewModel(
 
     companion object {
         /** The app's seams: the process slot, the account epoch, the executor's entries and the PiP player. */
-        fun factory(held: HeldItem?): ViewModelProvider.Factory {
+        fun forApp(held: HeldItem?): WatchTogetherViewModel {
             val build = SyncPlayExecutor.forApp()
-            return object : ViewModelProvider.Factory {
-                @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T = WatchTogetherViewModel(
-                    held = held,
-                    running = { SyncPlayExecutor.current.value },
-                    epoch = { AppGraph.gateway.accountEpochs.value.epoch },
-                    enter = { entry, epoch ->
-                        when (entry) {
-                            is Entry.Create -> SyncPlayExecutor.create(epoch, AppGraph.gateway, build)
-                            is Entry.Join -> SyncPlayExecutor.join(epoch, entry.target, build)
-                        }
-                    },
-                    listRooms = { AppGraph.gateway.syncPlayListRooms(it) },
-                    inPip = { playbackActivityTracker.inPip },
-                    stopPip = playbackActivityTracker::stopForGroup,
-                    cardById = { AppGraph.gateway.cardById(it) },
-                    seriesEpisodes = { AppGraph.gateway.seriesEpisodes(it) },
-                    accountName = { activeUserName(AppGraph.gateway) },
-                ) as T
-            }
+            return WatchTogetherViewModel(
+                held = held,
+                running = { SyncPlayExecutor.current.value },
+                epoch = { AppGraph.gateway.accountEpochs.value.epoch },
+                enter = { entry, epoch ->
+                    when (entry) {
+                        is Entry.Create -> SyncPlayExecutor.create(epoch, AppGraph.gateway, build)
+                        is Entry.Join -> SyncPlayExecutor.join(epoch, entry.target, build)
+                    }
+                },
+                listRooms = { AppGraph.gateway.syncPlayListRooms(it) },
+                inPip = { playbackActivityTracker.inPip },
+                stopPip = playbackActivityTracker::stopForGroup,
+                cardById = { AppGraph.gateway.cardById(it) },
+                seriesEpisodes = { AppGraph.gateway.seriesEpisodes(it) },
+                accountName = { activeUserName(AppGraph.gateway) },
+            )
         }
     }
 }

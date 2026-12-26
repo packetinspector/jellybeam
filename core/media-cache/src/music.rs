@@ -1348,10 +1348,12 @@ mod tests {
         };
         let cases = [
             format!("SELECT id {ALBUM_TRACKS_FROM} ORDER BY parent_index_number"),
-            format!("SELECT id {SONGS_IN_VIEW} ORDER BY sort_name COLLATE NOCASE ASC NULLS LAST, id ASC"),
             format!("SELECT id FROM items WHERE {ARTIST_APPEARS_ON_WHERE}"),
             format!("SELECT id FROM items WHERE {ARTIST_SONGS_WHERE}"),
-            format!("{}SELECT artist_id FROM named", artists_cte(ArtistScope::All)),
+            format!(
+                "{}SELECT artist_id FROM named",
+                artists_cte(ArtistScope::All)
+            ),
             format!("SELECT {CARD_COLUMNS} FROM items WHERE id = ?1"),
             HAS_NORMALIZATION_GAIN.to_string(),
         ];
@@ -1380,6 +1382,28 @@ mod tests {
                     || l.starts_with("SCAN item_artists")),
                 "{sql}: {lines:?}"
             );
+        }
+        // A sort step would read every song of the library for each page.
+        for source in [
+            SongSource::All {
+                view_id: "v".into(),
+            },
+            SongSource::RecentlyPlayed {
+                view_id: "v".into(),
+            },
+        ] {
+            let q = song_query(&source);
+            for sql in [
+                format!("SELECT id {} ORDER BY {} LIMIT 100", q.scope, q.order),
+                format!("SELECT {} {} ORDER BY {}", q.key, q.scope, q.order),
+            ] {
+                let lines = plan(&sql);
+                assert!(
+                    lines.iter().any(|l| l.contains("INDEX idx_items_songs_"))
+                        && !lines.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{sql}: {lines:?}"
+                );
+            }
         }
     }
 }

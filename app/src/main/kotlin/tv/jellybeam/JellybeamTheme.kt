@@ -75,9 +75,6 @@ object JellybeamTheme {
     /** One step above [SurfaceRaised] -- floating panels and the no-art placeholder tile. */
     val SurfacePanel: Color get() = ground.panel
 
-    /** [Panna2] at 60% opacity -- a resume card's series-name line. */
-    val SeriesNameDim = Panna2.copy(alpha = 0.6f)
-
     /**
      * Season chip tank fill and border for a partly-present season, unselected (docs/11 §12); also QuickView's
      * unwatched tick and season column (docs/32 §1.4), 2.1:1 on PANEL where [Hairline] vanishes.

@@ -127,6 +127,16 @@ class SettingsViewModelTest {
         assertEquals(listOf(movies, shows), viewModel.state.value.views)
     }
 
+    /** docs/13: the retained screen offers a library added on the server after it was first opened. */
+    @Test
+    fun `a library list that changes later reaches the open screen`() = runTest {
+        val gateway = FakeCoreGateway(viewsList = listOf(movies))
+        val viewModel = SettingsViewModel(gateway, SettingsStore(gateway, backgroundScope), ioDispatcher = Dispatchers.Main)
+        assertEquals(listOf(movies), viewModel.state.value.views)
+        gateway.publishViews(listOf(movies, shows))
+        assertEquals(listOf(movies, shows), viewModel.state.value.views)
+    }
+
     // ---- Toggle rows write the whole record, one field changed -----------
 
     @Test
@@ -947,9 +957,7 @@ class SettingsViewModelTest {
     }
 }
 
-/** [toggleHiddenLibrary]/[startupScreenOptionIds]/[selectedChipIndex] as pure functions,
- * independent of the ViewModel wiring above.
- */
+/** [toggleHiddenLibrary] as a pure function, independent of the ViewModel wiring above. */
 class SettingsPresetFunctionsTest {
 
     @Test
@@ -960,36 +968,5 @@ class SettingsPresetFunctionsTest {
     @Test
     fun `toggleHiddenLibrary removes an id that was already hidden`() {
         assertEquals(listOf("v2"), toggleHiddenLibrary(listOf("v1", "v2"), "v1"))
-    }
-
-    @Test
-    fun `startupScreenOptionIds puts Home (null) first, then views in order`() {
-        val views = listOf(ViewSnapshot(id = "v1", name = "Movies", kind = ViewKind.LIBRARY), ViewSnapshot(id = "v2", name = "Shows", kind = ViewKind.LIBRARY))
-        assertEquals(listOf(null, "v1", "v2"), startupScreenOptionIds(views))
-    }
-
-    @Test
-    fun `startupScreenOptionIds is just Home with no views`() {
-        assertEquals(listOf<String?>(null), startupScreenOptionIds(emptyList()))
-        assertTrue(startupScreenOptionIds(emptyList()).size == 1)
-    }
-
-    // ---- selectedChipIndex: which chip (if any) reads as filled -----------
-
-    @Test
-    fun `selectedChipIndex finds the matching option`() {
-        assertEquals(2, selectedChipIndex(listOf(5, 10, 15, 30, 60), 15))
-    }
-
-    @Test
-    fun `selectedChipIndex returns -1 for a value not in the options, for example a stale id`() {
-        assertEquals(-1, selectedChipIndex(listOf("a", "b", "c"), "stale"))
-    }
-
-    @Test
-    fun `selectedChipIndex treats null as an ordinary option value`() {
-        val options: List<UInt?> = listOf(null, 7u, 14u)
-        assertEquals(0, selectedChipIndex(options, null))
-        assertEquals(1, selectedChipIndex(options, 7u))
     }
 }

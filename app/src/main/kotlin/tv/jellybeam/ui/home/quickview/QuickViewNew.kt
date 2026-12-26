@@ -49,7 +49,7 @@ internal fun NewZone(env: QvEnv) {
             val density = LocalDensity.current
             val cardWidth = with(density) {
                 posterWidthPx(
-                    availablePx = maxWidth.toPx(),
+                    availablePx = constraints.maxWidth.toFloat(),
                     groupGapPx = 48.px.toPx(),
                     cardGapPx = 20.px.toPx(),
                     movieCards = home.newMovies.cards.size + if (home.newMovies.more) 1 else 0,

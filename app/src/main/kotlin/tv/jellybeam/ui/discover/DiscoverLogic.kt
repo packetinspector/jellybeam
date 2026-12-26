@@ -2,7 +2,6 @@ package tv.jellybeam.ui.discover
 
 import tv.jellybeam.R
 import tv.jellybeam.i18n.UiStrings
-import uniffi.jellybeam_core.SeerrActiveRequest
 import uniffi.jellybeam_core.SeerrAvailability
 import uniffi.jellybeam_core.SeerrCard
 import uniffi.jellybeam_core.SeerrHomeRow
@@ -40,18 +39,9 @@ fun availabilityBadge(availability: SeerrAvailability): SeerrAvailabilityBadge =
 
 // -- Grid sort chips -----------------------------------------------------
 
-/** The Movies/TV grid's sort ladder (docs/14); Trending/Upcoming have no sort row. [POPULARITY]
- * is the default/first chip. */
+/** The Movies/TV grid's sort ladder (docs/14); Trending/Upcoming have no sort row. Declared
+ * in chip order; [POPULARITY] is the default. */
 enum class DiscoverSortOption { POPULARITY, RELEASE_DATE, RATING, TITLE_ASC, TITLE_DESC }
-
-/** Display order for the sort chip row -- Popularity first (the default), per docs/14. */
-val DISCOVER_SORT_OPTIONS: List<DiscoverSortOption> = listOf(
-    DiscoverSortOption.POPULARITY,
-    DiscoverSortOption.RELEASE_DATE,
-    DiscoverSortOption.RATING,
-    DiscoverSortOption.TITLE_ASC,
-    DiscoverSortOption.TITLE_DESC,
-)
 
 /** The `sortBy` query-param value Seerr expects (docs/14); movie vs. TV pick a different field
  * name for date and title sorts. */
@@ -161,35 +151,26 @@ internal fun discoverRows(watchlist: List<SeerrCard>, watchlistTitle: String, ho
 
 // -- Post-mutation detail merge ----------------------------------------------
 
-/** The request fields a submit/cancel returns for either kind of title; `seasons` is the current list for a movie. */
-private class RequestFields(
-    val card: SeerrCard,
-    val activeRequest: SeerrActiveRequest?,
-    val canRequest: Boolean,
-    val canRequest4k: Boolean,
-    val seasons: List<SeerrSeasonStatus>,
-    val onWatchlist: Boolean?,
-)
-
 /**
  * Takes a submit/cancel's returned request fields (card, active request, requestability, watchlist
  * flag and, for TV, seasons) into the detail on screen; the returned detail has no similar/recommendations/scores,
  * so everything else stays (docs/14 Request semantics).
  */
-internal fun DiscoverDetailUiState.withMutation(detail: SeerrRequestDetail): DiscoverDetailUiState {
-    val fields = when (detail) {
-        is SeerrRequestDetail.Movie -> detail.detail.let { RequestFields(it.card, it.activeRequest, it.canRequest, it.canRequest4k, seasons, it.onWatchlist) }
-        is SeerrRequestDetail.Tv -> detail.detail.let { RequestFields(it.card, it.activeRequest, it.canRequest, it.canRequest4k, it.seasons, it.onWatchlist) }
+internal fun DiscoverDetailUiState.withMutation(detail: SeerrRequestDetail): DiscoverDetailUiState = when (detail) {
+    is SeerrRequestDetail.Movie -> detail.detail.let {
+        copy(card = it.card, onWatchlist = it.onWatchlist, activeRequest = it.activeRequest, canRequest = it.canRequest, canRequest4k = it.canRequest4k)
     }
-    return copy(
-        card = fields.card,
-        onWatchlist = fields.onWatchlist,
-        activeRequest = fields.activeRequest,
-        canRequest = fields.canRequest,
-        canRequest4k = fields.canRequest4k,
-        seasons = fields.seasons,
-        seasonSelection = seasonSelectionFor(seasons, fields.seasons, seasonSelection),
-    )
+    is SeerrRequestDetail.Tv -> detail.detail.let {
+        copy(
+            card = it.card,
+            onWatchlist = it.onWatchlist,
+            activeRequest = it.activeRequest,
+            canRequest = it.canRequest,
+            canRequest4k = it.canRequest4k,
+            seasons = it.seasons,
+            seasonSelection = seasonSelectionFor(seasons, it.seasons, seasonSelection),
+        )
+    }
 }
 
 /** The picker state after the season list changes from [old] to [new]: picks survive an unchanged list, else start over. */

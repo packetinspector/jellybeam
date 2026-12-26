@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.music
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -166,6 +165,7 @@ internal class MusicLibraryViewModel(
     /** First page (or, on a refresh, as many rows as are shown), the count and the rail runs. */
     private suspend fun loadTab(tab: MusicTab, keepRows: Boolean) {
         val shown = if (keepRows) (_state.value.items?.size ?: 0).coerceAtLeast(PAGE) else PAGE
+        if (!keepRows) genreArtFor = emptySet() // fresh tiles hold no art yet
         val scope = _state.value.artistScope
         val result = runCatchingCancellable { fetch(tab, scope, 0, shown) }
         val page = result.getOrNull()
@@ -178,12 +178,20 @@ internal class MusicLibraryViewModel(
         _state.update {
             it.copy(load = MusicLoad.Ready, items = page.items, count = page.count, groups = page.groups, hasMore = page.hasMore)
         }
-        if (page.items is TabItems.Genres) fillGenreArt()
+        if (page.items is TabItems.Genres) fillGenreArt(page.items.tiles.mapTo(HashSet()) { it.name })
     }
 
-    /** docs/29 §7: genre art is live and optional, so it follows the shown tiles instead of holding them back. */
-    private suspend fun fillGenreArt() {
-        val art = runCatchingCancellable { readPages(0, Int.MAX_VALUE) { o, l -> gateway.musicGenresLive(view.id, o, l) }?.rows }.getOrNull()
+    /** The genres on screen whose art has been read; main-thread only. */
+    private var genreArtFor: Set<String> = emptySet()
+
+    /** docs/29 §7: genre art is live and optional, so it follows the shown tiles instead of holding them back;
+     * read once for the [names] shown, not on every refresh. */
+    private suspend fun fillGenreArt(names: Set<String>) {
+        // Only what is still shown counts: a genre that left took its art with it.
+        genreArtFor = genreArtFor intersect names
+        if (genreArtFor.containsAll(names)) return
+        val art = runCatchingCancellable { readPages(0, Int.MAX_VALUE, { it.name }) { o, l -> gateway.musicGenresLive(view.id, o, l) }?.rows }.getOrNull()
+            ?.also { genreArtFor = names }
             ?.filter { it.primaryTag != null }
             ?.associate { it.name to ArtSource.Own(it.id, it.primaryTag!!, ImageKind.PRIMARY) }
             ?: return
@@ -202,15 +210,18 @@ internal class MusicLibraryViewModel(
         }
     }
 
-    /** The A–Z rail's jump: pages load until row [offset] is held, or the list ends or a page fails. */
+    /** The A–Z rail's jump: pages load until row [offset] is held, or the list ends or a page fails.
+     * A refresh cancels a page rather than failing it, so the jump goes on once it has landed. */
     suspend fun loadThrough(offset: Int) {
         while (true) {
             pageJob?.join()
             val before = _state.value.items?.size ?: 0
             if (before > offset || !_state.value.hasMore) return
+            pageJob = null
             loadMore()
-            pageJob?.join()
-            if ((_state.value.items?.size ?: 0) == before) return
+            val page = pageJob ?: return
+            page.join()
+            if (page.isCancelled) loadJob?.join() else if ((_state.value.items?.size ?: 0) == before) return
         }
     }
 
@@ -262,22 +273,22 @@ internal class MusicLibraryViewModel(
         MusicTab.Albums -> {
             val filters = defaultFilters().copy(itemType = tab.itemType)
             val sort = GridSort(GridSortField.NAME, descending = false)
-            val cards = readPages(offset, want) { o, l -> gateway.libraryGrid(view.id, sort, filters, o, l) }?.rows
+            val cards = readPages(offset, want, Card::id) { o, l -> gateway.libraryGrid(view.id, sort, filters, o, l) }?.rows
             val count = known ?: gateway.libraryGridCounts(view.id, filters)?.filtered?.toLong()
             if (cards == null || count == null) null else Page(TabItems.Albums(cards), count, if (known != null) emptyList() else gateway.libraryGridGroups(view.id, sort, filters).orEmpty(), offset + cards.size < count)
         }
         MusicTab.Artists -> {
-            val rows = readPages(offset, want) { o, l -> gateway.musicArtists(view.id, scope, o, l) }?.rows
+            val rows = readPages(offset, want, { it.id }) { o, l -> gateway.musicArtists(view.id, scope, o, l) }?.rows
             val count = known ?: gateway.musicArtistCount(view.id, scope)?.toLong()
             if (rows == null || count == null) null else Page(TabItems.Artists(rows), count, if (known != null) emptyList() else gateway.musicArtistGroups(view.id, scope).orEmpty(), offset + rows.size < count)
         }
         MusicTab.Songs -> {
             val source = SongSource.All(view.id)
-            val cards = readPages(offset, want) { o, l -> gateway.musicSongs(source, o, l) }?.rows
+            val cards = readPages(offset, want, Card::id) { o, l -> gateway.musicSongs(source, o, l) }?.rows
             val count = known ?: gateway.musicSongCount(source)?.toLong()
             if (cards == null || count == null) null else Page(TabItems.Songs(cards), count, if (known != null) emptyList() else gateway.musicSongGroups(source).orEmpty(), offset + cards.size < count)
         }
-        MusicTab.Playlists -> readPages(offset, want) { o, l -> gateway.playlists(o, l) }?.let { read ->
+        MusicTab.Playlists -> readPages(offset, want, Card::id) { o, l -> gateway.playlists(o, l) }?.let { read ->
             // Live, with no total: a full last page means there may be more, and the count is known once the end is.
             Page(TabItems.Playlists(read.rows), (offset + read.rows.size).toLong().takeUnless { read.more }, emptyList(), read.more)
         }
@@ -290,16 +301,11 @@ internal class MusicLibraryViewModel(
     }
 
     private fun append(held: TabItems?, more: TabItems): TabItems = when {
-        held is TabItems.Albums && more is TabItems.Albums -> TabItems.Albums(held.cards + more.cards)
-        held is TabItems.Artists && more is TabItems.Artists -> TabItems.Artists(held.rows + more.rows)
-        held is TabItems.Songs && more is TabItems.Songs -> TabItems.Songs(held.cards + more.cards)
-        held is TabItems.Playlists && more is TabItems.Playlists -> TabItems.Playlists(held.cards + more.cards)
+        held is TabItems.Albums && more is TabItems.Albums -> TabItems.Albums(plusNew(held.cards, more.cards, Card::id))
+        held is TabItems.Artists && more is TabItems.Artists -> TabItems.Artists(plusNew(held.rows, more.rows) { it.id })
+        held is TabItems.Songs && more is TabItems.Songs -> TabItems.Songs(plusNew(held.cards, more.cards, Card::id))
+        held is TabItems.Playlists && more is TabItems.Playlists -> TabItems.Playlists(plusNew(held.cards, more.cards, Card::id))
         else -> more
-    }
-
-    class Factory(private val gateway: CoreGateway, private val view: ViewSnapshot, private val persistScope: CoroutineScope) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = MusicLibraryViewModel(gateway, view, persistScope) as T
     }
 
     internal companion object {

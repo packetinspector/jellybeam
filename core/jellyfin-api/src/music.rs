@@ -2,8 +2,10 @@
 //! Instant Mix, lyrics). Bodies the pinned 12.0.0 spec subset doesn't generate (`LyricDto`,
 //! `CreatePlaylistDto`, `PlaylistCreationResult`) are hand-modelled with only the fields used.
 
+use reqwest::Method;
+
 use crate::models::{BaseItemDto, ItemsResult};
-use crate::util::{describe_error_chain, percent_encode};
+use crate::util::percent_encode;
 use crate::{read_json_capped, ApiError, ItemQuery, JellyfinClient};
 
 /// §1.3 Instant Mix: what a mix is seeded from; each picks its own route.
@@ -75,27 +77,6 @@ struct PlaylistCreated {
 const PLAYLIST_EDIT_BATCH: usize = 100;
 
 impl JellyfinClient {
-    /// A body-less request answered with no content (playlist edits answer 204).
-    async fn send_no_content(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        query: &[(&str, String)],
-    ) -> Result<(), ApiError> {
-        let url = format!("{}{}", self.inner.base_url, path);
-        let resp = self
-            .inner
-            .http
-            .request(method, &url)
-            .header("Authorization", self.auth_header())
-            .query(query)
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        self.check(resp).await?;
-        Ok(())
-    }
-
     /// §1.3 Genres: `GET /MusicGenres?parentId=` for each genre's art only; counts come from the
     /// mirror, since `ItemCounts` makes the server count every genre and stalls the tab.
     pub async fn get_music_genres(
@@ -171,7 +152,6 @@ impl JellyfinClient {
         name: &str,
         item_ids: &[String],
     ) -> Result<String, ApiError> {
-        let url = format!("{}/Playlists", self.inner.base_url);
         let body = CreatePlaylistBody {
             name,
             ids: item_ids,
@@ -179,15 +159,8 @@ impl JellyfinClient {
             media_type: "Audio",
         };
         let resp = self
-            .inner
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        let resp = self.check(resp).await?;
+            .send(self.request(Method::POST, "/Playlists").json(&body))
+            .await?;
         let created: PlaylistCreated = read_json_capped(resp, "/Playlists").await?;
         Ok(created.id)
     }
@@ -203,8 +176,7 @@ impl JellyfinClient {
         for batch in item_ids.chunks(PLAYLIST_EDIT_BATCH) {
             let mut query: Vec<(&str, String)> = vec![("ids", batch.join(","))];
             self.push_user_id(&mut query);
-            self.send_no_content(reqwest::Method::POST, &path, &query)
-                .await?;
+            self.send_no_content(Method::POST, &path, &query).await?;
         }
         Ok(())
     }
@@ -222,8 +194,7 @@ impl JellyfinClient {
             percent_encode(playlist_id),
             percent_encode(entry_id)
         );
-        self.send_no_content(reqwest::Method::POST, &path, &[])
-            .await
+        self.send_no_content(Method::POST, &path, &[]).await
     }
 
     /// §1.3 `DELETE /Playlists/{id}/Items?entryIds=`, by `PlaylistItemId`, in batches of
@@ -236,8 +207,7 @@ impl JellyfinClient {
         let path = format!("/Playlists/{}/Items", percent_encode(playlist_id));
         for batch in entry_ids.chunks(PLAYLIST_EDIT_BATCH) {
             let query = [("entryIds", batch.join(","))];
-            self.send_no_content(reqwest::Method::DELETE, &path, &query)
-                .await?;
+            self.send_no_content(Method::DELETE, &path, &query).await?;
         }
         Ok(())
     }
@@ -260,25 +230,11 @@ impl JellyfinClient {
 
     /// §1.3 `GET /Audio/{id}/Lyrics`; `Ok(None)` on the 404 a track without lyrics answers.
     pub async fn get_lyrics(&self, item_id: &str) -> Result<Option<Vec<LyricLine>>, ApiError> {
-        let url = format!(
-            "{}/Audio/{}/Lyrics",
-            self.inner.base_url,
-            percent_encode(item_id)
-        );
-        let resp = self
-            .inner
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(describe_error_chain(&e)))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let resp = self.check(resp).await?;
-        let body: LyricsBody = read_json_capped(resp, "/Audio/{itemId}/Lyrics").await?;
-        Ok(Some(body.lyrics))
+        let path = format!("/Audio/{}/Lyrics", percent_encode(item_id));
+        let body: Option<LyricsBody> = self
+            .get_optional(&path, &[], "/Audio/{itemId}/Lyrics")
+            .await?;
+        Ok(body.map(|body| body.lyrics))
     }
 }
 

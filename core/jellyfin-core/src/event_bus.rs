@@ -5,10 +5,11 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jellyfin_api::{ApiError, JellyfinClient, ServerEvent};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 use crate::backoff::Backoff;
 use crate::BusEvent;
@@ -61,8 +62,13 @@ impl EventBus {
     ) {
         let (tx, rx) = broadcast::channel(BROADCAST_CAPACITY);
         let (connection_tx, connection_rx) = watch::channel(BusConnection::Disconnected);
-        let task = tokio::spawn(supervise(client, tx.clone(), connection_tx));
-        (rx, connection_rx, EventBusHandle { task: Some(task) })
+        let wake = Arc::new(Notify::new());
+        let task = tokio::spawn(supervise(client, tx.clone(), connection_tx, wake.clone()));
+        let handle = EventBusHandle {
+            task: Some(task),
+            wake,
+        };
+        (rx, connection_rx, handle)
     }
 }
 
@@ -70,9 +76,16 @@ impl EventBus {
 /// without it a supervisor task leaks and retries forever.
 pub struct EventBusHandle {
     task: Option<tokio::task::JoinHandle<()>>,
+    wake: Arc<Notify>,
 }
 
 impl EventBusHandle {
+    /// docs/01 decision 4: a return to the foreground ends a backoff wait now, also one a connect
+    /// already in flight is about to start; nothing while connected.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
     /// Stops the supervision loop and waits for it to fully exit. Aborting
     /// the task drops any in-flight connect future or live connection
     /// receiver, which `ws.rs`'s `tx.closed()` race turns into a prompt
@@ -104,6 +117,7 @@ async fn supervise<C: WsConnect>(
     connector: C,
     tx: broadcast::Sender<BusEvent>,
     connection: watch::Sender<BusConnection>,
+    wake: Arc<Notify>,
 ) {
     let mut backoff = Backoff::new(RECONNECT_BASE, RECONNECT_CAP);
     loop {
@@ -129,6 +143,7 @@ async fn supervise<C: WsConnect>(
                             proved_useful = true;
                             backoff.reset();
                         }
+                        () = wake.notified() => {}
                         event = rx.recv() => {
                             match event {
                                 Some(event) => {
@@ -156,7 +171,10 @@ async fn supervise<C: WsConnect>(
                 connection.send_replace(BusConnection::Disconnected);
             }
         }
-        tokio::time::sleep(backoff.next_delay()).await;
+        tokio::select! {
+            () = tokio::time::sleep(backoff.next_delay()) => {}
+            () = wake.notified() => backoff.reset(),
+        }
     }
 }
 
@@ -164,7 +182,7 @@ async fn supervise<C: WsConnect>(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     enum Outcome {
         Ok(Vec<ServerEvent>),
@@ -262,6 +280,7 @@ mod tests {
             HangingConnector(state.clone()),
             tx,
             connection_tx,
+            Arc::default(),
         ));
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
@@ -307,7 +326,7 @@ mod tests {
         };
         let (tx, _bus) = broadcast::channel(256);
         let (connection_tx, mut connection) = watch::channel(BusConnection::Disconnected);
-        let task = tokio::spawn(supervise(connector, tx, connection_tx));
+        let task = tokio::spawn(supervise(connector, tx, connection_tx, Arc::default()));
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
         let changed = connection.has_changed().expect("supervisor alive");
@@ -356,7 +375,7 @@ mod tests {
             };
             let (tx, mut rx) = broadcast::channel(256);
             let (connection_tx, mut connection) = watch::channel(BusConnection::Disconnected);
-            tokio::spawn(supervise(connector, tx, connection_tx));
+            tokio::spawn(supervise(connector, tx, connection_tx, Arc::default()));
 
             let mut events = Vec::new();
             for _ in 0..300 {
@@ -435,7 +454,7 @@ mod tests {
         };
         let (tx, mut rx) = broadcast::channel(256);
         let (connection_tx, mut connection) = watch::channel(BusConnection::Disconnected);
-        tokio::spawn(supervise(connector, tx, connection_tx));
+        tokio::spawn(supervise(connector, tx, connection_tx, Arc::default()));
 
         let events = drain(&mut rx, 12).await;
 
@@ -468,6 +487,7 @@ mod tests {
             FlappingConnector(state.clone()),
             tx,
             watch::channel(BusConnection::Disconnected).0,
+            Arc::default(),
         ));
 
         // Fine-grained stepping (not `drain`'s 65s jump) so the recorded
@@ -517,6 +537,7 @@ mod tests {
             FlappingConnector(state.clone()),
             tx,
             watch::channel(BusConnection::Disconnected).0,
+            Arc::default(),
         ));
 
         for _ in 0..400 {
@@ -553,7 +574,7 @@ mod tests {
         };
         let (tx, mut rx) = broadcast::channel(256);
         let (connection_tx, mut connection) = watch::channel(BusConnection::Disconnected);
-        tokio::spawn(supervise(connector, tx, connection_tx));
+        tokio::spawn(supervise(connector, tx, connection_tx, Arc::default()));
 
         let events = drain(&mut rx, 10).await;
         assert!(
@@ -582,8 +603,12 @@ mod tests {
             connector,
             tx,
             watch::channel(BusConnection::Disconnected).0,
+            Arc::default(),
         ));
-        let handle = EventBusHandle { task: Some(task) };
+        let handle = EventBusHandle {
+            task: Some(task),
+            wake: Arc::default(),
+        };
 
         tokio::task::yield_now().await;
         while rx.try_recv().is_ok() {}
@@ -611,8 +636,12 @@ mod tests {
             HangingConnector(state.clone()),
             tx,
             watch::channel(BusConnection::Disconnected).0,
+            Arc::default(),
         ));
-        let handle = EventBusHandle { task: Some(task) };
+        let handle = EventBusHandle {
+            task: Some(task),
+            wake: Arc::default(),
+        };
 
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
@@ -647,8 +676,12 @@ mod tests {
             connector,
             tx,
             watch::channel(BusConnection::Disconnected).0,
+            Arc::default(),
         ));
-        let handle = EventBusHandle { task: Some(task) };
+        let handle = EventBusHandle {
+            task: Some(task),
+            wake: Arc::default(),
+        };
 
         tokio::task::yield_now().await;
         while rx.try_recv().is_ok() {}
@@ -662,5 +695,27 @@ mod tests {
             Err(broadcast::error::RecvError::Closed) => {}
             other => panic!("expected the broadcast channel to close after drop, got {other:?}"),
         }
+    }
+
+    /// docs/01 decision 4: a wake ends the backoff at once and restarts it from the base delay.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_ends_the_backoff_wait() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = || count.load(std::sync::atomic::Ordering::SeqCst);
+        let connector = FakeConnector {
+            attempts: count.clone(),
+            outcomes: Mutex::new(VecDeque::new()),
+        };
+        let (tx, _rx) = broadcast::channel(256);
+        let (connection_tx, _connection) = watch::channel(BusConnection::Disconnected);
+        let wake = Arc::new(Notify::new());
+        tokio::spawn(supervise(connector, tx, connection_tx, wake.clone()));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let before = attempts();
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(attempts(), before + 1, "retried at once");
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(attempts() >= before + 3, "backoff restarted from its base");
     }
 }

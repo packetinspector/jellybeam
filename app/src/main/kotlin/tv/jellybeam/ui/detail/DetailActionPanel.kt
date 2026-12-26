@@ -170,7 +170,6 @@ internal fun DetailActionPanel(
     offsetX: () -> Dp,
     isTop: Boolean,
     onRunAction: (MenuAction) -> Unit,
-    onEnterCollections: () -> Unit,
     onSelectCollection: (CollectionInfo) -> Unit,
     onBackFromCollections: () -> Unit,
     onSelectExtra: (ExtraEntry) -> Unit,
@@ -301,7 +300,7 @@ internal fun DetailActionPanel(
                                             focusRequester = if (confirm == null) firstLevelRequesters.getOrNull(index) else null,
                                             onSelect = {
                                                 lastFirstLevelIndex = index
-                                                if (row.action == MenuAction.AddToCollection) onEnterCollections() else onRunAction(row.action)
+                                                onRunAction(row.action)
                                             },
                                             onFocusChanged = { focused -> if (focused) lastFirstLevelIndex = index },
                                         )

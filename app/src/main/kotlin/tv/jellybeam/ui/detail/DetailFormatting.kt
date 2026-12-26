@@ -124,7 +124,7 @@ object DetailFormatting {
     fun movieMetaLine(strings: UiStrings, productionYear: Int?, runtimeTicks: Long?): String? {
         val yearPart = productionYear?.toString()
         val runtimePart = runtimeTicks?.let { CardFormatting.formatRuntime(strings, it) }
-        return joinMetaParts(yearPart, runtimePart)
+        return join(yearPart, runtimePart, META_SEPARATOR)
     }
 
     /**
@@ -144,24 +144,6 @@ object DetailFormatting {
     }
 
     private const val STATUS_CONTINUING = "Continuing"
-
-    /**
-     * Spec item 10's Series header meta line: `"{yearRange} · {n} season(s)"` -- never runtime or
-     * genres, never a placeholder "0 seasons" while loading. `seasonCount` must come from the
-     * loaded seasons list, never a server `ChildCount` field.
-     */
-    fun seriesMetaLine(strings: UiStrings, productionYear: Int?, seasonCount: Int, endYear: Int? = null, status: String? = null): String? {
-        val yearPart = yearRangeLabel(productionYear, endYear, status)
-        val seasonPart = if (seasonCount > 0) strings.plural(R.plurals.detail_season_count, seasonCount, seasonCount) else null
-        return joinMetaParts(yearPart, seasonPart)
-    }
-
-    private fun joinMetaParts(first: String?, second: String?): String? = when {
-        first != null && second != null -> "$first$META_SEPARATOR$second"
-        first != null -> first
-        second != null -> second
-        else -> null
-    }
 
     /**
      * Spec item 6's hero poster fallback chain: own PRIMARY, else the series' PRIMARY. `null` for
@@ -291,11 +273,6 @@ object DetailFormatting {
      * back to the literal first season only if every one fails that check.
      */
     fun defaultSeason(seasons: List<Card>): Card? = seasons.firstOrNull { !isSpecialSeason(it) } ?: seasons.firstOrNull()
-
-    /** Season tab strip order: Specials sorted last (stable sort). Shares [defaultSeason]'s "what
-     * counts as special" rule so the tab D-pad focus lands on first always matches.
-     */
-    fun seasonsWithSpecialsLast(seasons: List<Card>): List<Card> = seasons.sortedBy { if (isSpecialSeason(it)) 1 else 0 }
 
     /** docs/09 `show_virtual_episodes`: a season's virtual episodes show only while the flag is on (unknown hides them). */
     fun visibleEpisodes(episodes: List<Card>, showVirtualEpisodes: Boolean?): List<Card> =
@@ -508,56 +485,6 @@ object DetailFormatting {
             PlayabilityReason.NO_SERVER_TRANSCODING -> strings.get(R.string.detail_playability_no_server_transcoding)
         }
 
-    // docs/11 tier 2 item 3: details footer.
-
-    private const val DETAILS_SEPARATOR = " │ "
-
-    /**
-     * The footer's field order (genres, studios, official rating, year range): a full factual
-     * listing below the overview, distinct from and additive to [movieMetaLine]/[seriesMetaLine]'s
-     * compact header. Genres are dropped for a Series (docs/11 item 10); every other field is
-     * simply omitted when empty/blank, never placeholdered.
-     */
-    fun detailsFooterFields(
-        itemType: String,
-        genres: List<String>,
-        studios: List<String>,
-        officialRating: String?,
-        productionYear: Int?,
-        endYear: Int?,
-        status: String?,
-    ): List<String> {
-        val genrePart = if (itemType != SERIES_ITEM_TYPE) {
-            genres.filter { it.isNotBlank() }.takeIf { it.isNotEmpty() }?.joinToString(", ")
-        } else {
-            null
-        }
-        val studioPart = studios.filter { it.isNotBlank() }.takeIf { it.isNotEmpty() }?.joinToString(", ")
-        val ratingPart = officialRating?.takeIf { it.isNotBlank() }
-        val yearPart = if (itemType == SERIES_ITEM_TYPE) {
-            yearRangeLabel(productionYear, endYear, status)
-        } else {
-            productionYear?.toString()
-        }
-        return listOfNotNull(genrePart, studioPart, ratingPart, yearPart)
-    }
-
-    /** [detailsFooterFields], joined into the one wrapping Martian Mono line docs/11 item 8
-     * describes -- `null` when every field is absent.
-     */
-    fun detailsFooterLine(
-        itemType: String,
-        genres: List<String>,
-        studios: List<String>,
-        officialRating: String?,
-        productionYear: Int?,
-        endYear: Int?,
-        status: String?,
-    ): String? {
-        val fields = detailsFooterFields(itemType, genres, studios, officialRating, productionYear, endYear, status)
-        return fields.takeIf { it.isNotEmpty() }?.joinToString(DETAILS_SEPARATOR)?.uppercaseUi()
-    }
-
     // docs/11 tier 2 item 9: cast row.
 
     /**
@@ -636,15 +563,9 @@ object DetailFormatting {
      */
     private const val THIN_SEPARATOR = " · "
 
-    /** Generalized [joinMetaParts]: drops whichever half is missing, joins with [separator] when
-     * both are present.
-     */
-    private fun join(first: String?, second: String?, separator: String): String? = when {
-        first != null && second != null -> "$first$separator$second"
-        first != null -> first
-        second != null -> second
-        else -> null
-    }
+    /** Joins with [separator], dropping whichever half is missing. */
+    private fun join(first: String?, second: String?, separator: String): String? =
+        listOfNotNull(first, second).takeIf { it.isNotEmpty() }?.joinToString(separator)
 
     private fun mediumDateFormat(locale: Locale): DateTimeFormatter = mediumDateFormatter(locale)
 
@@ -683,12 +604,6 @@ object DetailFormatting {
         return listOfNotNull(yearPart, runtimePart, ratingPart, genrePart)
     }
 
-    /** §2 item 2's Episode header line: `"{year} · {runtime} · {rating} · {genres}"`, each part
-     * dropped when absent. Genres uncapped. Delegates to [episodeHeaderItems].
-     */
-    fun episodeHeaderLine(strings: UiStrings, productionYear: Int?, runtimeTicks: Long?, officialRating: String?, genres: List<String>): String? =
-        episodeHeaderItems(strings, productionYear, runtimeTicks, officialRating, genres).takeIf { it.isNotEmpty() }?.joinToString(META_SEPARATOR)
-
     /**
      * §3 item 4's Series header line: `"{yearRange} · {n} seasons · {n} episodes · {rating} ·
      * {genres}"`. Season count from [ItemDetail.childCount], episode count from
@@ -713,36 +628,12 @@ object DetailFormatting {
         return listOfNotNull(yearPart, seasonPart, episodePart, ratingPart, genrePart)
     }
 
-    /** §3 item 4's Series header line -- see [seriesHeaderItems] for the parts [ItemBoundaryLine]
-     * needs; this joins all of them verbatim.
-     */
-    fun seriesHeaderLine(
-        strings: UiStrings,
-        productionYear: Int?,
-        endYear: Int?,
-        status: String?,
-        seasonCount: Int?,
-        episodeCount: Int?,
-        officialRating: String?,
-        genres: List<String>,
-    ): String? =
-        seriesHeaderItems(strings, productionYear, endYear, status, seasonCount, episodeCount, officialRating, genres)
-            .takeIf { it.isNotEmpty() }
-            ?.joinToString(META_SEPARATOR)
-
     /**
-     * §3 item 6's season-selector summary: `"{SEASON NAME} · {n} EPISODES · {n} WATCHED"`, computed
+     * §3 item 6's season-selector summary, `"{SEASON NAME} · {n} EPISODES · {n} WATCHED"`, computed
      * from the loaded episode list, never a server field. [seasonName] is uppercased for this one
      * badge's display register only -- the season chip itself still shows the server's name
-     * verbatim.
-     */
-    fun seasonSummaryLine(strings: UiStrings, seasonName: String, episodes: List<Card>): String =
-        seasonSummaryItems(strings, seasonName, episodes).joinToString(THIN_SEPARATOR)
-
-    /**
-     * [seasonSummaryLine]'s three parts, unjoined -- docs/19 §1.5's [ItemBoundaryLine] drops them
-     * end-first as the panel reflow narrows. Unlike every other `*Items` variant, this one is never
-     * empty -- always exactly `[name, count, watched]`.
+     * verbatim. Unjoined: docs/19 §1.5's [ItemBoundaryLine] drops parts end-first as the panel
+     * reflow narrows. Never empty, unlike the other `*Items`: always `[name, count, watched]`.
      */
     fun seasonSummaryItems(strings: UiStrings, seasonName: String, episodes: List<Card>): List<String> {
         val watched = episodes.count { it.played }

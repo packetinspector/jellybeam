@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.settings
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.data.CoreGateway
 import tv.jellybeam.data.runCatchingCancellable
@@ -19,7 +18,6 @@ data class AboutUiState(
     val snapshot: ServerInfoSnapshot? = null,
     val details: ServerDetails? = null,
     val detailsFailed: Boolean = false,
-    val isRefreshing: Boolean = true,
     val syncStatus: SyncStatus = SyncStatus.Idle,
     val nowMs: Long = System.currentTimeMillis(),
 )
@@ -44,7 +42,6 @@ class AboutViewModel(private val gateway: CoreGateway) : ViewModel() {
      */
     fun refresh() {
         if (refreshJob?.isActive == true) return
-        _state.update { it.copy(isRefreshing = true) }
         refreshJob = viewModelScope.launch {
             val snapshot = runCatchingCancellable { gateway.serverInfoSnapshot() }.getOrNull()
             if (snapshot != null) _state.update { it.copy(snapshot = snapshot) }
@@ -65,17 +62,8 @@ class AboutViewModel(private val gateway: CoreGateway) : ViewModel() {
                 it.copy(
                     snapshot = refreshedSnapshot ?: it.snapshot,
                     nowMs = System.currentTimeMillis(),
-                    isRefreshing = false,
                 )
             }
         }
-    }
-}
-
-class AboutViewModelFactory(private val gateway: CoreGateway) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(AboutViewModel::class.java))
-        return AboutViewModel(gateway) as T
     }
 }

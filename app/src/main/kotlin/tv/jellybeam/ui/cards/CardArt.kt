@@ -64,7 +64,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -189,17 +188,13 @@ fun ArtBox(
     val progress = remember { Animatable(if (isFocused) 1f else 0f) }
     val scaleProgress = remember { Animatable(if (isFocused) 1f else 0f) }
     LaunchedEffect(isFocused) {
-        launch {
-            progress.animateTo(
-                targetValue = if (isFocused) 1f else 0f,
-                animationSpec = tween(if (isFocused) ANIM_IN_MS else ANIM_OUT_MS, easing = FastOutSlowInEasing),
-            )
+        val target = if (isFocused) 1f else 0f
+        // A tween to its own value still runs its full length, so a card mounting at rest starts none.
+        if (progress.value != target || progress.isRunning) {
+            launch { progress.animateTo(target, tween(if (isFocused) ANIM_IN_MS else ANIM_OUT_MS, easing = FastOutSlowInEasing)) }
         }
-        launch {
-            scaleProgress.animateTo(
-                targetValue = if (isFocused) 1f else 0f,
-                animationSpec = tween(FOCUS_SCALE_ANIM_MS, easing = LinearOutSlowInEasing),
-            )
+        if (scaleProgress.value != target || scaleProgress.isRunning) {
+            launch { scaleProgress.animateTo(target, tween(FOCUS_SCALE_ANIM_MS, easing = LinearOutSlowInEasing)) }
         }
     }
 
@@ -517,21 +512,23 @@ fun CardArtImage(
     // a foreground-return retry resets it (see the effect below).
     var retryAttempt by remember(url) { mutableIntStateOf(0) }
     var retryToken by remember(url) { mutableIntStateOf(0) }
-    LaunchedEffect(url, retryToken) {
-        snapshotFlow { errorState }.filterNotNull().first()
-        val resumeCountAtEntry = AppForeground.resumeCount.intValue
-        val resumedFirst = if (retryAttempt < IMAGE_LOAD_MAX_RETRIES) {
-            withTimeoutOrNull(imageRetryDelayMs(retryAttempt)) {
+    // Composed only on an error, so a card that loads carries no watcher.
+    if (errorState != null) {
+        LaunchedEffect(url, retryToken) {
+            val resumeCountAtEntry = AppForeground.resumeCount.intValue
+            val resumedFirst = if (retryAttempt < IMAGE_LOAD_MAX_RETRIES) {
+                withTimeoutOrNull(imageRetryDelayMs(retryAttempt)) {
+                    snapshotFlow { AppForeground.resumeCount.intValue }.first { it != resumeCountAtEntry }
+                } != null
+            } else {
+                // Backoff is exhausted; a foreground return is still an uncounted, unbounded trigger.
                 snapshotFlow { AppForeground.resumeCount.intValue }.first { it != resumeCountAtEntry }
-            } != null
-        } else {
-            // Backoff is exhausted; a foreground return is still an uncounted, unbounded trigger.
-            snapshotFlow { AppForeground.resumeCount.intValue }.first { it != resumeCountAtEntry }
-            true
+                true
+            }
+            retryAttempt = if (resumedFirst) 0 else retryAttempt + 1
+            retryToken++
+            errorState = null
         }
-        retryAttempt = if (resumedFirst) 0 else retryAttempt + 1
-        retryToken++
-        errorState = null
     }
 
     // retryToken == 0 and no placeholder key keeps model == url exactly; a retry switches to an

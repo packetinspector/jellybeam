@@ -83,6 +83,7 @@ import tv.jellybeam.ui.common.PlayGlyph
 import tv.jellybeam.ui.common.QueueGlyph
 import tv.jellybeam.ui.common.ShuffleGlyph
 import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.liveMaxHeight
 import tv.jellybeam.ui.common.monoStyle
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.FocusRestorer
@@ -169,14 +170,9 @@ private fun NowPlayingFor(
     nav: MusicNav,
     onOpenQueue: () -> Unit,
     onExit: () -> Unit,
-    viewModel: NowPlayingViewModel = viewModel(
-        factory = NowPlayingViewModel.Factory(
-            AppGraph.gateway,
-            owner,
-            directLine = { musicSpecLine(it, SpecLineContext.DIRECT_PLAY) },
-            transcodeLine = ::musicTranscodeLine,
-        ),
-    ),
+    viewModel: NowPlayingViewModel = viewModel {
+        NowPlayingViewModel(AppGraph.gateway, owner, directLine = { musicSpecLine(it, SpecLineContext.DIRECT_PLAY) }, transcodeLine = ::musicTranscodeLine)
+    },
     menuModel: MusicMenuViewModel = rememberMusicMenu(),
 ) {
     val extras by viewModel.state.collectAsState()
@@ -538,7 +534,7 @@ private fun SyncedLyrics(lyrics: LyricsState.Synced, model: NowPlayingModel) {
     val listState = rememberLazyListState()
     val current by rememberLyricLine(lyrics.lines, model)
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val half = maxHeight / 2
+        val half = liveMaxHeight() / 2
         LaunchedEffect(current) {
             val target = current.coerceAtLeast(0)
             val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target }

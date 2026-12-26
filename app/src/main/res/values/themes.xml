@@ -20,7 +20,7 @@
          shutter color) must agree on #000000, or an unencoded-letterbox
          file (active-picture crop, no black bars baked into the stream)
          shows a visible warm-gray bar where every other player shows pure
-         black. See CLAUDE.md task notes / evidence file B ("Silo S3E6"). -->
+         black. -->
     <style name="Theme.Jellybeam.Playback" parent="Theme.Jellybeam">
         <item name="android:windowBackground">@color/player_black</item>
     </style>

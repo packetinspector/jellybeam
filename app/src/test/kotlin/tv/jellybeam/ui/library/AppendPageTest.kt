@@ -56,4 +56,12 @@ class AppendPageTest {
         assertEquals(listOf("a"), next.items.map { it.id })
         assertFalse(next.hasMore)
     }
+
+    @Test
+    fun `the focused poster is found where it is now, or not at all once it left`() {
+        assertEquals(1, indexOfFocused(cards("a", "b"), "b"))
+        assertEquals("one ahead of it left", 0, indexOfFocused(cards("b"), "b"))
+        assertEquals(null, indexOfFocused(cards("a"), "b"))
+        assertEquals(null, indexOfFocused(cards("a"), null))
+    }
 }

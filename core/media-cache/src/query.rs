@@ -129,46 +129,26 @@ pub(crate) fn row_to_card(row: &Row<'_>) -> rusqlite::Result<CardRow> {
 /// Total row count for the sidebar's sync progress text. A bare `COUNT(*)` reads SQLite's
 /// b-tree page count, not a per-row scan, and is only polled at UI cadence.
 pub(crate) fn item_count(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "item_count query failed");
-            0
-        })
+    read_value(conn, "SELECT COUNT(*) FROM items", [], "item_count")
 }
 
 /// Non-virtual items per `item_type` (docs/13 About > Library tiles).
 pub(crate) fn item_type_counts(conn: &Connection) -> Vec<(String, i64)> {
-    let result = (|| -> rusqlite::Result<Vec<(String, i64)>> {
-        let mut stmt = conn.prepare_cached(
-            "SELECT item_type, COUNT(*) FROM items WHERE is_virtual = 0 GROUP BY item_type",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "item_type_counts query failed");
-        Vec::new()
+    let sql = "SELECT item_type, COUNT(*) FROM items WHERE is_virtual = 0 GROUP BY item_type";
+    read_rows(conn, sql, [], "item_type_counts", |row| {
+        Ok((row.get(0)?, row.get(1)?))
     })
 }
 
 pub(crate) fn views(conn: &Connection) -> Vec<crate::ViewSummary> {
-    let result = (|| -> rusqlite::Result<Vec<crate::ViewSummary>> {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, name, item_type, collection_type FROM views ORDER BY sort_index ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(crate::ViewSummary {
-                id: row.get::<_, String>(0)?,
-                name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                item_type: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                collection_type: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-            })
-        })?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "views query failed");
-        Vec::new()
+    let sql = "SELECT id, name, item_type, collection_type FROM views ORDER BY sort_index ASC";
+    read_rows(conn, sql, [], "views", |row| {
+        Ok(crate::ViewSummary {
+            id: row.get(0)?,
+            name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            item_type: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            collection_type: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        })
     })
 }
 
@@ -207,6 +187,7 @@ pub(crate) fn grid_sort_order(sort: GridSort) -> String {
 
 /// docs/07 §1: never started by the card's displayed state, and a series by its episodes' too, so
 /// filter and card agree; a Movie has no Episode rows, so the subquery is vacuously true for it.
+/// The subquery names no library, since one folder can sit in two; `idx_items_series_started` covers it.
 macro_rules! unstarted_sql {
     () => {
         concat!(
@@ -379,7 +360,7 @@ pub(crate) fn library_grid_checked(
     sql.push_str(" LIMIT ? OFFSET ?");
     params.push(&limit);
     params.push(&offset);
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params.as_slice(), row_to_card)?;
     rows.collect()
 }
@@ -478,7 +459,7 @@ pub(crate) fn library_grid_groups_checked(
 ) -> rusqlite::Result<Vec<GridGroup>> {
     let key_expr = grid_group_key_expr(sort.field);
     let (sql, params) = grid_query_sql(key_expr, &view_id, hidden, sort, filters);
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
     run_length_groups(rows)
 }
@@ -591,21 +572,16 @@ fn children_via_collection_membership_checked(
 /// [`children_via_collection_membership_checked`] (one collection's members,
 /// in curation order), this is one item's memberships, unordered -- the
 /// caller only tests set membership, so `sort_index` doesn't matter here.
-/// Failure is logged and coerced to empty, same as [`children`]: "we don't
+/// Failure is logged and coerced to empty: "we don't
 /// know" and "member of nothing" both render the same absent `ALREADY IN`.
 pub(crate) fn collection_ids_containing(conn: &Connection, item_id: &str) -> Vec<String> {
-    let result: rusqlite::Result<Vec<String>> = (|| {
-        let mut stmt =
-            conn.prepare_cached("SELECT collection_id FROM collection_members WHERE item_id = ?1")?;
-        let rows = stmt.query_map(params![item_id], |row| row.get(0))?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "collection_ids_containing query failed");
-        Vec::new()
+    let sql = "SELECT collection_id FROM collection_members WHERE item_id = ?1";
+    read_rows(conn, sql, [item_id], "collection_ids_containing", |row| {
+        row.get(0)
     })
 }
 
+#[cfg(test)]
 pub(crate) fn children(
     conn: &Connection,
     parent_id: &str,
@@ -613,14 +589,11 @@ pub(crate) fn children(
     offset: u32,
     limit: u32,
 ) -> Vec<CardRow> {
-    children_checked(conn, parent_id, sort, offset, limit).unwrap_or_else(|e| {
-        tracing::error!(error = %e, "children query failed");
-        Vec::new()
-    })
+    children_checked(conn, parent_id, sort, offset, limit).unwrap_or_default()
 }
 
-/// [`children`] with the error surfaced instead of an empty list: "the query failed" (keep
-/// the last good grid) and "the parent is empty" (show an empty grid) are different outcomes.
+/// One parent's children, with the error surfaced: "the query failed" (keep the last good grid)
+/// and "the parent is empty" (show an empty grid) are different outcomes.
 pub(crate) fn children_checked(
     conn: &Connection,
     parent_id: &str,
@@ -848,28 +821,13 @@ fn favorites_sql() -> String {
 /// docs/07 §1: the Home Favorites shelf, most recently played first (a Series or Season counts
 /// its episodes' plays), then by name. Favorites carry no timestamp of their own.
 pub(crate) fn favorites(conn: &Connection, limit: u32) -> Vec<CardRow> {
-    let result = (|| -> rusqlite::Result<Vec<CardRow>> {
-        let mut stmt = conn.prepare_cached(&favorites_sql())?;
-        let rows = stmt.query_map([limit], row_to_card)?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "favorites query failed");
-        Vec::new()
-    })
+    read_rows(conn, &favorites_sql(), [limit], "favorites", row_to_card)
 }
 
 /// docs/07 §5: whether any favorite exists, for the drawer entry; one partial-index probe.
 pub(crate) fn has_favorites(conn: &Connection) -> bool {
-    conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 {FAVORITES_FROM_SQL})"),
-        [],
-        |row| row.get(0),
-    )
-    .unwrap_or_else(|e| {
-        tracing::error!(error = %e, "has_favorites query failed");
-        false
-    })
+    let sql = format!("SELECT EXISTS(SELECT 1 {FAVORITES_FROM_SQL})");
+    read_value(conn, &sql, [], "has_favorites")
 }
 
 /// docs/16 §2.7: the item types present among favorites, for the Favorites grid's Type
@@ -880,15 +838,7 @@ pub(crate) fn favorite_item_types(conn: &Connection) -> Vec<String> {
          ORDER BY CASE item_type WHEN 'Movie' THEN 0 WHEN 'Series' THEN 1 \
          WHEN 'Season' THEN 2 WHEN 'Episode' THEN 3 ELSE 4 END"
     );
-    let result = (|| -> rusqlite::Result<Vec<String>> {
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "favorite_item_types query failed");
-        Vec::new()
-    })
+    read_rows(conn, &sql, [], "favorite_item_types", |row| row.get(0))
 }
 
 /// Sorts by server-authoritative `last_played_date`, not the local `updated_at` write clock
@@ -901,15 +851,7 @@ pub(crate) fn resume(conn: &Connection, limit: u32) -> Vec<CardRow> {
          ORDER BY last_played_date DESC NULLS LAST, updated_at DESC, id ASC LIMIT ?1",
         crate::watch_grace::in_progress_sql!()
     );
-    let result = (|| -> rusqlite::Result<Vec<CardRow>> {
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(params![limit], row_to_card)?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "resume query failed");
-        Vec::new()
-    })
+    read_rows(conn, &sql, [limit], "resume", row_to_card)
 }
 
 /// Whether any of `ids` names an Episode row (primary-key lookups; an error reads as no).
@@ -917,9 +859,9 @@ pub(crate) fn any_episode(conn: &Connection, ids: &[String]) -> bool {
     if ids.is_empty() {
         return false;
     }
-    let placeholders = vec!["?"; ids.len()].join(",");
     let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM items WHERE item_type = 'Episode' AND id IN ({placeholders}))"
+        "SELECT EXISTS(SELECT 1 FROM items WHERE item_type = 'Episode' AND id IN ({}))",
+        marks(ids.len())
     );
     conn.query_row(&sql, rusqlite::params_from_iter(ids), |row| row.get(0))
         .unwrap_or(false)
@@ -946,19 +888,12 @@ pub(crate) fn cards_by_ids(conn: &Connection, ids: &[String]) -> Vec<CardRow> {
     if ids.is_empty() {
         return Vec::new();
     }
-    let placeholders = std::iter::repeat_n("?", ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!("SELECT {CARD_COLUMNS} FROM items WHERE id IN ({placeholders})");
-    let result = (|| -> rusqlite::Result<Vec<CardRow>> {
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), row_to_card)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-    })();
-    let mut rows = result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "cards_by_ids query failed");
-        Vec::new()
-    });
+    let sql = format!(
+        "SELECT {CARD_COLUMNS} FROM items WHERE id IN ({})",
+        marks(ids.len())
+    );
+    let params = rusqlite::params_from_iter(ids);
+    let mut rows: Vec<CardRow> = read_rows(conn, &sql, params, "cards_by_ids", row_to_card);
     let order: std::collections::HashMap<&str, usize> = ids
         .iter()
         .enumerate()
@@ -1010,9 +945,7 @@ pub(crate) fn latest(
         return Vec::new();
     }
 
-    let placeholders = std::iter::repeat_n("?", item_types.len())
-        .collect::<Vec<_>>()
-        .join(",");
+    let placeholders = marks(item_types.len());
     let played_filter = if hide_watched {
         concat!(" AND NOT ", crate::watch_grace::watched_sql!(""))
     } else {
@@ -1025,18 +958,10 @@ pub(crate) fn latest(
     let sql = format!(
         "SELECT {CARD_COLUMNS} FROM items WHERE library_id = ? AND item_type IN ({placeholders}) AND is_virtual = 0{played_filter} ORDER BY date_created DESC LIMIT ?"
     );
-    let result = (|| -> rusqlite::Result<Vec<CardRow>> {
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&view_id as &dyn rusqlite::ToSql];
-        params.extend(item_types.iter().map(|s| s as &dyn rusqlite::ToSql));
-        params.push(&limit);
-        let rows = stmt.query_map(params.as_slice(), row_to_card)?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "latest query failed");
-        Vec::new()
-    })
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&view_id];
+    params.extend(item_types.iter().map(|s| s as &dyn rusqlite::ToSql));
+    params.push(&limit);
+    read_rows(conn, &sql, params.as_slice(), "latest", row_to_card)
 }
 
 /// `is_virtual = 0` (see `latest`) also means a series whose only recent episodes are
@@ -1084,15 +1009,13 @@ fn latest_grouped_series(
         ""
     };
     let sql = grouped_series_sql(index, played_filter, &qualified_card_columns());
-    let result = (|| -> rusqlite::Result<Vec<CardRow>> {
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(params![view_id, limit], row_to_card)?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, "latest_grouped_series query failed");
-        Vec::new()
-    })
+    read_rows(
+        conn,
+        &sql,
+        params![view_id, limit],
+        "latest_grouped_series",
+        row_to_card,
+    )
 }
 
 /// Builds a safe FTS5 MATCH expression: split on whitespace, quote each token (so stray
@@ -1118,26 +1041,14 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32) -> Vec<CardRow>
          WHERE search MATCH ?1 ORDER BY rank LIMIT ?2",
         cols = qualified_card_columns()
     );
-    let result = (|| -> rusqlite::Result<Vec<CardRow>> {
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(params![match_expr, limit], row_to_card)?;
-        rows.collect()
-    })();
-    result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, query, "search query failed");
-        Vec::new()
-    })
+    read_rows(
+        conn,
+        &sql,
+        params![match_expr, limit],
+        "search",
+        row_to_card,
+    )
 }
-
-/// `writer::apply_local_user_data`/`writer::apply_user_data` both patch the dedicated
-/// `played`/`playback_position_ticks`/etc. columns and deliberately never rewrite the `dto`
-/// blob. Every other browse query reads those columns directly; `item()` used to be the one
-/// exception, handing back the blob's possibly-stale `user_data`, which fed a stale resume
-/// position into mpv on a quick re-play. Overlaying the columns here (the one place still
-/// allowed to touch the blob) makes them the source of truth for `user_data` everywhere.
-///
-/// `item()`'s raw row shape, named so the query doesn't trip clippy's `type_complexity` lint.
-type ItemUserDataRow = (Vec<u8>, bool, i64, i32, bool, Option<i32>, Option<String>);
 
 /// One `CardRow` by primary key, the same shape every browse query produces, for an id from
 /// outside any listing (e.g. Discover's "Go to library" routing). `None` covers both "unknown
@@ -1148,39 +1059,41 @@ pub(crate) fn card_by_id(conn: &Connection, id: &str) -> Option<CardRow> {
         .ok()
 }
 
+/// The columns [`item_from_row`] reads.
+const ITEM_COLUMNS: &str = concat!(
+    "id, dto, played, playback_position_ticks, play_count, is_favorite, ",
+    unplayed_count_sql!(),
+    ", last_played_date"
+);
+
+/// `writer::apply_local_user_data`/`writer::apply_user_data` both patch the dedicated
+/// `played`/`playback_position_ticks`/etc. columns and deliberately never rewrite the `dto`
+/// blob. Every other browse query reads those columns directly; `item()` used to be the one
+/// exception, handing back the blob's possibly-stale `user_data`, which fed a stale resume
+/// position into mpv on a quick re-play. Overlaying the columns here (the one place still
+/// allowed to touch the blob) makes them the source of truth for `user_data` everywhere.
+/// `key` has no local equivalent and is left empty; nothing reads it. An unreadable blob is `None`.
+fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Option<(String, BaseItemDto)>> {
+    let Ok(mut dto) = serde_json::from_slice::<BaseItemDto>(&row.get::<_, Vec<u8>>(1)?) else {
+        return Ok(None);
+    };
+    let last_played_date: Option<String> = row.get(7)?;
+    let user_data = dto.user_data.get_or_insert_default();
+    user_data.played = Some(row.get(2)?);
+    user_data.playback_position_ticks = Some(row.get(3)?);
+    user_data.play_count = Some(row.get(4)?);
+    user_data.is_favorite = Some(row.get(5)?);
+    user_data.unplayed_item_count = row.get(6)?;
+    // Also when unset: the blob may still hold the date an unwatch cleared.
+    user_data.last_played_date = last_played_date.as_deref().and_then(crate::parse_rfc3339);
+    Ok(Some((row.get(0)?, dto)))
+}
+
 pub(crate) fn item(conn: &Connection, id: &str) -> Option<BaseItemDto> {
-    let row: Option<ItemUserDataRow> = conn
-        .prepare_cached(concat!(
-            "SELECT dto, played, playback_position_ticks, play_count, is_favorite, ",
-            unplayed_count_sql!(),
-            ", last_played_date FROM items WHERE id = ?1"
-        ))
-        .and_then(|mut stmt| {
-            stmt.query_row([id], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            })
-        })
-        .ok();
-    let (blob, played, position_ticks, play_count, is_favorite, unplayed_count, last_played) = row?;
-    let mut dto: BaseItemDto = serde_json::from_slice(&blob).ok()?;
-    overlay_local_user_data(
-        &mut dto,
-        played,
-        position_ticks,
-        play_count,
-        is_favorite,
-        unplayed_count,
-        last_played,
-    );
-    Some(dto)
+    conn.prepare_cached(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = ?1"))
+        .and_then(|mut stmt| stmt.query_row([id], item_from_row))
+        .ok()?
+        .map(|(_, dto)| dto)
 }
 
 /// Batch form of [`item`]. SQLite has a default 999-parameter limit, so this splits any
@@ -1192,74 +1105,28 @@ pub(crate) fn items(
     const SQLITE_PARAMETER_BATCH: usize = 900;
     let mut result = std::collections::HashMap::with_capacity(ids.len());
     for ids in ids.chunks(SQLITE_PARAMETER_BATCH) {
-        let placeholders = std::iter::repeat_n("?", ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
         let sql = format!(
-            "SELECT id, dto, played, playback_position_ticks, play_count, is_favorite, {}, \
-             last_played_date FROM items WHERE id IN ({placeholders})",
-            unplayed_count_sql!()
+            "SELECT {ITEM_COLUMNS} FROM items WHERE id IN ({})",
+            marks(ids.len())
         );
-        let rows = (|| -> rusqlite::Result<Vec<(String, ItemUserDataRow)>> {
+        // Not cached: a batch of any size would push the browse statements out.
+        let read = || {
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(ids), |row| {
-                Ok((
-                    row.get(0)?,
-                    (
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                    ),
-                ))
-            })?;
-            rows.collect()
-        })();
-        match rows {
-            Ok(rows) => {
-                for (
-                    id,
-                    (
-                        blob,
-                        played,
-                        position_ticks,
-                        play_count,
-                        is_favorite,
-                        unplayed_count,
-                        last_played,
-                    ),
-                ) in rows
-                {
-                    if let Ok(mut dto) = serde_json::from_slice::<BaseItemDto>(&blob) {
-                        overlay_local_user_data(
-                            &mut dto,
-                            played,
-                            position_ticks,
-                            play_count,
-                            is_favorite,
-                            unplayed_count,
-                            last_played,
-                        );
-                        result.insert(id, dto);
-                    }
-                }
-            }
-            Err(error) => tracing::error!(error = %error, "batched item query failed"),
-        }
+            let rows = stmt.query_map(rusqlite::params_from_iter(ids), item_from_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        };
+        result.extend(or_logged(read(), "items").into_iter().flatten());
     }
     result
 }
 
 // ---- QuickView (docs/32 §3) ---------------------------------------------
 
-/// Logs a failed QuickView read and answers its empty value: a section draws empty rather than
-/// fail the whole snapshot.
+/// Logs a failed read and answers its empty value: a shelf or QuickView section draws empty
+/// rather than fail the whole screen.
 fn or_logged<T: Default>(result: rusqlite::Result<T>, what: &str) -> T {
     result.unwrap_or_else(|e| {
-        tracing::error!(error = %e, what, "mirror query failed");
+        tracing::error!(error = %e, "{what} query failed");
         T::default()
     })
 }
@@ -1300,7 +1167,7 @@ fn binds(values: &[String]) -> Vec<&dyn rusqlite::ToSql> {
 }
 
 /// `?, ?, ...` for `count` bound values.
-fn marks(count: usize) -> String {
+pub(crate) fn marks(count: usize) -> String {
     vec!["?"; count].join(",")
 }
 
@@ -1937,30 +1804,6 @@ pub(crate) fn playable_episode_ids(conn: &Connection, series_id: &str) -> Vec<St
         "playable_episode_ids",
         |row| row.get(0),
     )
-}
-
-/// Overlays the mirror's authoritative watch-state columns onto the parsed blob's
-/// `user_data`, creating one if the blob had none. `key` has no local equivalent and is left
-/// empty; nothing reads it.
-fn overlay_local_user_data(
-    dto: &mut BaseItemDto,
-    played: bool,
-    position_ticks: i64,
-    play_count: i32,
-    is_favorite: bool,
-    unplayed_count: Option<i32>,
-    last_played_date: Option<String>,
-) {
-    let last_played_date = last_played_date.as_deref().and_then(crate::parse_rfc3339);
-    let user_data = dto.user_data.get_or_insert_default();
-    user_data.played = Some(played);
-    user_data.playback_position_ticks = Some(position_ticks);
-    user_data.play_count = Some(play_count);
-    user_data.is_favorite = Some(is_favorite);
-    user_data.unplayed_item_count = unplayed_count;
-    if last_played_date.is_some() {
-        user_data.last_played_date = last_played_date;
-    }
 }
 
 #[cfg(test)]
@@ -4719,6 +4562,37 @@ mod tests {
                 "{want} missing; plan: {plan:?}"
             );
         }
+    }
+
+    /// One folder can sit in two libraries, so a started episode counts whatever library it carries.
+    #[test]
+    fn the_unwatched_filter_counts_a_started_episode_of_another_library() {
+        let (_dir, conn) = open_test_db();
+        conn.execute_batch(
+            "INSERT INTO items (id, parent_id, item_type, name, library_id, dto, updated_at) \
+             VALUES ('s', 'view', 'Series', 'S', 'view', '{}', 0); \
+             INSERT INTO items (id, series_id, item_type, name, library_id, played, dto, updated_at) \
+             VALUES ('e', 's', 'Episode', 'E', 'other', 1, '{}', 0);",
+        )
+        .expect("seed");
+        let mut filters = no_filters();
+        filters.watched = WatchedFilter::Unwatched;
+        assert!(library_grid(&conn, "view", name_sort(), &filters, 0, 10).is_empty());
+    }
+
+    /// Unwatched asks this of every series in the library, so it must not read episode rows.
+    #[test]
+    fn the_unwatched_filter_reads_episodes_from_the_index_alone() {
+        let (_dir, conn) = open_test_db();
+        let mut filters = no_filters();
+        filters.watched = WatchedFilter::Unwatched;
+        let (sql, params) = grid_query_sql("id", &"view", &[], name_sort(), &filters);
+        let plan = explain(&conn, &sql, &params);
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("e USING COVERING INDEX idx_items_series_started")),
+            "plan: {plan:?}"
+        );
     }
 
     #[test]

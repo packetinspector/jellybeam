@@ -82,6 +82,9 @@ the in-memory state and mirror side effects.
 - Row changes update the UI immediately and serialize their whole-record writes
   in input order, so a slow earlier save cannot overwrite a newer selection.
 - Consumers re-read via a `settingsFlow` (ChangeEvent-style callback or simple
-  StateFlow refreshed after set_settings).
+  StateFlow refreshed after set_settings). Changing a setting Home reads also
+  sends `Refresh`, so a retained Home re-reads.
+- A saved value this build can't read falls back to that field's default; the
+  rest of the record loads.
 - Track selection: `resolve_track_selection` runs in the prepare/load path, backed by
   per-series memory and subtitle mode, with the Media3 track mapping in `PlayerHolder`.

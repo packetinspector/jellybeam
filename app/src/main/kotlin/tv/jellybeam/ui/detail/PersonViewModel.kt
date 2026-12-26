@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.detail
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -118,13 +117,5 @@ class PersonViewModel(private val gateway: CoreGateway, private val strings: UiS
             val page = state.page ?: return@update state
             state.copy(page = page.copy(library = PersonPageLogic.refreshedLibrary(page.library, fresh)))
         }
-    }
-}
-
-class PersonViewModelFactory(private val gateway: CoreGateway, private val strings: UiStrings, private val personId: String) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(PersonViewModel::class.java))
-        return PersonViewModel(gateway, strings, personId) as T
     }
 }

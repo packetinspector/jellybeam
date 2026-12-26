@@ -1,11 +1,13 @@
 package tv.jellybeam.ui.cards
 
+import androidx.compose.runtime.snapshots.Snapshot
 import tv.jellybeam.AppForeground
 import tv.jellybeam.data.FakeCoreGateway
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
@@ -27,6 +29,12 @@ class PreloadOnDwellTest {
     @Before
     fun browsing() {
         AppForeground.browsing.value = true
+    }
+
+    /** Process-wide: other tests in this JVM start from the default. */
+    @After
+    fun notBrowsing() {
+        AppForeground.browsing.value = false
     }
 
     @Test
@@ -217,5 +225,88 @@ class PreloadOnDwellTest {
         advanceTimeBy(PRELOAD_DWELL_MILLIS - 1)
 
         assertEquals(listOf("item-1"), gateway.preloadPlaybackCalls)
+    }
+
+    @Test
+    fun `coming back from the player asks again after the dwell, not at the re-arm`() = runTest {
+        val gateway = FakeCoreGateway()
+        val preload = PreloadOnDwell(scope = backgroundScope, gateway = gateway)
+        fun browsing(value: Boolean) {
+            AppForeground.browsing.value = value
+            Snapshot.sendApplyNotifications()
+            runCurrent()
+        }
+
+        preload.onPlayableFocused("item-1")
+        advanceTimeBy(PRELOAD_DWELL_MILLIS + 1)
+        assertEquals(1, gateway.preloadPlaybackCalls.size)
+
+        browsing(false)
+        advanceTimeBy(PRELOAD_REARM_MILLIS * 2)
+        assertEquals("nothing while the player is up", 1, gateway.preloadPlaybackCalls.size)
+
+        browsing(true)
+        assertEquals("not before the dwell", 1, gateway.preloadPlaybackCalls.size)
+        advanceTimeBy(PRELOAD_DWELL_MILLIS + 1)
+        assertEquals(2, gateway.preloadPlaybackCalls.size)
+
+        advanceTimeBy(PRELOAD_REARM_MILLIS - 1_000L)
+        assertEquals("the re-arm starts over", 2, gateway.preloadPlaybackCalls.size)
+    }
+
+    @Test
+    fun `every return from the player asks again, and an idle screen still stops after the limit`() = runTest {
+        val gateway = FakeCoreGateway()
+        val preload = PreloadOnDwell(scope = backgroundScope, gateway = gateway)
+        fun browsing(value: Boolean) {
+            AppForeground.browsing.value = value
+            Snapshot.sendApplyNotifications()
+            runCurrent()
+        }
+
+        preload.onPlayableFocused("item-1")
+        advanceTimeBy(PRELOAD_DWELL_MILLIS + 1)
+        val returns = PRELOAD_MAX_FIRES * 2
+        repeat(returns) {
+            browsing(false)
+            advanceTimeBy(PRELOAD_REARM_MILLIS * 2)
+            browsing(true)
+            advanceTimeBy(PRELOAD_DWELL_MILLIS + 1)
+        }
+        assertEquals("one for the focus and one per return", 1 + returns, gateway.preloadPlaybackCalls.size)
+
+        advanceTimeBy(PRELOAD_REARM_MILLIS * PRELOAD_MAX_FIRES * 3)
+        assertEquals("the last return's own limit", returns + PRELOAD_MAX_FIRES, gateway.preloadPlaybackCalls.size)
+    }
+
+    @Test
+    fun `a focused Play button moved to the next episode prepares that one, and leaving it stops`() = runTest {
+        val gateway = FakeCoreGateway()
+        val preload = PreloadOnDwell(scope = backgroundScope, gateway = gateway)
+
+        preload.onPlayableActionFocused("episode-1")
+        runCurrent()
+        preload.onRetargeted(from = "episode-1", to = "episode-2")
+        advanceTimeBy(PRELOAD_DWELL_MILLIS + 1)
+        assertEquals(listOf("episode-1", "episode-2"), gateway.preloadPlaybackCalls)
+
+        preload.onCardUnfocused("episode-2")
+        advanceTimeBy(PRELOAD_REARM_MILLIS * 3)
+        assertEquals(2, gateway.preloadPlaybackCalls.size)
+    }
+
+    @Test
+    fun `a retarget out of focus leaves another card's preload alone`() = runTest {
+        val gateway = FakeCoreGateway()
+        val preload = PreloadOnDwell(scope = backgroundScope, gateway = gateway)
+
+        preload.onCardFocused("item-1", "Movie")
+        advanceTimeBy(PRELOAD_DWELL_MILLIS + 1)
+        preload.onRetargeted(from = null, to = null)
+        advanceTimeBy(PRELOAD_REARM_MILLIS)
+
+        assertEquals(listOf("item-1", "item-1"), gateway.preloadPlaybackCalls)
+        assertEquals(null, preloadTarget("series-1", "Series"))
+        assertEquals("item-1", preloadTarget("item-1", "Movie"))
     }
 }

@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.home.quickview
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -180,18 +179,6 @@ private fun reduceQuickView(current: QuickViewHome, incoming: QuickViewHome): Qu
     lastShuffleName = incoming.lastShuffleName,
     accountKey = incoming.accountKey,
 ).let { reuseIfUnchanged(current, it) }
-
-internal class QuickViewViewModelFactory(
-    private val gateway: CoreGateway,
-    private val strings: UiStrings,
-    private val settingsStore: SettingsStore,
-) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(QuickViewViewModel::class.java))
-        return QuickViewViewModel(gateway, strings, settingsStore) as T
-    }
-}
 
 /** docs/32 §1.7: Movie night opens unwatched and ending by [endsByMs], its other saved sort and filters kept. */
 internal fun movieNightPrefs(prefs: LibraryGridPrefs, endsByMs: Long) =

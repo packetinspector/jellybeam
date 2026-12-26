@@ -110,7 +110,6 @@ class LibraryViewModelTest {
         )
 
         withLibraryViewModel(gateway, view) { viewModel ->
-            assertTrue(viewModel.state.value.prefsLoaded)
             assertEquals(savedSort, viewModel.state.value.sort)
             assertEquals(savedFilters, viewModel.state.value.filters)
 
@@ -1079,6 +1078,21 @@ class LibraryViewModelTest {
         assertEquals(2, gateway.liveChildrenCalls.size)
     }
 
+    /** Coming back from a title far down a live list must not cut the list off above it. */
+    @Test
+    fun `onBecameTop re-reads a live view as far as it was loaded`() = runTest {
+        val view = ViewSnapshot(id = "channel-1", name = "Recordings", kind = ViewKind.CHANNEL)
+        val gateway = FakeCoreGateway(liveChildrenByParent = mapOf("channel-1" to (1..450).map { testCard(id = "rec-$it", name = "Recording $it") }))
+        val viewModel = LibraryViewModel(gateway, view, CoroutineScope(SupervisorJob() + Dispatchers.Main))
+        viewModel.loadNextPage()
+        assertEquals(400, viewModel.state.value.items.size)
+
+        viewModel.onBecameTop()
+
+        assertEquals(400, viewModel.state.value.items.size)
+        assertTrue(viewModel.state.value.hasMore)
+    }
+
     @Test
     fun `onBecameTop refreshes a CHANNEL_FOLDER view too`() = runTest {
         val view = ViewSnapshot(id = "folder-1", name = "Aug 30", kind = ViewKind.CHANNEL_FOLDER)
@@ -1128,11 +1142,18 @@ class LibraryViewModelTest {
     @Test
     fun `a CHANNEL view never calls getLibraryGridPrefs`() = runTest {
         val view = ViewSnapshot(id = "channel-1", name = "Recordings", kind = ViewKind.CHANNEL)
-        val gateway = FakeCoreGateway(liveChildrenByParent = mapOf("channel-1" to listOf(testCard(id = "rec-1"))))
+        var prefsReads = 0
+        val fake = FakeCoreGateway(liveChildrenByParent = mapOf("channel-1" to listOf(testCard(id = "rec-1"))))
+        val gateway = object : CoreGateway by fake {
+            override suspend fun getLibraryGridPrefs(viewId: String): LibraryGridPrefs {
+                prefsReads++
+                return fake.getLibraryGridPrefs(viewId)
+            }
+        }
 
-        val viewModel = LibraryViewModel(gateway, view, CoroutineScope(SupervisorJob() + Dispatchers.Main))
+        LibraryViewModel(gateway, view, CoroutineScope(SupervisorJob() + Dispatchers.Main))
 
-        assertFalse(viewModel.state.value.prefsLoaded)
+        assertEquals(0, prefsReads)
     }
 
     // -- docs/07 §Collection card: lazy member previews --------------------

@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.library
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.AppGraph
 import tv.jellybeam.data.CoreGateway
@@ -73,10 +72,6 @@ data class LibraryUiState(
      * alongside [genres]; always empty for a library view.
      */
     val itemTypes: List<String> = emptyList(),
-    /** True once [CoreGateway.getLibraryGridPrefs] resolved and [sort]/[filters] reflect the saved
-     * value; the first [CoreGateway.libraryGrid] query never fires before this flips.
-     */
-    val prefsLoaded: Boolean = false,
 )
 
 /**
@@ -87,8 +82,8 @@ data class LibraryUiState(
  * Sort/filter (docs/16-library-sort-filter.md): every `ViewKind.LIBRARY` view pages through
  * [CoreGateway.libraryGrid] (only a [tv.jellybeam.ui.library.supportsSortFilter] library shows the
  * summary/strip/rail UI, but the query is uniform). [LibraryUiState.sort]/[filters] load from
- * [CoreGateway.getLibraryGridPrefs] once before the first query ([LibraryUiState.prefsLoaded]),
- * and persist back through [CoreGateway.setLibraryGridPrefs] on every intent (docs/16 §5).
+ * [CoreGateway.getLibraryGridPrefs] once before the first query, and persist back through
+ * [CoreGateway.setLibraryGridPrefs] on every intent (docs/16 §5).
  *
  * Re-queries on mirror change events, same as Home, so a watched checkmark earned during playback
  * appears without reopening the grid; also refreshes [LibraryUiState.counts]/[groups] (docs/16
@@ -255,7 +250,7 @@ class LibraryViewModel(
                 // Prefs load before the first query (docs/16 §5): it must use the saved
                 // sort/filters, not the in-memory default.
                 val prefs = gateway.getLibraryGridPrefs(view.id)
-                _state.update { it.copy(sort = prefs.sort, filters = prefs.filters, prefsLoaded = true) }
+                _state.update { it.copy(sort = prefs.sort, filters = prefs.filters) }
             }
             refresh()
         }
@@ -265,7 +260,8 @@ class LibraryViewModel(
      * [ChangeEvent.Upserted]/[ChangeEvent.Removed] carry the ids that changed; checking those
      * against ids already on screen (or [view]'s id) catches a watched-state flip, but not a
      * brand-new item, so an empty grid always passes an `Upserted` through too.
-     * [ChangeEvent.Refresh] always refetches; [ChangeEvent.ViewsChanged] is never relevant here.
+     * [ChangeEvent.Refresh] always refetches, and so does [ChangeEvent.ViewsChanged]: this library
+     * may have been revoked.
      */
     private fun affectsThisLibrary(event: ChangeEvent): Boolean {
         // Hoisted out of the `any {}` lambdas below so a burst of N ids isn't O(N*M) per id.
@@ -346,15 +342,16 @@ class LibraryViewModel(
     private suspend fun refresh() {
         if (view.kind.isLive) {
             pagingMutex.withLock {
-                // Live listing has no mirror behind it: always re-pulled from the top.
+                // Live listing has no mirror behind it: always re-pulled from the top, as far as it was loaded.
+                val requested = maxOf(GridPaging.PAGE_SIZE, _state.value.items.size)
                 val page = runCatchingCancellable {
-                    gateway.liveChildren(view.id, 0u, GridPaging.PAGE_SIZE.toUInt(), liveSortFor(view.kind))
+                    gateway.liveChildren(view.id, 0u, requested.toUInt(), liveSortFor(view.kind))
                 }.getOrElse {
                     // Fail soft: keep whatever was already on screen rather than blanking the grid.
                     _state.update { it.copy(isLoading = false, isLoadingMore = false) }
                     return@withLock
                 }
-                _state.update { it.copy(isLoading = false, items = page, hasMore = page.size == GridPaging.PAGE_SIZE, isLoadingMore = false) }
+                _state.update { it.copy(isLoading = false, items = page, hasMore = page.size == requested, isLoadingMore = false) }
             }
             return
         }
@@ -608,17 +605,6 @@ private fun liveSortFor(kind: ViewKind): LiveSort = when (kind) {
     ViewKind.LIBRARY -> error("ViewKind.LIBRARY never calls liveChildren")
 }
 
-class LibraryViewModelFactory(
-    private val gateway: CoreGateway,
-    private val view: ViewSnapshot,
-) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(LibraryViewModel::class.java))
-        return LibraryViewModel(gateway, view) as T
-    }
-}
-
 /**
  * [page] (asked for [requested] rows) appended to [state]'s items, skipping ids already shown: an
  * offset page can overlap the loaded rows after a mirror change. [LibraryUiState.hasMore] follows
@@ -628,3 +614,7 @@ internal fun appendPage(state: LibraryUiState, page: List<Card>, requested: Int)
     val known = state.items.mapTo(HashSet()) { it.id }
     return state.copy(items = state.items + page.filter { known.add(it.id) }, hasMore = page.size == requested)
 }
+
+/** docs/16 §4: the focused poster's place in the list as it is now; `null` once the poster has left it. */
+internal fun indexOfFocused(items: List<Card>, focusedId: String?): Int? =
+    if (focusedId == null) null else items.indexOfFirst { it.id == focusedId }.takeIf { it >= 0 }

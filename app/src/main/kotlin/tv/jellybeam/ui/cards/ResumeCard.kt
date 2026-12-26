@@ -6,15 +6,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.i18n.rememberUiStrings
 import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.ImageKind
@@ -67,26 +63,6 @@ fun ResumeCard(
             progress?.let { WatchProgressBar(it) }
             WatchBadge(indicator)
         }
-        ResumeTitleBlock(width = width, title = title, seriesSeasonLine = seriesSeasonLine, isFocused = isFocused)
-    }
-}
-
-/** docs/07 §7/§0.5: fixed 2-line title then one series/season line, both heights reserved so a
- * Movie card (no series/season line) still matches an Episode card's height.
- */
-@Composable
-private fun ResumeTitleBlock(width: Dp, title: String, seriesSeasonLine: String?, isFocused: Boolean) {
-    val titleColor = if (isFocused) JellybeamTheme.Panna else JellybeamTheme.Panna2
-    val metaColor = if (isFocused) JellybeamTheme.Panna2 else JellybeamTheme.Grigio
-
-    Column(modifier = Modifier.width(width)) {
-        CardTitleText(title = title, color = titleColor)
-        BasicText(
-            text = seriesSeasonLine.orEmpty(),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.height(16.dp),
-            style = TextStyle(fontFamily = JellybeamTheme.Archivo, color = metaColor, fontSize = 11.5.sp),
-        )
+        PosterTitleBlock(width = width, title = title, meta = seriesSeasonLine, isFocused = isFocused, metaSize = 11.5.sp)
     }
 }

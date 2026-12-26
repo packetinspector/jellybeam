@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
 
 use crate::error::SeerrError;
 use crate::models::*;
@@ -183,18 +182,6 @@ fn extract_session_cookie(resp: &reqwest::Response) -> Option<String> {
     None
 }
 
-#[derive(Serialize)]
-struct JellyfinAuthBody<'a> {
-    username: &'a str,
-    password: &'a str,
-}
-
-#[derive(Serialize)]
-struct LocalAuthBody<'a> {
-    email: &'a str,
-    password: &'a str,
-}
-
 /// [`SeerrClient::login`]'s parameters: bundled because three of the six
 /// (`base_url`/`identity`/`secret`) are `&str` -- a bare positional list that
 /// size is a transposition hazard (e.g. passing `identity` where `secret` is
@@ -224,41 +211,29 @@ impl SeerrClient {
         let base_url = normalize_api_base(base_url);
         let http = build_http_client(connect_timeout, request_timeout)?;
 
-        match method {
+        let client = |user_id, auth| SeerrClient {
+            inner: Arc::new(Inner {
+                base_url: base_url.clone(),
+                user_id,
+                http: http.clone(),
+                auth,
+            }),
+        };
+
+        let (user, auth) = match method {
             SeerrAuthMethod::ApiKey => {
-                let probe = SeerrClient {
-                    inner: Arc::new(Inner {
-                        base_url: base_url.clone(),
-                        user_id: 0,
-                        http: http.clone(),
-                        auth: AuthState::ApiKey(secret.to_string()),
-                    }),
-                };
+                let probe = client(0, AuthState::ApiKey(secret.to_string()));
                 let user = probe.fetch_me().await?;
-                let client = SeerrClient {
-                    inner: Arc::new(Inner {
-                        base_url,
-                        user_id: user.id,
-                        http,
-                        auth: AuthState::ApiKey(secret.to_string()),
-                    }),
-                };
-                Ok((client, user))
+                (user, AuthState::ApiKey(secret.to_string()))
             }
             SeerrAuthMethod::Jellyfin | SeerrAuthMethod::Local => {
                 let (cookie, user) =
                     Self::login_cookie(&http, &base_url, method, identity, secret).await?;
-                let client = SeerrClient {
-                    inner: Arc::new(Inner {
-                        base_url,
-                        user_id: user.id,
-                        http,
-                        auth: AuthState::cookie(method, identity, secret, Some(cookie)),
-                    }),
-                };
-                Ok((client, user))
+                let auth = AuthState::cookie(method, identity, secret, Some(cookie));
+                (user, auth)
             }
-        }
+        };
+        Ok((client(user.id, auth), user))
     }
 
     /// The same connection (user, credentials, current cookie) on a fresh HTTP client with
@@ -286,28 +261,24 @@ impl SeerrClient {
         identity: &str,
         secret: &str,
     ) -> Result<(String, User), SeerrError> {
-        let path = match method {
-            SeerrAuthMethod::Jellyfin => "/auth/jellyfin",
-            SeerrAuthMethod::Local => "/auth/local",
+        let (path, body) = match method {
+            SeerrAuthMethod::Jellyfin => (
+                "/auth/jellyfin",
+                serde_json::json!({"username": identity, "password": secret}),
+            ),
+            SeerrAuthMethod::Local => (
+                "/auth/local",
+                serde_json::json!({"email": identity, "password": secret}),
+            ),
             SeerrAuthMethod::ApiKey => {
                 return Err(SeerrError::Decode(
                     "login_cookie called with API_KEY method".to_string(),
                 ));
             }
         };
-        let url = format!("{base_url}{path}");
-        let builder = match method {
-            SeerrAuthMethod::Jellyfin => http.post(&url).json(&JellyfinAuthBody {
-                username: identity,
-                password: secret,
-            }),
-            SeerrAuthMethod::Local => http.post(&url).json(&LocalAuthBody {
-                email: identity,
-                password: secret,
-            }),
-            SeerrAuthMethod::ApiKey => unreachable!("handled above"),
-        };
-        let resp = builder
+        let resp = http
+            .post(format!("{base_url}{path}"))
+            .json(&body)
             .send()
             .await
             .map_err(|e| SeerrError::Transport(describe_error_chain(&e)))?;
@@ -321,8 +292,7 @@ impl SeerrClient {
     }
 
     async fn fetch_me(&self) -> Result<User, SeerrError> {
-        self.request_json(reqwest::Method::GET, "/auth/me", &[], None)
-            .await
+        self.get("/auth/me", &[]).await
     }
 
     fn attach_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -412,6 +382,19 @@ impl SeerrClient {
         read_json_capped(resp, path).await
     }
 
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, SeerrError> {
+        self.request_json(reqwest::Method::GET, path, query, None)
+            .await
+    }
+
+    async fn get_page<T: DeserializeOwned>(&self, path: &str, page: i64) -> Result<T, SeerrError> {
+        self.get(path, &[("page", page.to_string())]).await
+    }
+
     /// Like [`Self::request_json`], but a 404 means "no data" (`Ok(None)`) -- used by the ratings
     /// endpoints.
     async fn request_optional_json<T: DeserializeOwned>(
@@ -457,8 +440,7 @@ impl SeerrClient {
     }
 
     pub async fn public_settings(&self) -> Result<PublicSettings, SeerrError> {
-        self.request_json(reqwest::Method::GET, "/settings/public", &[], None)
-            .await
+        self.get("/settings/public", &[]).await
     }
 
     pub async fn search(
@@ -466,11 +448,9 @@ impl SeerrClient {
         query: &str,
         page: i64,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
+        self.get(
             "/search",
             &[("query", query.to_string()), ("page", page.to_string())],
-            None,
         )
         .await
     }
@@ -479,13 +459,7 @@ impl SeerrClient {
         &self,
         page: i64,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            "/discover/trending",
-            &[("page", page.to_string())],
-            None,
-        )
-        .await
+        self.get_page("/discover/trending", page).await
     }
 
     fn browse_query(page: i64, filters: &BrowseFilters, tv: bool) -> Vec<(&'static str, String)> {
@@ -515,11 +489,9 @@ impl SeerrClient {
         page: i64,
         filters: &BrowseFilters,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
+        self.get(
             "/discover/movies",
             &Self::browse_query(page, filters, false),
-            None,
         )
         .await
     }
@@ -529,59 +501,34 @@ impl SeerrClient {
         page: i64,
         filters: &BrowseFilters,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            "/discover/tv",
-            &Self::browse_query(page, filters, true),
-            None,
-        )
-        .await
+        self.get("/discover/tv", &Self::browse_query(page, filters, true))
+            .await
     }
 
     pub async fn discover_movies_upcoming(
         &self,
         page: i64,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            "/discover/movies/upcoming",
-            &[("page", page.to_string())],
-            None,
-        )
-        .await
+        self.get_page("/discover/movies/upcoming", page).await
     }
 
     pub async fn discover_tv_upcoming(
         &self,
         page: i64,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            "/discover/tv/upcoming",
-            &[("page", page.to_string())],
-            None,
-        )
-        .await
+        self.get_page("/discover/tv/upcoming", page).await
     }
 
     pub async fn genres_movie(&self) -> Result<Vec<Genre>, SeerrError> {
-        self.request_json(reqwest::Method::GET, "/genres/movie", &[], None)
-            .await
+        self.get("/genres/movie", &[]).await
     }
 
     pub async fn genres_tv(&self) -> Result<Vec<Genre>, SeerrError> {
-        self.request_json(reqwest::Method::GET, "/genres/tv", &[], None)
-            .await
+        self.get("/genres/tv", &[]).await
     }
 
     pub async fn movie_details(&self, tmdb_id: i64) -> Result<MovieDetails, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/movie/{tmdb_id}"),
-            &[],
-            None,
-        )
-        .await
+        self.get(&format!("/movie/{tmdb_id}"), &[]).await
     }
 
     pub async fn movie_similar(
@@ -589,13 +536,8 @@ impl SeerrClient {
         tmdb_id: i64,
         page: i64,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/movie/{tmdb_id}/similar"),
-            &[("page", page.to_string())],
-            None,
-        )
-        .await
+        self.get_page(&format!("/movie/{tmdb_id}/similar"), page)
+            .await
     }
 
     pub async fn movie_recommendations(
@@ -603,13 +545,8 @@ impl SeerrClient {
         tmdb_id: i64,
         page: i64,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/movie/{tmdb_id}/recommendations"),
-            &[("page", page.to_string())],
-            None,
-        )
-        .await
+        self.get_page(&format!("/movie/{tmdb_id}/recommendations"), page)
+            .await
     }
 
     /// `GET /movie/{id}/ratings`; 404 (no score) maps to `Ok(None)`.
@@ -619,8 +556,7 @@ impl SeerrClient {
     }
 
     pub async fn tv_details(&self, tmdb_id: i64) -> Result<TvDetails, SeerrError> {
-        self.request_json(reqwest::Method::GET, &format!("/tv/{tmdb_id}"), &[], None)
-            .await
+        self.get(&format!("/tv/{tmdb_id}"), &[]).await
     }
 
     pub async fn tv_similar(
@@ -628,13 +564,7 @@ impl SeerrClient {
         tmdb_id: i64,
         page: i64,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/tv/{tmdb_id}/similar"),
-            &[("page", page.to_string())],
-            None,
-        )
-        .await
+        self.get_page(&format!("/tv/{tmdb_id}/similar"), page).await
     }
 
     pub async fn tv_recommendations(
@@ -642,13 +572,8 @@ impl SeerrClient {
         tmdb_id: i64,
         page: i64,
     ) -> Result<ResultPage<MediaResult>, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/tv/{tmdb_id}/recommendations"),
-            &[("page", page.to_string())],
-            None,
-        )
-        .await
+        self.get_page(&format!("/tv/{tmdb_id}/recommendations"), page)
+            .await
     }
 
     /// `GET /tv/{id}/ratings`; same 404-as-None contract as [`Self::movie_ratings`].
@@ -658,64 +583,36 @@ impl SeerrClient {
     }
 
     pub async fn person_details(&self, person_id: i64) -> Result<PersonDetails, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/person/{person_id}"),
-            &[],
-            None,
-        )
-        .await
+        self.get(&format!("/person/{person_id}"), &[]).await
     }
 
     pub async fn person_combined_credits(
         &self,
         person_id: i64,
     ) -> Result<CombinedCredits, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/person/{person_id}/combined_credits"),
-            &[],
-            None,
-        )
-        .await
+        self.get(&format!("/person/{person_id}/combined_credits"), &[])
+            .await
     }
 
     pub async fn service_radarr_list(&self) -> Result<Vec<ServarrInstance>, SeerrError> {
-        self.request_json(reqwest::Method::GET, "/service/radarr", &[], None)
-            .await
+        self.get("/service/radarr", &[]).await
     }
 
     pub async fn service_radarr_detail(&self, id: i64) -> Result<ServiceDetail, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/service/radarr/{id}"),
-            &[],
-            None,
-        )
-        .await
+        self.get(&format!("/service/radarr/{id}"), &[]).await
     }
 
     pub async fn service_sonarr_list(&self) -> Result<Vec<ServarrInstance>, SeerrError> {
-        self.request_json(reqwest::Method::GET, "/service/sonarr", &[], None)
-            .await
+        self.get("/service/sonarr", &[]).await
     }
 
     pub async fn service_sonarr_detail(&self, id: i64) -> Result<ServiceDetail, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!("/service/sonarr/{id}"),
-            &[],
-            None,
-        )
-        .await
+        self.get(&format!("/service/sonarr/{id}"), &[]).await
     }
 
     /// `POST /request`; always creates (POST-vs-PUT decided by the caller,
     /// `core/ffi/src/seerr.rs::decide_request_action`).
-    pub async fn request_create(
-        &self,
-        body: RequestCreateBody,
-    ) -> Result<MediaRequest, SeerrError> {
+    pub async fn request_create(&self, body: RequestBody) -> Result<MediaRequest, SeerrError> {
         let json = serde_json::to_value(&body)
             .map_err(|e| SeerrError::Decode(format!("failed to encode request body: {e}")))?;
         self.request_json(reqwest::Method::POST, "/request", &[], Some(json))
@@ -726,7 +623,7 @@ impl SeerrClient {
     pub async fn request_update(
         &self,
         request_id: i64,
-        body: RequestUpdateBody,
+        body: RequestBody,
     ) -> Result<MediaRequest, SeerrError> {
         let json = serde_json::to_value(&body)
             .map_err(|e| SeerrError::Decode(format!("failed to encode request body: {e}")))?;
@@ -777,13 +674,7 @@ impl SeerrClient {
 
     /// `GET /discover/watchlist`: the session user's list, oldest first.
     pub async fn watchlist(&self, page: i64) -> Result<WatchlistPage, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
-            "/discover/watchlist",
-            &[("page", page.to_string())],
-            None,
-        )
-        .await
+        self.get_page("/discover/watchlist", page).await
     }
 
     /// Whether this connection acts as the API key's owner rather than the signed-in user.
@@ -797,15 +688,13 @@ impl SeerrClient {
     /// everyone's requests as "My Requests" -- so the filter is always sent.
     /// Under `API_KEY` the id is the key owner's, from `/auth/me`.
     pub async fn my_requests(&self, take: i64, skip: i64) -> Result<RequestsPage, SeerrError> {
-        self.request_json(
-            reqwest::Method::GET,
+        self.get(
             "/request",
             &[
                 ("take", take.to_string()),
                 ("skip", skip.to_string()),
                 ("requestedBy", self.inner.user_id.to_string()),
             ],
-            None,
         )
         .await
     }

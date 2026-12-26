@@ -19,10 +19,18 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import coil.Coil
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +39,7 @@ import tv.jellybeam.AppGraph
 import tv.jellybeam.ProvideAccent
 import tv.jellybeam.MainActivity
 import tv.jellybeam.perf.PerfLog
+import tv.jellybeam.ui.music.AMBIENT_PAUSED_RELEASE_MS
 import uniffi.jellybeam_core.AccountIdentity
 
 /**
@@ -92,6 +101,20 @@ internal val authorizationRecoveryCoordinator = AuthorizationRecoveryCoordinator
 
 /** What [PlaybackActivity.onNewIntent] does with an intent: bring forward only, swap the item, or hand it to the Watch Together group. */
 internal enum class NewIntentAction { Expand, Replace, Group }
+
+/**
+ * docs/17 §3: whether the player keeps the screen on; a pause held for [AMBIENT_PAUSED_RELEASE_MS] hands it back to the
+ * system's timeout and screensaver, the music rule (docs/29 §6 M2). Repeats of one value never restart the count.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun screenKeptOn(paused: Flow<Boolean>): Flow<Boolean> =
+    paused.distinctUntilChanged().transformLatest { isPaused ->
+        emit(true)
+        if (isPaused) {
+            delay(AMBIENT_PAUSED_RELEASE_MS)
+            emit(false)
+        }
+    }.distinctUntilChanged()
 
 /**
  * docs/05 external, docs/17 §2: the same item as the live session with no start extra just expands;
@@ -224,15 +247,22 @@ class PlaybackActivity : ComponentActivity() {
         // Obtained here, not in the Composable, so onStop/onDestroy reach the same instance.
         viewModel = ViewModelProvider(
             this,
-            PlaybackViewModelFactory(
-                AppGraph.gateway, AppGraph.playerHolder, itemId, startFromBeginning, AppGraph.strings, AppGraph.trickplayFetcher, forGroup, startMs,
-                queueOf(intent), tracksOf(intent),
-            ),
+            viewModelFactory {
+                initializer {
+                    PlaybackViewModel(AppGraph.gateway, AppGraph.playerHolder, itemId, AppGraph.strings, startFromBeginning = startFromBeginning,
+                        sheetFetcher = AppGraph.trickplayFetcher, forGroup = forGroup, startMs = startMs, remoteQueue = queueOf(intent), trackRequest = tracksOf(intent))
+                }
+            },
         )[PlaybackViewModel::class.java]
         // docs/28 §4: a recreated Activity keeps its view model's port, or its solo playback once it left the group.
         if (forGroup && savedInstanceState == null) attachToGroup()
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // docs/17 §3: this collector is the window's only keep-screen-on writer, for the Activity's whole life.
+        lifecycleScope.launch {
+            screenKeptOn(viewModel.state.map { it.isPaused }).collect { on ->
+                if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
 
         // Feeds PipController's clamped aspect from every reported video size; removed in onDestroy
         AppGraph.playerHolder.addListener(videoSizeListener)
@@ -299,7 +329,6 @@ class PlaybackActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         playbackUiInitJob?.cancel()
         playbackUiInitJob = null
         mediaSessionInitJob?.cancel()

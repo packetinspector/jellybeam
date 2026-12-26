@@ -223,11 +223,7 @@ internal fun mixShown(pending: MusicFlow.Pending, seed: MixSeedFfi, waitedMs: Lo
 /** docs/29 §9 I1: [after] holds a session newly minted from an Instant Mix, so Now Playing opens on it. */
 internal fun mixStarted(before: MusicFlow, after: MusicFlow): Boolean {
     if (after.lastSid == before.lastSid) return false
-    val session = when (val phase = after.phase) {
-        MusicFlow.Phase.Idle -> return false
-        is MusicFlow.Phase.Starting -> phase.session
-        is MusicFlow.Phase.Active -> phase.session
-    }
+    val session = after.session ?: return false
     return session.sid == after.lastSid && session.source is MusicSource.Mix
 }
 

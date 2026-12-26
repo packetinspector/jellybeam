@@ -151,4 +151,13 @@ class SkipSelectRoutingTest {
         assertEquals(SelectRoute.REVEAL_OSD, route(segmentShown = hiddenPill))
         assertEquals(PillFocusMove.NONE, SkipSelectRouting.pillFocusMove(Key.DirectionUp, true, false, hiddenPill))
     }
+
+    @Test
+    fun `a held Select or Menu acts once and arrows still repeat`() {
+        for (key in listOf(Key.DirectionCenter, Key.Enter, Key.Menu)) {
+            assertFalse(SkipSelectRouting.swallowsRepeat(key, 0))
+            assertTrue(SkipSelectRouting.swallowsRepeat(key, 1))
+        }
+        assertFalse(SkipSelectRouting.swallowsRepeat(Key.DirectionRight, 5))
+    }
 }

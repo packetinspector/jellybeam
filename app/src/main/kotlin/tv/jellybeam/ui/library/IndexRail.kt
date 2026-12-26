@@ -84,6 +84,8 @@ internal fun IndexRail(
     isTop: Boolean,
     originKey: String?,
     columns: Int,
+    /** docs/16 §4.4: `false` while the grid has no card, so the rail can't take focus it has nowhere to send. */
+    enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val focusGate = LocalFocusGate.current
@@ -172,12 +174,7 @@ internal fun IndexRail(
                         true
                     }
                     // A jump still in flight would scroll to its own target after focus lands.
-                    Key.DirectionLeft -> {
-                        jumpJob?.cancel()
-                        focusGridEntry(entries.getOrNull(railIndex), scope, viewModel, gridState, memory, focusGate, columns)
-                        true
-                    }
-                    in RAIL_SELECT_KEYS -> {
+                    Key.DirectionLeft, in RAIL_SELECT_KEYS -> {
                         jumpJob?.cancel()
                         focusGridEntry(entries.getOrNull(railIndex), scope, viewModel, gridState, memory, focusGate, columns)
                         true
@@ -186,7 +183,7 @@ internal fun IndexRail(
                     else -> false
                 }
             }
-            .focusable(),
+            .focusable(enabled = enabled),
     ) {
         Column(
             modifier = Modifier.fillMaxHeight(),

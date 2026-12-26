@@ -1,5 +1,8 @@
 package tv.jellybeam.ui.cards
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import tv.jellybeam.AppForeground
 import tv.jellybeam.AppGraph
@@ -9,7 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /** [PreloadOnDwell]'s sustained-focus threshold before it fires a preload. */
@@ -21,8 +24,8 @@ const val PRELOAD_DWELL_MILLIS: Long = 400L
  */
 const val PRELOAD_REARM_MILLIS: Long = 30_000L
 
-/** Fires per focus, first included: ~2.5 min covers reading a synopsis, and an idle screen then stops
- * asking the server (zero idle cost); a later Play just negotiates as usual.
+/** Fires per focus or return to it, first included: ~2.5 min covers reading a synopsis, and an idle
+ * screen then stops asking the server (zero idle cost); a later Play just negotiates as usual.
  */
 const val PRELOAD_MAX_FIRES: Int = 6
 
@@ -116,14 +119,23 @@ class PreloadOnDwell(
 
     /** Fires up to [maxFires] times, [reArmMillis] apart: the caller has already set [firedForItemId];
      * cancelled (by [cancelPending]) on unfocus or a switch to a different item.
-     * Each fire waits for [AppForeground.browsing], so a card left focused behind the launcher or
-     * the player does not keep negotiating.
+     * Fires only while [AppForeground.browsing], so a card left focused behind the launcher or the
+     * player does not keep negotiating. Each return starts over after the dwell: a Play from here
+     * consumed the answer, and someone is at the screen; the core ignores a call while an unused
+     * answer is fresh.
      */
     private suspend fun reArmLoop(itemId: String) {
-        repeat(maxFires) {
-            snapshotFlow { AppForeground.browsing.value }.first { it }
-            gateway.preloadPlayback(itemId)
-            delay(reArmMillis)
+        var returning = false
+        snapshotFlow { AppForeground.browsing.value }.collectLatest { browsing ->
+            if (!browsing) {
+                returning = true
+                return@collectLatest
+            }
+            if (returning) delay(dwellMillis)
+            repeat(maxFires) {
+                gateway.preloadPlayback(itemId)
+                delay(reArmMillis)
+            }
         }
     }
 
@@ -136,9 +148,35 @@ class PreloadOnDwell(
         }
     }
 
+    /** docs/18 §3: a focused control now plays [to] instead of [from], with no focus event to say so. */
+    fun onRetargeted(from: String?, to: String?) {
+        from?.let(::onCardUnfocused)
+        to?.let(::onPlayableFocused)
+    }
+
     private fun cancelPending() {
         pendingJob?.cancel()
         pendingJob = null
         pendingItemId = null
+    }
+}
+
+/** [itemId] when a card of [itemType] plays on click, else `null`. */
+internal fun preloadTarget(itemId: String, itemType: String): String? = itemId.takeIf { itemType in PRELOAD_PLAYABLE_ITEM_TYPES }
+
+/**
+ * docs/18 §3: a refresh can change what a control plays while it keeps focus; its own focus events
+ * cover every other start and stop. [focused] is also read before the change applies, since the
+ * change itself can take the focus away.
+ */
+@Composable
+internal fun RetargetPreload(itemId: String?, focused: () -> Boolean) {
+    val wasFocused = focused()
+    val shown = remember { arrayOf(itemId) }
+    SideEffect {
+        val from = shown[0]
+        if (from == itemId) return@SideEffect
+        shown[0] = itemId
+        PreloadOnDwell.default.onRetargeted(from.takeIf { wasFocused }, itemId.takeIf { focused() })
     }
 }

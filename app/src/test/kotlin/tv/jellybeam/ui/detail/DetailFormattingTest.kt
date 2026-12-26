@@ -178,38 +178,6 @@ class DetailFormattingTest {
         assertNull(DetailFormatting.movieMetaLine(strings, null, null))
     }
 
-    // -- seriesMetaLine ---------------------------------------------------
-
-    @Test
-    fun `seriesMetaLine never shows runtime and never shows a placeholder 0 seasons`() {
-        assertEquals("2020", DetailFormatting.seriesMetaLine(strings, 2020, seasonCount = 0))
-    }
-
-    @Test
-    fun `seriesMetaLine joins the year range and season count for a Continuing series`() {
-        assertEquals("2020–  ·  3 seasons", DetailFormatting.seriesMetaLine(strings, 2020, seasonCount = 3, status = "Continuing"))
-    }
-
-    @Test
-    fun `seriesMetaLine singularizes one season`() {
-        assertEquals("2020–  ·  1 season", DetailFormatting.seriesMetaLine(strings, 2020, seasonCount = 1, status = "Continuing"))
-    }
-
-    @Test
-    fun `seriesMetaLine shows a real end-year range once ItemDetail resolves one`() {
-        assertEquals("2020–2023  ·  3 seasons", DetailFormatting.seriesMetaLine(strings, 2020, seasonCount = 3, endYear = 2023, status = "Ended"))
-    }
-
-    @Test
-    fun `seriesMetaLine with no year shows the season count alone`() {
-        assertEquals("3 seasons", DetailFormatting.seriesMetaLine(strings, null, seasonCount = 3))
-    }
-
-    @Test
-    fun `seriesMetaLine is null with neither a year nor loaded seasons`() {
-        assertNull(DetailFormatting.seriesMetaLine(strings, null, seasonCount = 0))
-    }
-
     // -- yearRangeLabel ----------------------------------------------------
 
     @Test
@@ -335,7 +303,7 @@ class DetailFormattingTest {
         assertEquals(DetailFormatting.PrimaryAction.None, DetailFormatting.resolvePrimaryAction(strings, series, null))
     }
 
-    // -- defaultSeason / seasonsWithSpecialsLast --------------------------
+    // -- defaultSeason ----------------------------------------------------
 
     @Test
     fun `defaultSeason skips a Specials season named exactly Specials`() {
@@ -360,24 +328,6 @@ class DetailFormattingTest {
     @Test
     fun `defaultSeason is null for an empty season list`() {
         assertNull(DetailFormatting.defaultSeason(emptyList()))
-    }
-
-    @Test
-    fun `seasonsWithSpecialsLast moves Specials to the end and keeps the rest in order`() {
-        val specials = testCard(id = "s0", itemType = "Season", indexNumber = 0, name = "Specials")
-        val season1 = testCard(id = "s1", itemType = "Season", indexNumber = 1, name = "Season 1")
-        val season2 = testCard(id = "s2", itemType = "Season", indexNumber = 2, name = "Season 2")
-
-        val ordered = DetailFormatting.seasonsWithSpecialsLast(listOf(specials, season1, season2))
-
-        assertEquals(listOf("s1", "s2", "s0"), ordered.map { it.id })
-    }
-
-    @Test
-    fun `seasonsWithSpecialsLast is a no-op when there's no Specials season`() {
-        val season1 = testCard(id = "s1", itemType = "Season", indexNumber = 1)
-        val season2 = testCard(id = "s2", itemType = "Season", indexNumber = 2)
-        assertTrue(DetailFormatting.seasonsWithSpecialsLast(listOf(season1, season2)) == listOf(season1, season2))
     }
 
     // -- resolveResumeSeason (series page resume-season preselection) ----
@@ -696,80 +646,6 @@ class DetailFormattingTest {
         assertEquals(DetailFormatting.SpecWeight.NOTABLE, fields.single().weight)
     }
 
-    // -- detailsFooterFields / detailsFooterLine ------------------------------
-
-    @Test
-    fun `detailsFooterFields orders genres, studios, rating, then year for a Movie`() {
-        val fields = DetailFormatting.detailsFooterFields(
-            itemType = "Movie",
-            genres = listOf("Comedy", "Drama"),
-            studios = listOf("Studio One"),
-            officialRating = "PG-13",
-            productionYear = 2020,
-            endYear = null,
-            status = null,
-        )
-        assertEquals(listOf("Comedy, Drama", "Studio One", "PG-13", "2020"), fields)
-    }
-
-    @Test
-    fun `detailsFooterFields never shows genres for a Series`() {
-        val fields = DetailFormatting.detailsFooterFields(
-            itemType = "Series",
-            genres = listOf("Comedy"),
-            studios = emptyList(),
-            officialRating = null,
-            productionYear = 2020,
-            endYear = 2023,
-            status = "Ended",
-        )
-        assertEquals(listOf("2020–2023"), fields)
-    }
-
-    @Test
-    fun `detailsFooterFields drops every empty field rather than placeholdering it`() {
-        assertTrue(
-            DetailFormatting.detailsFooterFields(
-                itemType = "Movie",
-                genres = emptyList(),
-                studios = emptyList(),
-                officialRating = null,
-                productionYear = null,
-                endYear = null,
-                status = null,
-            ).isEmpty(),
-        )
-    }
-
-    @Test
-    fun `detailsFooterLine joins fields with the spec separator, uppercased`() {
-        val line = DetailFormatting.detailsFooterLine(
-            itemType = "Movie",
-            genres = listOf("Comedy"),
-            studios = listOf("Studio One"),
-            officialRating = "pg-13",
-            productionYear = 2020,
-            endYear = null,
-            status = null,
-        )
-        assertEquals("COMEDY │ STUDIO ONE │ PG-13 │ 2020", line)
-    }
-
-    @Test
-    fun `detailsFooterLine is null when every field is absent`() {
-        assertNull(
-            DetailFormatting.detailsFooterLine(
-                itemType = "Movie",
-                genres = emptyList(),
-                studios = emptyList(),
-                officialRating = null,
-                productionYear = null,
-                endYear = null,
-                status = null,
-            ),
-        )
-    }
-
     // -- castMembers ---------------------------------------------------------
 
     @Test
@@ -929,7 +805,7 @@ class DetailFormattingTest {
         assertNull(DetailFormatting.runtimeAndDateLine(strings, null, null, locale = Locale.US))
     }
 
-    // -- episodeEyebrow / episodeHeaderLine -----------------------------------
+    // -- episodeEyebrow / episodeHeaderItems -----------------------------------
 
     @Test
     fun `episodeEyebrow joins series name and season-episode label`() {
@@ -947,20 +823,7 @@ class DetailFormattingTest {
     }
 
     @Test
-    fun `episodeHeaderLine joins year, runtime, rating and genres`() {
-        assertEquals(
-            "2014  ·  20m  ·  TV-PG  ·  Comedy, Romance",
-            DetailFormatting.episodeHeaderLine(strings, 2014, 20 * 60 * 10_000_000L, "TV-PG", listOf("Comedy", "Romance")),
-        )
-    }
-
-    @Test
-    fun `episodeHeaderLine omits every absent part rather than placeholdering it`() {
-        assertNull(DetailFormatting.episodeHeaderLine(strings, null, null, null, emptyList()))
-    }
-
-    @Test
-    fun `episodeHeaderItems is the same parts episodeHeaderLine joins, unjoined`() {
+    fun `episodeHeaderItems is year, runtime, rating and genres, omitting every absent part`() {
         assertEquals(
             listOf("2014", "20m", "TV-PG", "Comedy, Romance"),
             DetailFormatting.episodeHeaderItems(strings, 2014, 20 * 60 * 10_000_000L, "TV-PG", listOf("Comedy", "Romance")),
@@ -968,44 +831,23 @@ class DetailFormattingTest {
         assertEquals(emptyList<String>(), DetailFormatting.episodeHeaderItems(strings, null, null, null, emptyList()))
     }
 
-    // -- seriesHeaderLine ------------------------------------------------------
+    // -- seriesHeaderItems ------------------------------------------------------
 
     @Test
-    fun `seriesHeaderLine joins year range, season and episode counts, rating and up to two genres`() {
+    fun `seriesHeaderItems singularizes a single season and episode`() {
         assertEquals(
-            "2007–2019  ·  13 seasons  ·  279 episodes  ·  TV-PG  ·  Comedy, Drama",
-            DetailFormatting.seriesHeaderLine(strings,
-                productionYear = 2007,
-                endYear = 2019,
-                status = "Ended",
-                seasonCount = 13,
-                episodeCount = 279,
-                officialRating = "TV-PG",
-                genres = listOf("Comedy", "Drama", "Family"),
-            ),
+            listOf("2020", "1 season", "1 episode"),
+            DetailFormatting.seriesHeaderItems(strings, 2020, null, null, 1, 1, null, emptyList()),
         )
     }
 
     @Test
-    fun `seriesHeaderLine singularizes a single season and episode`() {
-        assertEquals(
-            "2020  ·  1 season  ·  1 episode",
-            DetailFormatting.seriesHeaderLine(strings, 2020, null, null, 1, 1, null, emptyList()),
-        )
+    fun `seriesHeaderItems omits season and episode counts before ItemDetail resolves them`() {
+        assertEquals(listOf("2020"), DetailFormatting.seriesHeaderItems(strings, 2020, null, null, null, null, null, emptyList()))
     }
 
     @Test
-    fun `seriesHeaderLine omits season and episode counts before ItemDetail resolves them`() {
-        assertEquals("2020", DetailFormatting.seriesHeaderLine(strings, 2020, null, null, null, null, null, emptyList()))
-    }
-
-    @Test
-    fun `seriesHeaderLine is null when every part is absent`() {
-        assertNull(DetailFormatting.seriesHeaderLine(strings, null, null, null, null, null, null, emptyList()))
-    }
-
-    @Test
-    fun `seriesHeaderItems is the same parts seriesHeaderLine joins, unjoined`() {
+    fun `seriesHeaderItems is year range, season and episode counts, rating and up to two genres`() {
         assertEquals(
             listOf("2007–2019", "13 seasons", "279 episodes", "TV-PG", "Comedy, Drama"),
             DetailFormatting.seriesHeaderItems(strings,
@@ -1021,33 +863,23 @@ class DetailFormattingTest {
         assertEquals(emptyList<String>(), DetailFormatting.seriesHeaderItems(strings, null, null, null, null, null, null, emptyList()))
     }
 
-    // -- seasonSummaryLine -------------------------------------------------
+    // -- seasonSummaryItems -------------------------------------------------
 
     @Test
-    fun `seasonSummaryLine uppercases the season name and counts watched episodes`() {
+    fun `seasonSummaryItems uppercases the season name and counts watched episodes`() {
         val watched1 = testCard(id = "e1", itemType = "Episode", played = true)
         val watched2 = testCard(id = "e2", itemType = "Episode", played = true)
         val unwatched = testCard(id = "e3", itemType = "Episode", played = false)
         assertEquals(
-            "SEASON 1 · 3 EPISODES · 2 WATCHED",
-            DetailFormatting.seasonSummaryLine(strings, "Season 1", listOf(watched1, watched2, unwatched)),
+            listOf("SEASON 1", "3 EPISODES", "2 WATCHED"),
+            DetailFormatting.seasonSummaryItems(strings, "Season 1", listOf(watched1, watched2, unwatched)),
         )
     }
 
     @Test
-    fun `seasonSummaryLine handles zero watched episodes`() {
+    fun `seasonSummaryItems handles zero watched episodes`() {
         val unwatched = testCard(id = "e1", itemType = "Episode", played = false)
-        assertEquals("SPECIALS · 1 EPISODE · 0 WATCHED", DetailFormatting.seasonSummaryLine(strings, "Specials", listOf(unwatched)))
-    }
-
-    @Test
-    fun `seasonSummaryItems is the same three parts seasonSummaryLine joins, unjoined`() {
-        val watched = testCard(id = "e1", itemType = "Episode", played = true)
-        val unwatched = testCard(id = "e2", itemType = "Episode", played = false)
-        assertEquals(
-            listOf("SEASON 1", "2 EPISODES", "1 WATCHED"),
-            DetailFormatting.seasonSummaryItems(strings, "Season 1", listOf(watched, unwatched)),
-        )
+        assertEquals(listOf("SPECIALS", "1 EPISODE", "0 WATCHED"), DetailFormatting.seasonSummaryItems(strings, "Specials", listOf(unwatched)))
     }
 
     // -- showSeasonsLabel (§D.5 season-selector one-row fix) --------------

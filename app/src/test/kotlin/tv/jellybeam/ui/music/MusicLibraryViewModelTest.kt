@@ -1,11 +1,15 @@
 package tv.jellybeam.ui.music
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import androidx.lifecycle.ViewModelStore
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -232,6 +236,71 @@ class MusicLibraryViewModelTest {
         gate.complete(Unit)
         val tiles = (vm.state.value.items as TabItems.Genres).tiles
         assertEquals(listOf("Rock" to false, "Jazz" to true), tiles.map { it.name to (it.art != ArtSource.None) })
+    }
+
+    /** docs/29 §7: a track start refreshes the tab, which must not fetch every genre's art again. */
+    @Test
+    fun `a refresh reads genre art only for a new genre, a return to the tab reads it again`() = runTest {
+        val gateway = gateway(saved = "MusicGenre").apply {
+            musicGenresResult = listOf(MusicGenreRow("Rock", 2uL, 9uL))
+            musicGenresLiveResult = listOf(LiveMusicGenre("g1", "Rock", "tag1"))
+        }
+        val vm = MusicLibraryViewModel(gateway, view, persist).also { it.setActive(true) }
+        val reads = { gateway.musicGenresLiveCalls.size }
+        val shown = { (vm.state.value.items as TabItems.Genres).tiles.map { it.art != ArtSource.None } }
+        assertEquals(1, reads())
+        fun refresh() {
+            gateway.emitChange(ChangeEvent.Upserted(ids = listOf("al1"), libraryId = null))
+            testScheduler.advanceTimeBy(1_000)
+        }
+        refresh()
+        assertEquals(1, reads())
+        assertEquals(listOf(true), shown())
+        gateway.musicGenresResult = listOf(MusicGenreRow("Rock", 2uL, 9uL), MusicGenreRow("Jazz", 1uL, 4uL))
+        refresh()
+        assertEquals(2, reads())
+        // One that left and came back has no art to keep.
+        gateway.musicGenresResult = listOf(MusicGenreRow("Jazz", 1uL, 4uL))
+        refresh()
+        gateway.musicGenresResult = listOf(MusicGenreRow("Rock", 2uL, 9uL), MusicGenreRow("Jazz", 1uL, 4uL))
+        refresh()
+        assertEquals(3, reads())
+        assertEquals(true, shown().first())
+        vm.selectTab(MusicTab.Albums)
+        vm.selectTab(MusicTab.Genres)
+        assertEquals(4, reads())
+        assertEquals(true, shown().first())
+    }
+
+    /** A library refresh in the middle of an A–Z jump must not swallow the press. */
+    @Test
+    fun `a rail jump goes on after a refresh cancelled its page`() = runTest {
+        val gateway = gateway(albumCount = 350)
+        val vm = MusicLibraryViewModel(gateway, view, persist).also { it.setActive(true) }
+        val held = CompletableDeferred<Unit>().also { gateway.libraryGridGate = it }
+        val jump = launch { vm.loadThrough(250) }
+        runCurrent()
+        gateway.libraryGridGate = null
+        vm.retry()
+        runCurrent()
+        assertTrue("the jump ends", jump.isCompleted)
+        assertTrue("row 250 is held", vm.state.value.items!!.size > 250)
+        held.complete(Unit)
+    }
+
+    @Test
+    fun `a rail jump gives up when the refresh it waited for fails`() = runTest {
+        val gateway = gateway(albumCount = 350)
+        val vm = MusicLibraryViewModel(gateway, view, persist).also { it.setActive(true) }
+        val held = CompletableDeferred<Unit>().also { gateway.libraryGridGate = it }
+        val jump = launch { vm.loadThrough(250) }
+        runCurrent()
+        gateway.libraryGridGate = null
+        gateway.libraryGridFails = true
+        vm.retry()
+        runCurrent()
+        assertTrue("the jump ends", jump.isCompleted)
+        held.complete(Unit)
     }
 }
 

@@ -285,7 +285,7 @@ class ChangeRefreshSchedulerTest {
         var refreshCount = 0
         val job = Job(coroutineContext[Job])
         val scope = CoroutineScope(UnconfinedTestDispatcher(testScheduler) + job)
-        ChangeRefreshScheduler(scope, bus, active, refresh = { refreshCount++ }, affects = { id -> checked += id; gate.await(); true })
+        ChangeRefreshScheduler(scope, bus, active, refresh = { refreshCount++ }, affects = { id -> checked += id; gate.await(); id == 19 })
         try {
             runCurrent()
             repeat(20) { bus.tryEmit(it) }
@@ -294,6 +294,35 @@ class ChangeRefreshSchedulerTest {
 
             assertEquals("every one of the 20 ids reached the relevance check", (0 until 20).toSet(), checked)
             assertTrue("and the burst refreshed", refreshCount >= 1)
+        } finally {
+            job.cancel()
+        }
+    }
+
+    @Test
+    fun `a hidden screen that already owes a refresh asks no more relevance checks, and still refreshes once when shown`() = runTest {
+        val events = MutableSharedFlow<Int>(extraBufferCapacity = 64)
+        val active = MutableStateFlow(false)
+        val checked = mutableListOf<Int>()
+        var refreshCount = 0
+        val (scope, job) = newSchedulerScope()
+        ChangeRefreshScheduler(scope, events, active, refresh = { refreshCount++ }, affects = { checked += it; it > 0 })
+        try {
+            runCurrent()
+            for (id in 0..9) {
+                events.tryEmit(id)
+                runCurrent()
+            }
+            assertEquals("asked until one mattered", listOf(0, 1), checked)
+            active.value = true
+            runCurrent()
+            assertEquals(1, refreshCount)
+            advanceTimeBy(501)
+            runCurrent()
+            events.tryEmit(10)
+            runCurrent()
+            assertEquals("asked again once nothing is owed", listOf(0, 1, 10), checked)
+            assertEquals(2, refreshCount)
         } finally {
             job.cancel()
         }

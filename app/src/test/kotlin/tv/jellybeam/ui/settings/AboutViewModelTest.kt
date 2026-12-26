@@ -106,7 +106,6 @@ class AboutViewModelTest {
 
         assertEquals(sampleDetails(), viewModel.state.value.details)
         assertTrue(viewModel.state.value.detailsFailed)
-        assertFalse(viewModel.state.value.isRefreshing)
     }
 
     @Test
@@ -117,7 +116,6 @@ class AboutViewModelTest {
 
         val viewModel = AboutViewModel(gateway)
 
-        assertFalse(viewModel.state.value.isRefreshing)
         assertEquals("https://jellyfin.example.test", viewModel.state.value.snapshot?.serverUrl)
         assertEquals(sampleDetails(), viewModel.state.value.details)
         assertFalse(viewModel.state.value.detailsFailed)

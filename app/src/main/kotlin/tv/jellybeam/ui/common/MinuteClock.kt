@@ -10,10 +10,10 @@ import kotlinx.coroutines.delay
 
 /**
  * Epoch millis, re-read on each wall-clock minute boundary so a clock never accumulates drift; while [active] is
- * false no timer runs and the last value holds, so a hidden screen costs nothing.
+ * false (by default, on a covered layer) no timer runs and the last value holds, so a hidden screen costs nothing.
  */
 @Composable
-fun rememberMinuteClock(active: Boolean = true): Long {
+fun rememberMinuteClock(active: Boolean = LocalLayerShown.current): Long {
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(active) {
         while (active) {

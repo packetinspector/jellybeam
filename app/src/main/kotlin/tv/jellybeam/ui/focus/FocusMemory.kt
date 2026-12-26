@@ -1,6 +1,7 @@
 package tv.jellybeam.ui.focus
 
 import android.util.Log
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -459,4 +460,12 @@ private class FocusKeyNode(
     override fun onFocusEvent(focusState: FocusState) {
         memory.noteFocusEvent(key, focusState.hasFocus)
     }
+}
+
+/** docs/15 §5: scrolls to the item keyed "[prefix]<id>" as [key] names it; `false` when [key] has another prefix or no item matches. */
+internal suspend fun <T> LazyListState.scrollToKey(key: String, prefix: String, items: List<T>, id: (T) -> String?): Boolean {
+    if (!key.startsWith(prefix)) return false
+    val index = items.indexOfFirst { id(it) == key.removePrefix(prefix) }
+    if (index >= 0) scrollToItem(index)
+    return index >= 0
 }

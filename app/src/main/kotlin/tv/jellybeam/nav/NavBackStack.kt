@@ -33,13 +33,9 @@ class NavBackStack private constructor(
         val appendedIds = ids + nextId
         if (appended.size <= MAX_RETAINED_ENTRIES) return NavBackStack(appended, appendedIds, nextId + 1)
         // Root is the escape hatch; drop the oldest intermediate entry rather than retain another
-        // full layer.
-        val keep = MAX_RETAINED_ENTRIES - 1
-        return NavBackStack(
-            listOf(appended.first()) + appended.drop(1).takeLast(keep),
-            listOf(appendedIds.first()) + appendedIds.drop(1).takeLast(keep),
-            nextId + 1,
-        )
+        // full layer. A watch-together lobby stays, since dropping it leaves its group (docs/28 §3.4).
+        val drop = (1..entries.lastIndex).first { entries[it] !is Screen.WatchTogether }
+        return NavBackStack(appended.filterIndexed { i, _ -> i != drop }, appendedIds.filterIndexed { i, _ -> i != drop }, nextId + 1)
     }
 
     fun replace(screen: Screen): NavBackStack = NavBackStack(entries.dropLast(1) + screen, ids, nextId)
@@ -75,11 +71,6 @@ class NavBackStack private constructor(
  * push), false for a SignIn-rooted stack. Pulled out as an extension so it's JVM-testable.
  */
 val NavBackStack.isHomeRooted: Boolean get() = entries.first() == Screen.Home
-
-/** Whether Home is visible/focusable now, vs merely retained under a pushed screen. Only meaningful
- * when [isHomeRooted].
- */
-val NavBackStack.isHomeVisible: Boolean get() = current == Screen.Home
 
 /**
  * Stable per-entry composition identity, independent of [Screen]'s own data-class equality

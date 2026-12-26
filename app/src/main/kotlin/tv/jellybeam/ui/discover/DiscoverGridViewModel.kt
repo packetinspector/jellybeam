@@ -1,7 +1,6 @@
 package tv.jellybeam.ui.discover
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import tv.jellybeam.data.CoreGateway
 import tv.jellybeam.data.displayMessage
@@ -190,18 +189,5 @@ class DiscoverGridViewModel(
         /** No-growth pages in a row before automatic paging pauses for a user scroll (docs/14):
          * eight is 160 server-default items of pure repeats. */
         const val MAX_CONSECUTIVE_EMPTY_PAGES = 8
-    }
-}
-
-class DiscoverGridViewModelFactory(
-    private val gateway: CoreGateway,
-    private val strings: UiStrings,
-    private val kind: SeerrBrowseKind,
-    private val initialGenre: SeerrGenre? = null,
-) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        require(modelClass.isAssignableFrom(DiscoverGridViewModel::class.java))
-        return DiscoverGridViewModel(gateway, strings, kind, initialGenre) as T
     }
 }

@@ -187,6 +187,15 @@ class PlaybackOsdControllerTest {
     }
 
     @Test
+    fun `a member's pause reveals once the group's paused state arrives after the player's pause`() {
+        controller.hide()
+        controller.onPausedChanged(true, SyncPlayPhase.PLAYING)
+        assertFalse(controller.isVisible)
+        controller.onPausedChanged(true, SyncPlayPhase.PAUSED)
+        assertTrue(controller.isVisible)
+    }
+
+    @Test
     fun `twenty-two hidden group seeks leave the OSD hidden throughout`() {
         controller.hide()
         repeat(22) { tap ->

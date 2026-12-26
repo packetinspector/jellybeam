@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -57,6 +58,7 @@ import tv.jellybeam.R
 import tv.jellybeam.i18n.uppercaseUi
 import tv.jellybeam.ui.cards.CardFormatting
 import tv.jellybeam.ui.common.Glyph
+import tv.jellybeam.ui.cards.PreloadOnDwell
 import tv.jellybeam.ui.common.PlayGlyph
 import tv.jellybeam.ui.common.QueueGlyph
 import tv.jellybeam.ui.common.ReplayGlyph
@@ -119,6 +121,14 @@ private fun BoardRowItem(row: BoardRow, env: QvEnv) {
     // docs/32 §1.10: opening the row, or a new episode or kind on it, starts at the first button.
     var button by remember(row.item.id, row.kind, open) { mutableIntStateOf(0) }
     val caret = if (button < row.buttons.size) button else 0
+    // docs/18 §3: resting on a button that plays negotiates ahead of the press, as Classic's cards do.
+    val playId = if (focused) row.buttons.getOrNull(caret)?.action?.let(row::itemOf)?.id else null
+    if (playId != null) {
+        DisposableEffect(playId) {
+            PreloadOnDwell.default.onPlayableFocused(playId)
+            onDispose { PreloadOnDwell.default.onCardUnfocused(playId) }
+        }
+    }
     OwnDrawerLeft(focused && caret > 0)
     BackHandler(enabled = env.backEnabled && focused && caret > 0) { button = 0 }
     val frameHeight = with(LocalDensity.current) { frameOf(row.kind).height.px.toPx() }
@@ -257,7 +267,7 @@ private fun glyphFor(action: RowAction, index: Int): Glyph = when (action) {
 }
 
 /** The episode or movie [action] plays: Resume and Restart play the row's own item. */
-private fun BoardRow.itemOf(action: RowAction): Card? = when (action) {
+internal fun BoardRow.itemOf(action: RowAction): Card? = when (action) {
     RowAction.Resume, RowAction.FromStart -> item
     is RowAction.Play -> action.item
     is RowAction.RandomEpisode, is RowAction.Details -> null

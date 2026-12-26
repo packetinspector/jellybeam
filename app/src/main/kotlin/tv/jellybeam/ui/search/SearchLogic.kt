@@ -60,9 +60,9 @@ private const val DISCOVER_MIN_QUERY_LENGTH = 2
 
 fun discoverQueryReady(query: String): Boolean = query.trim().length >= DISCOVER_MIN_QUERY_LENGTH
 
-/** "No matches" only once both sides have settled empty; a Seerr failure shows its own line instead. */
-fun showNoMatches(query: String, librarySearching: Boolean, library: List<Card>, discover: DiscoverSection): Boolean =
-    query.isNotBlank() && !librarySearching && library.isEmpty() && discover == DiscoverSection.Hidden
+/** "No matches" only once both sides have settled empty, the library for this very query ([answered]); a Seerr failure shows its own line instead. */
+fun showNoMatches(query: String, answered: String?, library: List<Card>, discover: DiscoverSection): Boolean =
+    query.isNotBlank() && answered == query && library.isEmpty() && discover == DiscoverSection.Hidden
 
 /** docs/29 §9 K1: Search's result groups in their fixed order, so D-pad paths never move with the query;
  * [Other] keeps every type the spec doesn't name last rather than hiding it. */

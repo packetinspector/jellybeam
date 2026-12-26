@@ -269,7 +269,7 @@ impl WriterHandle {
         self.send(WriteCmd::SetNextUpIds(ids)).await;
     }
 
-    /// See [`WriteCmd::ApplyUserState`]; the changed ids, or `None` if the transaction failed.
+    /// See [`WriteCmd::ApplyUserState`]; the ids whose watch state moved, or `None` if the transaction failed.
     pub(crate) async fn apply_user_state(
         &self,
         dtos: Vec<BaseItemDto>,
@@ -349,6 +349,9 @@ pub(crate) fn run(
     // Sticky: a failed SQLite mutation means later successful commands must not make an
     // acknowledgement green again.
     let mut writer_healthy = true;
+    let upserted = |ids, library_id| {
+        let _ = changes.send(MirrorChange::Upserted { ids, library_id });
+    };
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             #[cfg(test)]
@@ -388,7 +391,7 @@ pub(crate) fn run(
                     let _ = reply.send(ids.clone().unwrap_or_default());
                 }
                 if let Some(ids) = ids {
-                    let _ = changes.send(MirrorChange::Upserted { ids, library_id });
+                    upserted(ids, library_id);
                 }
             }
             WriteCmd::RemoveItems(ids) => {
@@ -434,10 +437,7 @@ pub(crate) fn run(
                         healed = ids.len(),
                         "re-parented root items onto their library view"
                     );
-                    let _ = changes.send(MirrorChange::Upserted {
-                        ids,
-                        library_id: Some(library_id),
-                    });
+                    upserted(ids, Some(library_id));
                 }
             }
             WriteCmd::ApplyUserData(updates) => {
@@ -446,10 +446,7 @@ pub(crate) fn run(
                     apply_user_data(&mut conn, &updates),
                     |e| tracing::error!(error = %e, "failed to apply user data changes"),
                 ) {
-                    let _ = changes.send(MirrorChange::Upserted {
-                        ids: with_parent_ids(&conn, ids),
-                        library_id: None,
-                    });
+                    upserted(with_parent_ids(&conn, ids), None);
                 }
             }
             WriteCmd::ApplyLocalUserData {
@@ -464,10 +461,7 @@ pub(crate) fn run(
                     result,
                     |e| tracing::error!(error = %e, item_id = %item_id, "failed to apply local user data"),
                 ) {
-                    let _ = changes.send(MirrorChange::Upserted {
-                        ids: with_parent_ids(&conn, ids),
-                        library_id: None,
-                    });
+                    upserted(with_parent_ids(&conn, ids), None);
                 }
             }
             WriteCmd::RecordLocalAudioPlay { item_id } => {
@@ -478,10 +472,7 @@ pub(crate) fn run(
                     result,
                     |e| tracing::error!(error = %e, item_id = %item_id, "failed to record a local audio play"),
                 ) {
-                    let _ = changes.send(MirrorChange::Upserted {
-                        ids,
-                        library_id: None,
-                    });
+                    upserted(ids, None);
                 }
             }
             WriteCmd::SetCollectionMembers {
@@ -492,10 +483,7 @@ pub(crate) fn run(
                     Ok(()) => {
                         // The BoxSet's own row is unchanged, but its children are; tell the
                         // change feed so a UI browsing into it re-queries.
-                        let _ = changes.send(MirrorChange::Upserted {
-                            ids: vec![collection_id],
-                            library_id: None,
-                        });
+                        upserted(vec![collection_id], None);
                     }
                     Err(e) => {
                         writer_healthy = false;
@@ -525,10 +513,7 @@ pub(crate) fn run(
                     apply_set_favorite_ids(&mut conn, &ids, since),
                     |e| tracing::error!(error = %e, "failed to write favorite ids"),
                 ) {
-                    let _ = changes.send(MirrorChange::Upserted {
-                        ids,
-                        library_id: None,
-                    });
+                    upserted(ids, None);
                 }
             }
             WriteCmd::ApplyUserState {
@@ -539,15 +524,15 @@ pub(crate) fn run(
                 reply,
             } => {
                 let result = apply_user_state(&mut conn, &dtos, &resume, since_ms, &skip);
-                let _ = reply.send(result.as_ref().ok().cloned());
-                let ids = changed_ids(&mut writer_healthy, result, |e| {
+                let _ = reply.send(result.as_ref().ok().map(|write| write.moved.clone()));
+                // Every written row: the delta that follows finds a new title or art already stored
+                // and says nothing.
+                let written = result.map(|write| write.written);
+                let ids = changed_ids(&mut writer_healthy, written, |e| {
                     tracing::error!(error = %e, "failed to apply user state sweep");
                 });
                 if let Some(ids) = ids {
-                    let _ = changes.send(MirrorChange::Upserted {
-                        ids,
-                        library_id: None,
-                    });
+                    upserted(ids, None);
                 }
             }
             WriteCmd::BuildIndexGroup(group, reply) => {
@@ -615,7 +600,10 @@ fn apply_replace_views(conn: &mut Connection, views: &[ViewRow]) -> rusqlite::Re
             )
         })
         .collect();
-    let changed = existing != incoming;
+    // Unchanged: skip the scan for revoked items below.
+    if existing == incoming {
+        return Ok(false);
+    }
 
     tx.execute(
         "CREATE TEMP TABLE IF NOT EXISTS incoming_views (id TEXT PRIMARY KEY)",
@@ -647,7 +635,7 @@ fn apply_replace_views(conn: &mut Connection, views: &[ViewRow]) -> rusqlite::Re
     )?;
     tx.execute("DELETE FROM incoming_views", [])?;
     tx.commit()?;
-    Ok(changed)
+    Ok(true)
 }
 
 /// Returns whether `meta.next_up_ids` actually moved (membership or order), so a byte-identical
@@ -718,8 +706,10 @@ ON CONFLICT(id) DO UPDATE SET
     library_id = COALESCE(excluded.library_id, items.library_id),
     -- `excluded.last_played_date` is already the DTO's raw `Option` (nullable column, no
     -- second placeholder needed); COALESCE keeps a UserData-less DTO from blanking an
-    -- already-known date, same guard as `library_id` above.
-    last_played_date = COALESCE(excluded.last_played_date, items.last_played_date),
+    -- already-known date, same guard as `library_id` above. An unwatched, unstarted item has
+    -- none: marking it so clears the date (docs/16 §4.1a `Never`).
+    last_played_date = CASE WHEN ?34 = 0 AND ?35 = 0 THEN excluded.last_played_date
+        ELSE COALESCE(excluded.last_played_date, items.last_played_date) END,
     overview = excluded.overview,
     is_virtual = excluded.is_virtual,
     series_name = excluded.series_name,
@@ -800,7 +790,7 @@ pub(crate) fn apply_upsert_items_scoped(
     library_id: Option<&str>,
 ) -> rusqlite::Result<Vec<String>> {
     let tx = conn.transaction()?;
-    let upserted = upsert_items_in_tx(&tx, items, library_id)?;
+    let upserted = upsert_items_in_tx(&tx, items, library_id, false)?;
     tx.commit()?;
     Ok(upserted)
 }
@@ -811,6 +801,7 @@ fn upsert_items_in_tx<'a>(
     tx: &rusqlite::Transaction<'_>,
     items: impl IntoIterator<Item = &'a BaseItemDto>,
     library_id: Option<&str>,
+    heal_watch_state: bool,
 ) -> rusqlite::Result<Vec<String>> {
     let views = view_ids(tx)?;
     let items = items.into_iter();
@@ -868,7 +859,21 @@ fn upsert_items_in_tx<'a>(
             let library_id_unchanged =
                 library_id.is_none() || library_id == old_library_id.as_deref();
             let parent_id_unchanged = resolved_parent_id.as_deref() == old_parent_id;
-            if dto_bytes == *old_blob && library_id_unchanged && parent_id_unchanged {
+            // docs/07 Watch state: a local mark patches only the columns, so a guarded sweep compares
+            // them too; an unguarded upsert must not, or it would undo a watch still on its way.
+            let watch_state_unchanged = !heal_watch_state
+                || item.user_data.is_none()
+                || read_user_data(tx, &cols.id)?.is_some_and(|(_, held)| {
+                    held.played == cols.played.unwrap_or(held.played)
+                        && held.position_ticks
+                            == cols.playback_position_ticks.unwrap_or(held.position_ticks)
+                        && held.favorite == cols.is_favorite
+                });
+            if dto_bytes == *old_blob
+                && library_id_unchanged
+                && parent_id_unchanged
+                && watch_state_unchanged
+            {
                 continue;
             }
         }
@@ -1012,14 +1017,22 @@ fn read_user_data(
     .optional()
 }
 
-/// [`WriteCmd::ApplyUserState`]; returns the ids whose [`UserDataCols`] moved or that `resume` inserted.
+/// What [`apply_user_state`] did: the rows it wrote, which screens must re-read, and those of them
+/// whose [`UserDataCols`] moved or that `resume` inserted.
+#[derive(Default)]
+pub(crate) struct UserStateWrite {
+    pub(crate) written: Vec<String>,
+    pub(crate) moved: Vec<String>,
+}
+
+/// [`WriteCmd::ApplyUserState`].
 pub(crate) fn apply_user_state(
     conn: &mut Connection,
     dtos: &[BaseItemDto],
     resume: &[BaseItemDto],
     since_ms: i64,
     skip: &HashSet<String>,
-) -> rusqlite::Result<Vec<String>> {
+) -> rusqlite::Result<UserStateWrite> {
     let tx = conn.transaction()?;
     let mut before: HashMap<String, UserDataCols> = HashMap::new();
     let mut inserts: HashSet<String> = HashSet::new();
@@ -1050,18 +1063,19 @@ pub(crate) fn apply_user_state(
         }
         accepted.push(dto);
     }
-    let mut changed = Vec::new();
-    for id in upsert_items_in_tx(&tx, accepted, None)? {
-        let moved = match before.get(&id) {
-            Some(old) => read_user_data(&tx, &id)?.is_some_and(|(_, new)| new != *old),
+    let written = upsert_items_in_tx(&tx, accepted, None, true)?;
+    let mut moved = Vec::new();
+    for id in &written {
+        let changed = match before.get(id) {
+            Some(old) => read_user_data(&tx, id)?.is_some_and(|(_, new)| new != *old),
             None => true,
         };
-        if moved {
-            changed.push(id);
+        if changed {
+            moved.push(id.clone());
         }
     }
     tx.commit()?;
-    Ok(changed)
+    Ok(UserStateWrite { written, moved })
 }
 
 fn fts_insert(
@@ -1234,25 +1248,24 @@ pub(crate) fn apply_prune_library(
 
     // `idx_items_latest_virtual` leads on `library_id`, so this is an index range scan, not a
     // full table scan; the rare per-library resync pass the pruning contract allows.
-    let local: Vec<(i64, String, Vec<u8>)> = {
-        let mut stmt = tx.prepare("SELECT rowid, id, dto FROM items WHERE library_id = ?1")?;
-        let rows = stmt.query_map([library_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    // No `dto` here: a whole library's blobs would be held at once, and only a deleted row needs its own.
+    let local: Vec<(i64, String)> = tx
+        .prepare("SELECT rowid, id FROM items WHERE library_id = ?1")?
+        .query_map([library_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
 
     let keep: std::collections::HashSet<&str> = keep_ids.iter().map(String::as_str).collect();
     let mut removed = Vec::new();
-    for (rowid, id, blob) in &local {
-        if keep.contains(id.as_str()) || *rowid > since_rowid {
+    for (rowid, id) in local {
+        if keep.contains(id.as_str()) || rowid > since_rowid {
             continue;
         }
-        // See `delete_item_row` for why each step is needed; its affected-row count (not
-        // membership in `local`, which was read before this transaction's own writes) decides
-        // `removed`.
-        if delete_item_row(&tx, id, *rowid, blob)? {
-            removed.push(id.clone());
+        let blob: Vec<u8> = tx
+            .prepare_cached("SELECT dto FROM items WHERE rowid = ?1")?
+            .query_row([rowid], |row| row.get(0))?;
+        // See `delete_item_row` for why each step is needed; its affected-row count decides `removed`.
+        if delete_item_row(&tx, &id, rowid, &blob)? {
+            removed.push(id);
         }
     }
 
@@ -1336,7 +1349,8 @@ pub(crate) fn apply_user_data(
                 play_count = COALESCE(?3, play_count),
                 is_favorite = COALESCE(?4, is_favorite),
                 unplayed_item_count = COALESCE(?5, unplayed_item_count),
-                last_played_date = COALESCE(?6, last_played_date),
+                last_played_date = CASE WHEN ?1 = 0 AND ?2 = 0 THEN ?6
+                    ELSE COALESCE(?6, last_played_date) END,
                 updated_at = ?7
              WHERE id = ?8",
             params![
@@ -1480,9 +1494,11 @@ pub(crate) fn apply_local_user_data(
     );
 
     // Stamp `last_played_date` to "now" so `resume()` sorts a fresh stop/EOF ahead
-    // immediately, clamped so a slow local clock can't regress a newer known date.
-    let last_played_date =
-        clamp_local_last_played_date(existing_last_played_date.as_deref(), chrono::Utc::now());
+    // immediately, clamped so a slow local clock can't regress a newer known date. Marking
+    // unwatched clears it, as the server does.
+    let last_played_date = (played_override != Some(false)).then(|| {
+        clamp_local_last_played_date(existing_last_played_date.as_deref(), chrono::Utc::now())
+    });
     tx.execute(
         "UPDATE items SET playback_position_ticks = ?1, played = ?2, last_played_date = ?3, updated_at = ?4 WHERE id = ?5",
         params![position_ticks, played, last_played_date, now_millis(), item_id],
@@ -1698,8 +1714,9 @@ mod tests {
             with_state(&old, BaseItemKind::Movie, true, 0, false),
             with_state(&new, BaseItemKind::Movie, true, 0, false),
         ];
-        let changed =
-            apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new()).expect("test op");
+        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
+            .expect("test op")
+            .moved;
         assert_eq!(changed, vec![old.clone()]);
         assert!(played_of(&conn, &old));
         assert!(
@@ -1725,7 +1742,9 @@ mod tests {
             with_state(&b, BaseItemKind::Movie, true, 0, false),
         ];
         let skip: HashSet<String> = [a.clone()].into();
-        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &skip).expect("test op");
+        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &skip)
+            .expect("test op")
+            .moved;
         assert_eq!(changed, vec![b.clone()]);
         assert!(
             !played_of(&conn, &a),
@@ -1739,8 +1758,9 @@ mod tests {
         let (_dir, mut conn) = open_test_db();
         let gone = uid(3);
         let fetched = [with_state(&gone, BaseItemKind::Movie, true, 0, false)];
-        let changed =
-            apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new()).expect("test op");
+        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
+            .expect("test op")
+            .moved;
         assert!(changed.is_empty());
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM items WHERE id = ?1", [&gone], |r| {
@@ -1768,8 +1788,9 @@ mod tests {
             with_state(&ids[3], BaseItemKind::Movie, false, 4_200, false), // position
             with_state(&ids[4], BaseItemKind::Movie, false, 0, true),      // favorite
         ];
-        let mut changed =
-            apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new()).expect("test op");
+        let mut changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
+            .expect("test op")
+            .moved;
         changed.sort();
         assert_eq!(changed, ids[2..].to_vec());
         let name: String = conn
@@ -1803,7 +1824,8 @@ mod tests {
             .unplayed_item_count = Some(2);
         ep.user_data.as_mut().expect("test op").played = Some(true);
         let mut changed = apply_user_state(&mut conn, &[parent, ep], &[], SINCE, &HashSet::new())
-            .expect("test op");
+            .expect("test op")
+            .moved;
         changed.sort();
         assert_eq!(changed, vec![series.clone(), episode]);
         let count: Option<i64> = conn
@@ -1831,8 +1853,9 @@ mod tests {
             0,
         );
         let fetched = [with_state(&refetched, BaseItemKind::Movie, true, 0, true)];
-        let changed =
-            apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new()).expect("test op");
+        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
+            .expect("test op")
+            .moved;
         assert_eq!(changed, vec![refetched.clone()]);
         let fav = |id: &str| -> bool {
             conn.query_row("SELECT is_favorite FROM items WHERE id = ?1", [id], |r| {
@@ -1872,8 +1895,9 @@ mod tests {
             watched(&dated, 1, &day(2)),
             watched(&same, 1, &day(1)),
         ];
-        let mut changed =
-            apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new()).expect("test op");
+        let mut changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
+            .expect("test op")
+            .moved;
         changed.sort();
         assert_eq!(changed, vec![counted, dated]);
     }
@@ -1912,7 +1936,8 @@ mod tests {
             SINCE,
             &skip,
         )
-        .expect("test op");
+        .expect("test op")
+        .moved;
         changed.sort();
         assert_eq!(changed, vec![fresh.clone(), old.clone()]);
         let ticks = |id: &str| -> Option<i64> {

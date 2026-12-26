@@ -71,11 +71,27 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub(crate) trait ReportSink: Send + Sync + 'static {
     fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>>;
+    /// See [`account_key`].
+    fn account(&self) -> String;
+}
+
+/// Names the user a delivery belongs to: "the newest action wins" is about one user's actions
+/// (docs/07 Watch state, Ordering), and two users of one server share its item ids.
+pub fn account_key(client: &JellyfinClient) -> String {
+    format!(
+        "{}|{}",
+        client.base_url(),
+        client.user_id().unwrap_or_default()
+    )
 }
 
 impl ReportSink for JellyfinClient {
     fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>> {
         Box::pin(self.report_playback(report))
+    }
+
+    fn account(&self) -> String {
+        account_key(self)
     }
 }
 
@@ -365,14 +381,16 @@ impl CancelInputs {
 
 /// A settling delivery's state (docs/07 Watch state, Ordering); every change wakes its waiters.
 struct Cancel {
+    account: String,
     inputs: watch::Sender<CancelInputs>,
     /// Whether a final request has begun, so any further one is a retry.
     attempted: AtomicBool,
 }
 
 impl Cancel {
-    fn new() -> Self {
+    fn new(account: String) -> Self {
         Self {
+            account,
             inputs: watch::channel(CancelInputs::default()).0,
             attempted: AtomicBool::new(false),
         }
@@ -414,10 +432,11 @@ struct HoldCounts {
 }
 
 impl HoldCounts {
-    /// Cancels the deliveries that already attempted: their next attempt is a retry.
-    fn cancel_retries(&self) {
+    /// Cancels `account`'s deliveries that already attempted: their next attempt is a retry.
+    fn cancel_retries(&self, account: &str) {
         self.settling
             .iter()
+            .filter(|cancel| cancel.account == account)
             .filter(|cancel| cancel.attempted.load(Ordering::Acquire))
             .for_each(|cancel| cancel.cancel());
     }
@@ -466,23 +485,25 @@ fn attempts_notify() -> &'static tokio::sync::Notify {
 
 /// Keeps one item id in [`pending_local_item_ids`] from construction until drop.
 struct PendingHold {
+    account: String,
     item_id: String,
     /// Set once the session has stopped and its final Stopped is unsettled.
     settling: Option<Arc<Cancel>>,
 }
 
 impl PendingHold {
-    /// A new live hold on an item cancels the retries of that item's older settling deliveries:
+    /// A new live hold on an item cancels the retries of `account`'s older settling deliveries of it:
     /// the newest action wins (docs/07 Watch state, Ordering).
-    fn new(item_id: &str) -> Self {
+    fn new(account: String, item_id: &str) -> Self {
         let item_id = canonical_id(item_id);
         {
             let mut registry = lock_registry();
             let counts = registry.entry(item_id.clone()).or_default();
-            counts.cancel_retries();
+            counts.cancel_retries(&account);
             counts.live += 1;
         }
         Self {
+            account,
             item_id,
             settling: None,
         }
@@ -493,7 +514,7 @@ impl PendingHold {
         if let Some(cancel) = &self.settling {
             return cancel.clone();
         }
-        let cancel = Arc::new(Cancel::new());
+        let cancel = Arc::new(Cancel::new(self.account.clone()));
         if let Some(counts) = lock_registry().get_mut(&self.item_id) {
             counts.live -= 1;
             counts.settling.push(cancel.clone());
@@ -587,19 +608,22 @@ impl Drop for Superseded {
     }
 }
 
-/// docs/07 Watch state, Ordering: pauses every settling final delivery of `item_ids` now, so none
+/// docs/07 Watch state, Ordering: pauses every settling final delivery of `item_ids` by `account`
+/// ([`account_key`]) now, so none
 /// starts another request, and resolves to a [`Superseded`] guard once none is on the wire; the
 /// action that supersedes them then reaches the server after them, and commits the guard on
 /// success. Live sessions are never affected, and a request on the wire is bounded by the HTTP
 /// client's request timeout.
-pub fn supersede(item_ids: &[&str]) -> impl Future<Output = Superseded> {
+pub fn supersede(account: &str, item_ids: &[&str]) -> impl Future<Output = Superseded> {
     let ids: Vec<String> = item_ids.iter().map(|id| canonical_id(id)).collect();
     let guard = {
         let registry = lock_registry();
         let paused: Vec<Arc<Cancel>> = ids
             .iter()
             .filter_map(|id| registry.get(id))
-            .flat_map(|counts| counts.settling.iter().cloned())
+            .flat_map(|counts| counts.settling.iter())
+            .filter(|cancel| cancel.account == account)
+            .cloned()
             .collect();
         paused.iter().for_each(|cancel| cancel.pause());
         Superseded { paused }
@@ -663,9 +687,9 @@ impl ReportingSession {
     pub fn start_after(
         client: JellyfinClient,
         ctx: ReportContext,
-        predecessor: oneshot::Receiver<()>,
+        predecessor: Option<oneshot::Receiver<()>>,
     ) -> Self {
-        Self::start_after_with_sink(Arc::new(client), ctx, Some(predecessor))
+        Self::start_after_with_sink(Arc::new(client), ctx, predecessor)
     }
 
     pub(crate) fn start_with_sink(sink: Arc<dyn ReportSink>, ctx: ReportContext) -> Self {
@@ -678,10 +702,10 @@ impl ReportingSession {
         predecessor: Option<oneshot::Receiver<()>>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (position_tx, position_rx) = watch::channel(0i64);
+        let (position_tx, position_rx) = watch::channel(ctx.start_ticks);
         let start_acked = Arc::new(AtomicBool::new(false));
         let final_owner = Arc::new(AtomicU8::new(FINAL_UNCLAIMED));
-        let hold = PendingHold::new(&ctx.item_id);
+        let hold = PendingHold::new(sink.account(), &ctx.item_id);
         let task = tokio::spawn(run(
             sink.clone(),
             ctx.clone(),
@@ -873,7 +897,7 @@ async fn run(
     start_acked: Arc<AtomicBool>,
     final_owner: Arc<AtomicU8>,
 ) {
-    let mut edges = Edges::new(0);
+    let mut edges = Edges::new(ctx.start_ticks);
 
     if let Some(predecessor) = predecessor {
         let _ = tokio::time::timeout(PREDECESSOR_STOP_WAIT, predecessor).await;
@@ -1085,57 +1109,34 @@ async fn flush_with_cap(
 ) {
     let mut backoff = Backoff::new(RETRY_BASE, RETRY_CAP);
     let deadline = tokio::time::Instant::now() + FLUSH_MAX_DURATION;
-    let mut start_delivered = start_acked;
+    let start = (!start_acked).then(|| PlaybackReport {
+        kind: PlaybackReportKind::Start,
+        ..report.clone()
+    });
 
-    while !start_delivered {
-        let start_report = PlaybackReport {
-            kind: PlaybackReportKind::Start,
-            ..report.clone()
-        };
-        match send_final_request_waiting(sink, delivery, &start_report).await {
-            None => return,
-            Some(Ok(())) => start_delivered = true,
-            Some(Err(err)) => {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    tracing::error!(
-                        ?err,
-                        play_session_id = %report.play_session_id,
-                        max_duration = ?FLUSH_MAX_DURATION,
-                        "giving up on final Stopped playback report after the \
-                         retry cap elapsed while re-sending the never-acked \
-                         Start report; the server will never see this \
-                         session's stop position"
-                    );
-                    return;
-                }
-                let delay = backoff.next_delay().min(deadline - now);
-                if !sleep_unless_cancelled(delay, delivery).await {
-                    return;
-                }
-            }
-        }
-    }
-
-    loop {
-        match send_final_request_waiting(sink, delivery, report).await {
-            None | Some(Ok(())) => return,
-            Some(Err(err)) => {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    tracing::error!(
-                        ?err,
-                        play_session_id = %report.play_session_id,
-                        max_duration = ?FLUSH_MAX_DURATION,
-                        "giving up on final Stopped playback report after the \
-                         retry cap elapsed; the server will never see this \
-                         session's stop position"
-                    );
-                    return;
-                }
-                let delay = backoff.next_delay().min(deadline - now);
-                if !sleep_unless_cancelled(delay, delivery).await {
-                    return;
+    for report in start.iter().chain([report]) {
+        loop {
+            match send_final_request_waiting(sink, delivery, report).await {
+                None => return,
+                Some(Ok(())) => break,
+                Some(Err(err)) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        tracing::error!(
+                            ?err,
+                            kind = ?report.kind,
+                            play_session_id = %report.play_session_id,
+                            max_duration = ?FLUSH_MAX_DURATION,
+                            "giving up on final Stopped playback report after the \
+                             retry cap elapsed; the server will never see this \
+                             session's stop position"
+                        );
+                        return;
+                    }
+                    let delay = backoff.next_delay().min(deadline - now);
+                    if !sleep_unless_cancelled(delay, delivery).await {
+                        return;
+                    }
                 }
             }
         }
@@ -1148,8 +1149,12 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
+    /// The one user of every test that isn't about two ([`FakeSink::default`]'s account).
+    const USER: &str = "";
+
     #[derive(Default)]
     struct FakeSink {
+        account: String,
         calls: Mutex<Vec<PlaybackReport>>,
         /// Number of leading calls to fail before succeeding forever after.
         fail_first: Mutex<u32>,
@@ -1170,6 +1175,10 @@ mod tests {
     }
 
     impl ReportSink for FakeSink {
+        fn account(&self) -> String {
+            self.account.clone()
+        }
+
         fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>> {
             Box::pin(async move {
                 self.calls.lock().expect("lock").push(report);
@@ -1210,6 +1219,10 @@ mod tests {
     }
 
     impl ReportSink for FirstRequestBlocksSink {
+        fn account(&self) -> String {
+            USER.to_string()
+        }
+
         fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>> {
             Box::pin(async move {
                 self.calls.lock().expect("lock").push(report);
@@ -1236,6 +1249,10 @@ mod tests {
     }
 
     impl ReportSink for BlockingStartSink {
+        fn account(&self) -> String {
+            USER.to_string()
+        }
+
         fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>> {
             Box::pin(async move {
                 let is_start = matches!(report.kind, PlaybackReportKind::Start);
@@ -1257,6 +1274,7 @@ mod tests {
 
     fn ctx() -> ReportContext {
         ReportContext {
+            start_ticks: 0,
             item_id: unique_item(),
             media_source_id: "source".into(),
             play_session_id: "session".into(),
@@ -1270,12 +1288,46 @@ mod tests {
     /// [`FlushQueue`] singleton don't collide.
     fn ctx_with_session(play_session_id: &str) -> ReportContext {
         ReportContext {
+            start_ticks: 0,
             item_id: unique_item(),
             media_source_id: "source".into(),
             play_session_id: play_session_id.into(),
             play_method: jellyfin_api::ReportPlayMethod::DirectPlay,
             media: crate::ReportMedia::Video,
             volume: None,
+        }
+    }
+
+    /// docs/07 Watch state, Ordering: another user's play or mark of the same item leaves this
+    /// user's unsettled Stopped alone.
+    #[tokio::test(start_paused = true)]
+    async fn another_users_action_keeps_a_settling_stop() {
+        for mark in [false, true] {
+            let ours = FakeSink::new(0);
+            let ctx = ctx_with_session(&format!("two-users-{mark}"));
+            let item = ctx.item_id.clone();
+            let session = ReportingSession::start_with_sink(ours.clone(), ctx);
+            tokio::task::yield_now().await;
+            // The inline send and the flush queue's first try both fail.
+            *ours.fail_first.lock().expect("lock") = 2;
+            let delivery = session.stop(77).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let theirs = Arc::new(FakeSink {
+                account: "other".to_string(),
+                ..Default::default()
+            });
+            let other = if mark {
+                supersede("other", &[&item]).await.commit();
+                None
+            } else {
+                let mut ctx = ctx_with_session("two-users-other");
+                ctx.item_id = item.clone();
+                Some(ReportingSession::start_with_sink(theirs, ctx))
+            };
+            assert!(!delivery.settled().await, "mark={mark}");
+            if let Some(other) = other {
+                let _ = other.stop(0).await;
+            }
         }
     }
 
@@ -1329,6 +1381,7 @@ mod tests {
         let sink = FakeSink::new(0);
         let queue: Arc<[String]> = vec!["a".to_string(), "b".to_string()].into();
         let audio = ReportContext {
+            start_ticks: 0,
             media: crate::ReportMedia::Audio {
                 queue: queue.clone(),
             },
@@ -1569,6 +1622,7 @@ mod tests {
     async fn stream_indices_and_volume_appear_in_start_and_progress() {
         let sink = FakeSink::new(0);
         let loud = ReportContext {
+            start_ticks: 0,
             volume: volume(37, true),
             ..ctx()
         };
@@ -1637,6 +1691,7 @@ mod tests {
     async fn music_repeat_and_shuffle_round_trip_into_the_report() {
         let sink = FakeSink::new(0);
         let audio = ReportContext {
+            start_ticks: 0,
             media: crate::ReportMedia::Audio {
                 queue: vec!["a".to_string()].into(),
             },
@@ -2036,6 +2091,10 @@ mod tests {
     }
 
     impl ReportSink for SlowStoppedSink {
+        fn account(&self) -> String {
+            USER.to_string()
+        }
+
         fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>> {
             Box::pin(async move {
                 let slow = matches!(report.kind, PlaybackReportKind::Stopped);
@@ -2181,6 +2240,10 @@ mod tests {
     }
 
     impl ReportSink for GatedSink {
+        fn account(&self) -> String {
+            USER.to_string()
+        }
+
         fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>> {
             Box::pin(async move {
                 self.calls.lock().expect("lock").push(report);
@@ -2219,6 +2282,10 @@ mod tests {
     }
 
     impl ReportSink for PendingSink {
+        fn account(&self) -> String {
+            USER.to_string()
+        }
+
         fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>> {
             Box::pin(async move {
                 if self.requests.fetch_add(1, Ordering::AcqRel) == 0 && self.first_hangs {
@@ -2260,6 +2327,10 @@ mod tests {
     }
 
     impl ReportSink for StartGateSink {
+        fn account(&self) -> String {
+            USER.to_string()
+        }
+
         fn report(&self, report: PlaybackReport) -> BoxFuture<'_, Result<(), ApiError>> {
             Box::pin(async move {
                 if matches!(report.kind, PlaybackReportKind::Start) {
@@ -2428,7 +2499,7 @@ mod tests {
         assert!(attempts >= 2, "the Stopped is retrying");
 
         let start = tokio::time::Instant::now();
-        supersede(&[item]).await.commit();
+        supersede(USER, &[item]).await.commit();
         assert_eq!(start.elapsed(), Duration::ZERO);
 
         let_tasks_run().await;
@@ -2458,7 +2529,7 @@ mod tests {
         let_tasks_run().await;
         assert_eq!(stopped_count(&sink), 1);
 
-        let mut waiting = Box::pin(supersede(&[item]));
+        let mut waiting = Box::pin(supersede(USER, &[item]));
         tokio::select! {
             _ = &mut waiting => panic!("supersede returned while the Stopped is on the wire"),
             () = tokio::time::sleep(Duration::from_secs(600)) => {}
@@ -2502,7 +2573,7 @@ mod tests {
         let delivery = session.stop(1).await;
         let_tasks_run().await;
 
-        let waiting = supersede(&[item]);
+        let waiting = supersede(USER, &[item]);
         sink.stopped_mode.store(STOPPED_FAILS, Ordering::Release);
         sink.gate.notify_one();
         waiting.await.commit();
@@ -2523,7 +2594,7 @@ mod tests {
         let_tasks_run().await;
 
         let stop = session.stop(1);
-        supersede(&[item]).await.commit();
+        supersede(USER, &[item]).await.commit();
         let delivery = stop.await;
         delivery.settled().await;
         assert_eq!(stopped_count(&sink), 0);
@@ -2544,7 +2615,7 @@ mod tests {
         let delivery = session.stop(1).await;
         tokio::time::sleep(Duration::from_secs(5)).await;
 
-        let guard = supersede(&[item]).await;
+        let guard = supersede(USER, &[item]).await;
         let_tasks_run().await;
         let attempts = stopped_count(&sink);
         tokio::time::sleep(Duration::from_secs(600)).await;
@@ -2574,7 +2645,7 @@ mod tests {
         let_tasks_run().await;
 
         let stop = session.stop(1);
-        let guard = supersede(&[item]).await;
+        let guard = supersede(USER, &[item]).await;
         let delivery = stop.await;
         let_tasks_run().await;
         assert_eq!(stopped_count(&sink), 0, "paused: not sent");
@@ -2606,7 +2677,7 @@ mod tests {
             "the repair is on the wire"
         );
 
-        let mut waiting = Box::pin(supersede(&[item]));
+        let mut waiting = Box::pin(supersede(USER, &[item]));
         tokio::select! {
             _ = &mut waiting => panic!("supersede returned while the Start-repair is on the wire"),
             () = tokio::time::sleep(Duration::from_secs(600)) => {}
@@ -2651,7 +2722,7 @@ mod tests {
             TRANSIENT_REPORT_MAX_ATTEMPTS as usize + 1
         );
 
-        let mut waiting = Box::pin(supersede(&[item]));
+        let mut waiting = Box::pin(supersede(USER, &[item]));
         tokio::select! {
             _ = &mut waiting => panic!("supersede returned while the Start-repair is on the wire"),
             () = tokio::time::sleep(Duration::from_secs(600)) => {}
@@ -2670,7 +2741,7 @@ mod tests {
 
     #[test]
     fn begin_attempt_is_active_paused_or_cancelled() {
-        let mut hold = PendingHold::new("begin-attempt-tri");
+        let mut hold = PendingHold::new(USER.to_string(), "begin-attempt-tri");
         let cancel = hold.begin_settling();
         assert!(matches!(hold.begin_attempt(), Begin::Go(_)));
         cancel.pause();
@@ -2685,7 +2756,7 @@ mod tests {
 
     #[test]
     fn overlapping_pauses_resume_only_when_all_are_gone_and_a_cancel_is_final() {
-        let cancel = Cancel::new();
+        let cancel = Cancel::new(USER.to_string());
         cancel.pause();
         cancel.pause();
         cancel.resume();
@@ -2702,7 +2773,7 @@ mod tests {
     #[test]
     fn an_attempt_that_outlives_its_hold_releases_the_item() {
         let item = "release-attempt-last";
-        let mut hold = PendingHold::new(item);
+        let mut hold = PendingHold::new(USER.to_string(), item);
         hold.begin_settling();
         let Begin::Go(attempt) = hold.begin_attempt() else {
             panic!("an active delivery may attempt");
@@ -2730,7 +2801,7 @@ mod tests {
         let other_delivery = other.stop(1).await;
         let_tasks_run().await;
 
-        supersede(&["aabbccdd0000000000000000000000d3"])
+        supersede(USER, &["aabbccdd0000000000000000000000d3"])
             .await
             .commit();
         delivery.settled().await;
@@ -2740,7 +2811,7 @@ mod tests {
             "an unrelated item keeps retrying"
         );
 
-        supersede(&["supersede-other"]).await.commit();
+        supersede(USER, &["supersede-other"]).await.commit();
         other_delivery.settled().await;
         assert!(!registry_holds("supersede-other"));
     }
@@ -2752,7 +2823,7 @@ mod tests {
         let session =
             ReportingSession::start_with_sink(sink, pending_ctx(item, "supersede-live-s"));
         let_tasks_run().await;
-        drop(supersede(&[item]).await);
+        drop(supersede(USER, &[item]).await);
         assert!(is_pending(item), "the live session still holds it");
         session.abandon();
         assert!(!registry_holds(item));
@@ -2761,7 +2832,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn supersede_returns_at_once_for_an_idle_item() {
         let start = tokio::time::Instant::now();
-        drop(supersede(&["supersede-idle"]).await);
+        drop(supersede(USER, &["supersede-idle"]).await);
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 

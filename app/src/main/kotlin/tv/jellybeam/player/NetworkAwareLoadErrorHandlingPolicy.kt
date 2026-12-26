@@ -11,8 +11,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Media3 adapter for [LoadRetryPolicy]. A per-load-task monotonic tracker owns the deadline;
  * Media3's resettable `errorCount` only shapes backoff. HTTP wrapper types are inspected here
  * because OkHttp wraps every open/read `IOException` in [HttpDataSource.HttpDataSourceException]
- * including permanent failures, so only a concrete transport cause or transient response code
- * gets the extended retry window.
+ * including permanent failures, so only a concrete transport cause, a body cut off mid-read on
+ * Direct Play, or a transient response code gets the extended retry window.
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class NetworkAwareLoadErrorHandlingPolicy(
@@ -100,8 +100,12 @@ class NetworkAwareLoadErrorHandlingPolicy(
         // Response status takes precedence over any incidental nested cause.
         httpResponseCode(error)?.let { return LoadRetryPolicy.classifyHttpResponseCode(it, transcode.get(), hasRetryAfter(error)) }
         if (ReconnectPolicy.isRecoverable(error)) return LoadRetryPolicy.FailureKind.TRANSIENT_NETWORK
-        val sawHttpWrapper = causes(error).any { it is HttpDataSource.HttpDataSourceException }
-        return if (sawHttpWrapper) LoadRetryPolicy.FailureKind.PERMANENT else LoadRetryPolicy.FailureKind.PASSTHROUGH
+        // docs/18 §7: a body cut off mid-read reopens at its offset; a transcode's reopen can launch ffmpeg, so it gets one retry.
+        val wrappers = causes(error).filterIsInstance<HttpDataSource.HttpDataSourceException>().toList()
+        if (wrappers.any { it.type == HttpDataSource.HttpDataSourceException.TYPE_READ }) {
+            return if (transcode.get()) LoadRetryPolicy.FailureKind.SERVER_FAILURE else LoadRetryPolicy.FailureKind.TRANSIENT_NETWORK
+        }
+        return if (wrappers.isNotEmpty()) LoadRetryPolicy.FailureKind.PERMANENT else LoadRetryPolicy.FailureKind.PASSTHROUGH
     }
 
     private companion object {
@@ -115,6 +119,17 @@ private const val MAX_CAUSE_CHAIN_DEPTH = 16
 /** [error] and its causes, bounded so a pathological cycle ends. */
 internal fun causes(error: Throwable?): Sequence<Throwable> =
     generateSequence(error) { cause -> cause.cause?.takeIf { it !== cause } }.take(MAX_CAUSE_CHAIN_DEPTH)
+
+private val NOT_TAG_NAME = Regex("[^A-Za-z0-9_-]")
+
+/** docs/21 §2.3: [error]'s cause classes, root first so the cap clips the wrapper, as one diag tag; null without an error. */
+internal fun causeTag(error: Throwable?): String? = error?.let {
+    causes(it).toList().asReversed().joinToString(".") { cause -> tagName(cause.javaClass.name) }.take(64)
+}
+
+/** The class's own name from its binary name (R8 drops what `simpleName` reads), less a trailing "Exception". */
+private fun tagName(binaryName: String): String =
+    binaryName.substringAfterLast('.').substringAfterLast('$').removeSuffix("Exception").replace(NOT_TAG_NAME, "_").ifEmpty { "_" }
 
 /** The HTTP status a load failed with, if any; shared by the retry policy and the player's fatal message. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)

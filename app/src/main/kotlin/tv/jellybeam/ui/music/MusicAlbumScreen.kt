@@ -80,7 +80,6 @@ import tv.jellybeam.ui.focus.requestFocusWithRetry
 import tv.jellybeam.ui.focus.withPlacement
 import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.MixSeedFfi
-import uniffi.jellybeam_core.PlaylistEntry
 import uniffi.jellybeam_core.SpecLineContext
 import uniffi.jellybeam_core.musicSpecLine
 
@@ -97,9 +96,9 @@ internal fun MusicAlbumScreen(
     albumId: String,
     isTop: Boolean,
     nav: MusicNav,
-    viewModel: MusicAlbumViewModel = viewModel(
-        factory = MusicAlbumViewModel.Factory(AppGraph.gateway, albumId) { musicSpecLine(it, SpecLineContext.ALBUM_CAPSULE) },
-    ),
+    viewModel: MusicAlbumViewModel = viewModel {
+        MusicAlbumViewModel(AppGraph.gateway, albumId, specLine = { musicSpecLine(it, SpecLineContext.ALBUM_CAPSULE) })
+    },
     menuModel: MusicMenuViewModel = rememberMusicMenu(),
 ) {
     val state by viewModel.state.collectAsState()
@@ -202,7 +201,7 @@ internal fun MusicPlaylistScreen(
     playlist: Card,
     isTop: Boolean,
     nav: MusicNav,
-    viewModel: MusicPlaylistViewModel = viewModel(factory = MusicPlaylistViewModel.Factory(AppGraph.gateway, playlist)),
+    viewModel: MusicPlaylistViewModel = viewModel { MusicPlaylistViewModel(AppGraph.gateway, playlist) },
     menuModel: MusicMenuViewModel = rememberMusicMenu(),
 ) {
     val state by viewModel.state.collectAsState()
@@ -363,7 +362,7 @@ private fun reorderKey(mode: ReorderMode, event: KeyEvent, send: (ReorderEvent) 
 
 /** A held row moves under focus, so the list keeps it in view. */
 @Composable
-private fun FollowHeldRow(listState: LazyListState, index: Int?) {
+internal fun FollowHeldRow(listState: LazyListState, index: Int?) {
     LaunchedEffect(index) {
         if (index == null || index < 0) return@LaunchedEffect
         val visible = listState.layoutInfo.visibleItemsInfo

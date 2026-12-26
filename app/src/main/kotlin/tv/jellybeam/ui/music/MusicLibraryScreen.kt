@@ -107,7 +107,7 @@ internal fun MusicLibraryScreen(
     view: ViewSnapshot,
     isTop: Boolean,
     nav: MusicNav,
-    viewModel: MusicLibraryViewModel = viewModel(factory = MusicLibraryViewModel.Factory(AppGraph.gateway, view, AppGraph.processScope)),
+    viewModel: MusicLibraryViewModel = viewModel { MusicLibraryViewModel(AppGraph.gateway, view, AppGraph.processScope) },
     menuModel: MusicMenuViewModel = rememberMusicMenu(),
 ) {
     val state by viewModel.state.collectAsState()

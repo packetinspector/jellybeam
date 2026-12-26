@@ -365,8 +365,7 @@ List<CollectionInfo> = emptyList()`, `memberOfCollections: Set<String>`
 
 Actions: `openMenu()`, `closeMenu()`, `enterCollections()`,
 `backFromCollections()`, `selectCollection(collection)`,
-`runAction(action)`, `confirmBulkMark()`, `dismissConfirm()`,
-`dismissToast()`. Marks and
+`runAction(action)`, `confirmBulkMark()`, `dismissConfirm()`. Marks and
 favorites: call the gateway, then set the toast; the header follows the
 mirror change event as it does after playback. Failures toast the error
 text and leave state untouched. Playback actions start

@@ -10,6 +10,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
 import java.net.UnknownHostException
+import tv.jellybeam.AppForeground
 import tv.jellybeam.MainDispatcherRule
 import tv.jellybeam.data.CoreGateway
 import tv.jellybeam.data.FakeCoreGateway
@@ -17,6 +18,8 @@ import tv.jellybeam.data.SettingsStore
 import tv.jellybeam.data.asFailure
 import tv.jellybeam.data.defaultTestSettings
 import tv.jellybeam.data.leaveEverythingAloneDecision
+import tv.jellybeam.ui.cards.PRELOAD_MAX_FIRES
+import tv.jellybeam.ui.cards.PRELOAD_REARM_MILLIS
 import tv.jellybeam.ui.cards.testCard
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
@@ -329,24 +332,13 @@ class PlaybackViewModelTest {
     }
 
     @Test
-    fun `itemType is copied onto the state and bufferedPositionTicks mirrors the player every tick`() = runTest(timeout = TEST_TIMEOUT) {
+    fun `itemType is copied onto the state`() = runTest(timeout = TEST_TIMEOUT) {
         val plan = samplePlan(itemType = "Episode")
         val gateway = FakeCoreGateway(preparePlaybackResult = Result.success(plan))
-        val player = FakePlaybackPlayer().apply { bufferedPositionTicksValue = 50_000_000L }
 
-        val viewModel = buildViewModel(gateway, player, plan.itemId)
+        val viewModel = buildViewModel(gateway, FakePlaybackPlayer(), plan.itemId)
         withSession(viewModel) {
             assertEquals("Episode", viewModel.state.value.itemType)
-            assertEquals(0L, viewModel.bufferedPositionTicks.value) // not yet ticked
-
-            advanceTimeBy(1_000L)
-            runCurrent()
-            assertEquals(50_000_000L, viewModel.bufferedPositionTicks.value)
-
-            player.bufferedPositionTicksValue = 90_000_000L
-            advanceTimeBy(1_000L)
-            runCurrent()
-            assertEquals(90_000_000L, viewModel.bufferedPositionTicks.value)
         }
     }
 
@@ -784,6 +776,73 @@ class PlaybackViewModelTest {
             // Still showing the same card a tick later -- must not preload again.
             advanceOneTick()
             assertEquals(listOf("ep-2"), gateway.preloadPlaybackCalls)
+        }
+    }
+
+    @Test
+    fun `a countdown card left up keeps the next episode warm, a bounded number of times, until dismissed`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = episodePlan("ep-1")
+        val nextCard = testCard(id = "ep-2", itemType = "Episode", name = "Episode Two", indexNumber = 2)
+        fun gateway() = FakeCoreGateway(
+            preparePlaybackResultsByItemId = mapOf("ep-1" to Result.success(plan)),
+            nextEpisodeByItemId = mapOf("ep-1" to nextCard),
+        )
+        val kept = gateway()
+        val keptPlayer = FakePlaybackPlayer()
+        val keptModel = buildViewModel(kept, keptPlayer, plan.itemId)
+        withSession(keptModel) {
+            keptPlayer.positionTicks = 170_000_000L
+            advanceOneTick()
+            advanceTimeBy(PRELOAD_REARM_MILLIS)
+            runCurrent()
+            assertEquals("the cache expired, so it is asked again", 2, kept.preloadPlaybackCalls.size)
+            advanceTimeBy(PRELOAD_REARM_MILLIS * PRELOAD_MAX_FIRES * 2)
+            runCurrent()
+            assertEquals("a card left up all night stops asking", PRELOAD_MAX_FIRES, kept.preloadPlaybackCalls.size)
+        }
+        val dismissed = gateway()
+        val dismissedPlayer = FakePlaybackPlayer()
+        val dismissedModel = buildViewModel(dismissed, dismissedPlayer, plan.itemId)
+        withSession(dismissedModel) {
+            dismissedPlayer.positionTicks = 170_000_000L
+            advanceOneTick()
+            dismissedModel.dismissNextUp()
+            advanceTimeBy(PRELOAD_REARM_MILLIS * 2)
+            runCurrent()
+            assertEquals(listOf("ep-2"), dismissed.preloadPlaybackCalls)
+        }
+    }
+
+    @Test
+    fun `under the countdown card nothing evicts the next episode's preload, and in the mini player it is asked once`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = episodePlan("ep-1")
+        val gateway = FakeCoreGateway(
+            preparePlaybackResultsByItemId = mapOf("ep-1" to Result.success(plan)),
+            nextEpisodeByItemId = mapOf("ep-1" to testCard(id = "ep-2", itemType = "Episode")),
+        )
+        val player = FakePlaybackPlayer()
+        val viewModel = buildViewModel(gateway, player, plan.itemId)
+        withSession(viewModel) {
+            viewModel.preloadStep(ListStep.Next)
+            runCurrent()
+            assertEquals("no card yet", 1, gateway.preloadPlaybackCalls.size)
+            player.positionTicks = 170_000_000L
+            advanceOneTick()
+            assertEquals("the card's own", 2, gateway.preloadPlaybackCalls.size)
+            viewModel.preloadStep(ListStep.Next)
+            runCurrent()
+            assertEquals("a step under the card", 2, gateway.preloadPlaybackCalls.size)
+            AppForeground.browsing.value = true
+            try {
+                advanceTimeBy(PRELOAD_REARM_MILLIS * 2)
+                runCurrent()
+                assertEquals("browsing beside the mini player", 2, gateway.preloadPlaybackCalls.size)
+            } finally {
+                AppForeground.browsing.value = false
+            }
+            advanceTimeBy(PRELOAD_REARM_MILLIS)
+            runCurrent()
+            assertEquals("full screen again", 3, gateway.preloadPlaybackCalls.size)
         }
     }
 
@@ -1413,7 +1472,7 @@ class PlaybackViewModelTest {
                 advanceOneTick()
 
                 assertNotNull("the still-watching card must appear", viewModel.state.value.stillWatching)
-                assertTrue("must not seek to the segment end while the decision governs it", player.seekCalls.isEmpty())
+                assertTrue("must not seek to the segment end while the decision governs it", player.soughtNothing)
                 assertNull("no AutoSkipped/Finish event", viewModel.events.replayCache.firstOrNull())
                 assertTrue(gateway.stopPlaybackCalls.isEmpty())
             }
@@ -1460,7 +1519,7 @@ class PlaybackViewModelTest {
 
                 assertEquals(listOf("ep-1", "ep-2"), gateway.preparePlaybackCalls)
                 assertEquals(plan2, player.loadedPlan)
-                assertTrue("no auto-skip seek", player.seekCalls.isEmpty())
+                assertTrue("no auto-skip seek", player.soughtNothing)
             }
         }
 
@@ -1869,7 +1928,7 @@ class PlaybackViewModelTest {
             assertNotNull("the next-up card appears", viewModel.state.value.nextUp)
             assertEquals(1, gateway.noteEpisodeFinishedCalls.size)
             assertEquals(listOf("ep-2"), gateway.preloadPlaybackCalls)
-            assertEquals("the commercial is auto-skipped", listOf(2_000L), player.seekCalls)
+            assertEquals("the commercial is auto-skipped", listOf(19_000L), player.seekToCalls)
         }
     }
 
@@ -1894,7 +1953,7 @@ class PlaybackViewModelTest {
                     if (viewModel.state.value.stillWatching != null) add("still-watching card")
                     if (gateway.noteEpisodeFinishedCalls.isNotEmpty()) add("still-watching decision")
                     if (gateway.preloadPlaybackCalls.isNotEmpty()) add("next-episode preload")
-                    if (player.seekCalls.isNotEmpty()) add("auto-skip seek")
+                    if (!player.soughtNothing) add("auto-skip seek")
                 }
                 assertEquals("an ended session evaluates no tick effects", emptyList<String>(), effects)
             }
@@ -1916,8 +1975,7 @@ class PlaybackViewModelTest {
         withSession(viewModel) {
             advanceOneTick()
 
-            // 6s (pre-skip position) -> 10s (segment end): a 4000ms delta.
-            assertEquals("exactly one seek, straight to the segment's end", listOf(4_000L), player.seekCalls)
+            assertEquals("exactly one seek, straight to the segment's end", listOf(10_000L), player.seekToCalls)
             assertEquals(100_000_000L, viewModel.positionTicks.value)
 
             val event = viewModel.events.replayCache.firstOrNull()
@@ -1943,18 +2001,18 @@ class PlaybackViewModelTest {
         val viewModel = buildViewModel(gateway, player, plan.itemId)
         withSession(viewModel) {
             advanceOneTick() // first tick: auto-skips once
-            assertEquals(1, player.seekCalls.size)
+            assertEquals(1, player.seekToCalls.size)
 
             advanceOneTick() // second tick: still "inside" the segment per the fake -- must not re-skip
-            assertEquals("no re-trigger while the same occurrence is still active", 1, player.seekCalls.size)
+            assertEquals("no re-trigger while the same occurrence is still active", 1, player.seekToCalls.size)
 
             // The viewer hits Undo, seeking back into the segment.
             val event = viewModel.events.replayCache.first() as PlaybackEvent.AutoSkipped
             viewModel.undoSkip(event.preSkipPositionTicks)
-            assertEquals(2, player.seekCalls.size) // the undo's own seek
+            assertEquals(2, player.seekToCalls.size) // the undo's own seek
 
             advanceOneTick() // a tick right after Undo must not immediately re-skip
-            assertEquals("Undo must not be immediately re-skipped", 2, player.seekCalls.size)
+            assertEquals("Undo must not be immediately re-skipped", 2, player.seekToCalls.size)
         }
     }
 
@@ -1972,7 +2030,7 @@ class PlaybackViewModelTest {
         withSession(viewModel) {
             advanceOneTick()
 
-            assertTrue("an Off segment is never seeked past", player.seekCalls.isEmpty())
+            assertTrue("an Off segment is never seeked past", player.soughtNothing)
             assertNull(viewModel.events.replayCache.firstOrNull())
         }
     }
@@ -1991,7 +2049,7 @@ class PlaybackViewModelTest {
         withSession(viewModel) {
             advanceOneTick()
 
-            assertTrue("an Ask segment is never auto-seeked", player.seekCalls.isEmpty())
+            assertTrue("an Ask segment is never auto-seeked", player.soughtNothing)
             assertNull(viewModel.events.replayCache.firstOrNull())
         }
     }
@@ -2307,7 +2365,8 @@ class PlaybackViewModelTest {
             val target = viewModel.tapSeek(10_000L) // raw target 25_000, past duration and the clamp
 
             assertEquals(19_000L, target)
-            assertEquals(listOf(15_000L, 4_000L), player.seekCalls) // 19_000 - 15_000
+            assertEquals(listOf(15_000L), player.seekCalls)
+            assertEquals("the clamped tap goes to the clamp itself", listOf(19_000L), player.seekToCalls)
         }
     }
 
@@ -2331,7 +2390,7 @@ class PlaybackViewModelTest {
     }
 
     @Test
-    fun `commitGlide at the end clamp pauses before seeking and forwards the exact delta`() = runTest(timeout = TEST_TIMEOUT) {
+    fun `commitGlide at the end clamp pauses before seeking to exactly the target`() = runTest(timeout = TEST_TIMEOUT) {
         val plan = samplePlan(startPositionTicks = 100_000_000L, runtimeTicks = 72_000_000_000L) // 10s in, 2h runtime
         val gateway = FakeCoreGateway(preparePlaybackResult = Result.success(plan))
         val player = FakePlaybackPlayer()
@@ -2344,7 +2403,7 @@ class PlaybackViewModelTest {
 
             assertEquals(1, player.pauseCallCount)
             assertFalse(player.playWhenReady)
-            assertEquals(listOf(40_000L), player.seekCalls) // 50_000 - 10_000
+            assertEquals(listOf(50_000L), player.seekToCalls)
         }
     }
 
@@ -2358,7 +2417,7 @@ class PlaybackViewModelTest {
         withSession(viewModel) {
             viewModel.commitGlide(targetMs = 50_000L, endClamped = false)
             assertEquals(0, player.pauseCallCount)
-            assertEquals(listOf(50_000L), player.seekCalls)
+            assertEquals(listOf(50_000L), player.seekToCalls)
         }
     }
 
@@ -3224,11 +3283,11 @@ class PlaybackViewModelTest {
             assertEquals(chapters, viewModel.state.value.chapters) // fetch resolves (Unconfined) right after
 
             assertEquals(100_000_000L, viewModel.jumpToChapter(forward = true)) // 0s -> Act One at 10s
-            assertEquals(listOf(10_000L), player.seekCalls)
+            assertEquals(listOf(10_000L), player.seekToCalls)
             assertEquals(100_000_000L, viewModel.positionTicks.value)
 
             assertEquals(0L, viewModel.jumpToChapter(forward = false)) // back to Cold Open at 0s
-            assertEquals(listOf(10_000L, -10_000L), player.seekCalls)
+            assertEquals(listOf(10_000L, 0L), player.seekToCalls)
             assertEquals(0L, viewModel.positionTicks.value)
         }
     }
@@ -3242,7 +3301,7 @@ class PlaybackViewModelTest {
         withSession(viewModel) {
             assertNull(viewModel.jumpToChapter(forward = true))
             assertNull(viewModel.jumpToChapter(forward = false))
-            assertTrue(player.seekCalls.isEmpty())
+            assertTrue(player.soughtNothing)
         }
     }
 
@@ -3271,7 +3330,7 @@ class PlaybackViewModelTest {
             viewModel.jumpToChapterStart(100_000_000L)
             viewModel.commitGlide(5_000L, endClamped = true)
 
-            assertTrue("no seekTo may reach the player", player.seekCalls.isEmpty())
+            assertTrue("no seekTo may reach the player", player.soughtNothing)
             assertEquals(0L, viewModel.positionTicks.value)
             assertEquals(0, player.pauseCallCount)
             assertEquals(PlaybackEvent.SeekUnavailable, viewModel.events.replayCache.first())
@@ -3324,7 +3383,7 @@ class PlaybackViewModelTest {
             player.firePlaybackStateChanged(Player.STATE_READY)
             advanceOneTick()
 
-            assertTrue(player.seekCalls.isEmpty())
+            assertTrue(player.soughtNothing)
             assertFalse(viewModel.events.replayCache.firstOrNull() is PlaybackEvent.AutoSkipped)
         }
     }
@@ -3370,7 +3429,7 @@ class PlaybackViewModelTest {
 
             assertNull(viewModel.seek(10_000L))
             assertNull(viewModel.skipSegment(sampleSegment(MediaSegmentKind.INTRO, 10_000_000L, 20_000_000L)))
-            assertTrue("no seekTo while unknown", player.seekCalls.isEmpty())
+            assertTrue("no seekTo while unknown", player.soughtNothing)
             assertFalse(viewModel.events.replayCache.firstOrNull() is PlaybackEvent.SeekUnavailable)
 
             player.seekabilityValue = Seekability.SEEKABLE
@@ -3394,7 +3453,7 @@ class PlaybackViewModelTest {
             val before = viewModel.skipSegment(intro)
 
             assertEquals(0L, before)
-            assertEquals(listOf(5_000L), player.seekCalls)
+            assertEquals(listOf(5_000L), player.seekToCalls)
             assertEquals(50_000_000L, viewModel.positionTicks.value)
         }
     }
@@ -3411,7 +3470,7 @@ class PlaybackViewModelTest {
 
             viewModel.undoSkip(before)
 
-            assertEquals(listOf(15_000L, -15_000L), player.seekCalls)
+            assertEquals(listOf(15_000L, 0L), player.seekToCalls)
             assertEquals(before, viewModel.positionTicks.value)
         }
     }
@@ -3444,7 +3503,7 @@ class PlaybackViewModelTest {
 
             viewModel.undoSkip()
 
-            assertEquals(listOf(15_000L, -15_000L), player.seekCalls)
+            assertEquals(listOf(15_000L, 0L), player.seekToCalls)
             assertEquals(before, viewModel.positionTicks.value)
             assertNull(viewModel.state.value.skipUndo)
         }
@@ -3468,7 +3527,7 @@ class PlaybackViewModelTest {
 
             viewModel.undoSkip()
 
-            assertEquals(listOf(15_000L), player.seekCalls)
+            assertEquals(listOf(15_000L), player.seekToCalls)
         }
     }
 
@@ -3485,7 +3544,7 @@ class PlaybackViewModelTest {
             viewModel.undoSkip()
 
             assertNull(viewModel.state.value.skipUndo)
-            assertEquals(listOf(15_000L), player.seekCalls)
+            assertEquals(listOf(15_000L), player.seekToCalls)
         }
     }
 
@@ -3961,6 +4020,23 @@ class PlaybackViewModelTest {
         }
     }
 
+    /** docs/12 §17: the stats sheet names what plays, a burned-in subtitle and a picked audio track included. */
+    @Test
+    fun `the stats sheet reads the playing audio stream and a burned subtitle`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan(playMethod = PlayMethodFfi.TRANSCODE, embeddedSubtitles = listOf(assStream), burnedSubtitleIndex = 2, deliveredAudioIndex = 4,
+            audioStreams = listOf(AudioStreamFfi(index = 4, displayTitle = "English", title = null, language = "eng", codec = "aac", channels = 2, isDefault = false)))
+        val player = FakePlaybackPlayer()
+        val viewModel = buildViewModel(FakeCoreGateway(preparePlaybackResult = Result.success(plan)), player, plan.itemId)
+        withSession(viewModel) {
+            player.fireTracksChanged(tracksOf(enAudio to true))
+            runCurrent()
+            assertEquals(4, viewModel.state.value.audioStreamIndex)
+            val (title, count) = viewModel.currentSubtitleSelection()
+            assertNotNull("burned in is not Off", title)
+            assertEquals(1, count)
+        }
+    }
+
     @Test
     fun `a Back-press exit while reconnecting cancels the pending retry and reports the remembered position`() = runTest(timeout = TEST_TIMEOUT) {
         val plan = samplePlan()
@@ -4026,7 +4102,7 @@ class PlaybackViewModelTest {
                 assertEquals(transcodePlan, player.loadedPlan)
                 assertEquals(PlayMethodFfi.TRANSCODE, viewModel.state.value.playMethod)
                 assertEquals(transcodePlan.transcodeReason, viewModel.state.value.transcodeReason)
-                assertEquals(transcodePlan.startPositionTicks, viewModel.positionTicks.value)
+                assertEquals(30_000_000L, viewModel.positionTicks.value)
                 // The fallback is a plan swap, not an exit -- no fatal event, no stop/abandon
                 // report.
                 assertNull(viewModel.events.replayCache.firstOrNull())
@@ -4327,6 +4403,48 @@ class PlaybackViewModelTest {
         ),
     )
 
+    /** docs/18 §3.1: Direct Play has no transcode to fall back to; Auto turns the same pick into one. */
+    @Test
+    fun `audio this TV can't decode is refused on Direct Play and left to the fallback on Auto`() {
+        val tracks = Tracks(
+            listOf(
+                Tracks.Group(TrackGroup(enAudio), false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(true)),
+                Tracks.Group(TrackGroup(format("audio/x-unknown", "deu")), false, intArrayOf(C.FORMAT_UNSUPPORTED_SUBTYPE), booleanArrayOf(false)),
+                Tracks.Group(TrackGroup(format("audio/x-unknown", "fre")), false, intArrayOf(C.FORMAT_UNSUPPORTED_SUBTYPE), booleanArrayOf(false)),
+            ),
+        )
+        val german = TrackMapping.toId(1, 0)
+        val french = TrackMapping.toId(2, 0)
+        for (auto in listOf(false, true)) runTest(timeout = TEST_TIMEOUT) {
+            val plan = samplePlan(seriesId = "series-1", transcodeFallbackAllowed = auto)
+            val gateway = FakeCoreGateway(preparePlaybackResult = Result.success(plan))
+            val player = FakePlaybackPlayer()
+            val viewModel = buildViewModel(gateway, player, plan.itemId)
+            withSession(viewModel) {
+                player.fireTracksChanged(tracks)
+                runCurrent()
+                assertEquals("auto=$auto offered", auto, gateway.resolveTracksCalls.single().tracks.any { it.id == german })
+                viewModel.chooseAudio(german)
+                runCurrent()
+                assertEquals("auto=$auto applied", auto, player.applyTrackDecisionCalls.any { it.first.audioTrackId == german })
+                assertEquals("auto=$auto remembered", auto, gateway.rememberTrackMemoryCalls.isNotEmpty())
+                assertEquals("auto=$auto notice", !auto, viewModel.state.value.trackChangeFailed)
+                if (!auto) return@withSession
+                val negotiating = CompletableDeferred<Unit>()
+                gateway.prepareTranscodeFallbackGate = negotiating
+                gateway.prepareTranscodeFallbackResult = Result.success(samplePlan(playMethod = PlayMethodFfi.TRANSCODE, playSessionId = "landed"))
+                player.fireError(PlaybackException("no decoder", null, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED))
+                runCurrent()
+                viewModel.chooseAudio(french)
+                runCurrent()
+                assertEquals("a pick while the fallback negotiates counts", 2, gateway.rememberTrackMemoryCalls.size)
+                assertFalse(viewModel.state.value.trackChangeFailed)
+                negotiating.complete(Unit)
+                runCurrent()
+            }
+        }
+    }
+
     private fun TestScope.collectEvents(viewModel: PlaybackViewModel): List<PlaybackEvent> =
         mutableListOf<PlaybackEvent>().also { seen ->
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.events.collect { seen += it } }
@@ -4523,13 +4641,13 @@ class PlaybackViewModelTest {
             assertTrue(events.isEmpty())
             advanceTimeBy(1_500L)
             runCurrent()
-            assertEquals("the viewer's manual fix first, a millisecond on: Media3 ignores a seek to where it is", listOf(positionMs + 1), player.groupSeekCalls)
+            assertEquals("the viewer's manual fix first, a millisecond on: Media3 ignores a seek to where it is", listOf(positionMs + 1), player.seekToCalls)
             assertTrue(events.isEmpty())
             advanceTimeBy(15_500L)
             runCurrent()
             assertEquals(listOf(PlaybackEvent.FinishWithMessage(ResourceUiStrings.default.get(message))), events)
             assertEquals("at its position, never watched", listOf(PlaybackTicks.msToTicks(positionMs)), gateway.stopPlaybackCalls)
-            assertEquals("one re-seek per load", listOf(positionMs + 1), player.groupSeekCalls)
+            assertEquals("one re-seek per load", listOf(positionMs + 1), player.seekToCalls)
         }
     }
 
@@ -4541,7 +4659,7 @@ class PlaybackViewModelTest {
             advanceTimeBy(60_000L)
             runCurrent()
             assertTrue(events.isEmpty())
-            assertTrue(player.groupSeekCalls.isEmpty())
+            assertTrue(player.seekToCalls.isEmpty())
             assertTrue(gateway.stopPlaybackCalls.isEmpty())
         }
     }
@@ -4568,7 +4686,7 @@ class PlaybackViewModelTest {
                 runCurrent()
             }
             assertTrue("a load in flight is never the safety net's", events.isEmpty())
-            assertTrue(player.groupSeekCalls.isEmpty())
+            assertTrue(player.seekToCalls.isEmpty())
             assertTrue(gateway.stopPlaybackCalls.isEmpty())
         }
     }
@@ -7215,7 +7333,7 @@ class PlaybackViewModelTest {
                 viewModel.playNextEpisode() // autoplay: the next episode reaches READY inside the 5s window
                 runCurrent()
                 assertEquals(plan2, player.loadedPlan)
-                val seeksOnceNextEpisodeLoaded = player.seekCalls.size
+                val seeksOnceNextEpisodeLoaded = player.seekToCalls.size
 
                 viewModel.undoSkip() // Select with the OSD hidden
                 runCurrent()
@@ -7223,7 +7341,7 @@ class PlaybackViewModelTest {
                 assertEquals(
                     "an Undo from the old session must not seek the new item",
                     seeksOnceNextEpisodeLoaded,
-                    player.seekCalls.size,
+                    player.seekToCalls.size,
                 )
             }
         }
@@ -7244,7 +7362,7 @@ class PlaybackViewModelTest {
             viewModel.skipSegment(credits)
             viewModel.undoSkip()
 
-            assertEquals(listOf(4_000L, -4_000L), player.seekCalls)
+            assertEquals(listOf(19_000L, 15_000L), player.seekToCalls)
             assertNull(viewModel.state.value.skipUndo)
         }
     }
@@ -7284,7 +7402,7 @@ class PlaybackViewModelTest {
                 if (viewModel.state.value.nextUp != null) add("next-up card")
                 if (gateway.noteEpisodeFinishedCalls.isNotEmpty()) add("still-watching decision")
                 if (gateway.preloadPlaybackCalls.isNotEmpty()) add("next-episode preload")
-                if (player.seekCalls.isNotEmpty()) add("auto-skip seek")
+                if (!player.soughtNothing) add("auto-skip seek")
             }
             assertEquals("a replaced session evaluates no tick effects", emptyList<String>(), effects)
         }
@@ -7477,6 +7595,8 @@ class PlaybackViewModelTest {
             val player = FakePlaybackPlayer().apply { positionTicks = 170_000_000L }
             val viewModel = buildViewModel(gateway, player, plan.itemId)
             withSession(viewModel) {
+                // A natural end with an episode to follow asks or advances instead of stopping.
+                if (entry == FinalStop.NATURAL_END) viewModel.dismissNextUp()
                 if (entry == FinalStop.STILL_WATCHING_TIMEOUT) {
                     advanceOneTick()
                     assertNotNull("$entry: the card is up", viewModel.state.value.stillWatching)
@@ -7686,13 +7806,13 @@ class PlaybackViewModelTest {
         withSession(viewModel) {
             viewModel.seekToPositionMs(40_000L)
 
-            assertEquals(listOf(30_000L), player.seekCalls)
+            assertEquals(listOf(40_000L), player.seekToCalls)
             assertEquals(400_000_000L, viewModel.positionTicks.value)
 
             player.seekabilityValue = Seekability.UNSEEKABLE
             viewModel.seekToPositionMs(60_000L)
 
-            assertEquals(listOf(30_000L), player.seekCalls)
+            assertEquals(listOf(40_000L), player.seekToCalls)
         }
     }
 
@@ -8244,7 +8364,7 @@ class PlaybackViewModelTest {
     ) = runTest(timeout = TEST_TIMEOUT) {
         gateway.syncPlayGroup = SyncPlayGroup.Starting(name = "member-a's group")
         val player = FakePlaybackPlayer()
-        val viewModel = buildViewModel(gateway, playerOf(player), itemId, forGroup = true)
+        val viewModel = buildViewModel(gateway, playerOf(player), itemId, forGroup = true, monotonicClock = Clock { testScheduler.currentTime })
         val dispatcher = StandardTestDispatcher(testScheduler)
         val entry = SyncPlayExecutor.create(gateway.accountEpoch, gateway) { epoch ->
             SyncPlayExecutor(gateway, epoch, {}, backgroundScope, dispatcher) { 1_000_000L + testScheduler.currentTime }
@@ -8262,8 +8382,8 @@ class PlaybackViewModelTest {
 
     /** As ExoPlayer: a seek buffers, reported with whatever play intent the player has at that moment. */
     private class SeekBuffersPlayer(private val fake: FakePlaybackPlayer) : PlaybackPlayer by fake {
-        override fun seekGroup(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
-            fake.seekGroup(targetMs, onLanded)
+        override fun seekTo(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
+            fake.seekTo(targetMs, onLanded)
             fake.firePlaybackStateChanged(Player.STATE_BUFFERING)
         }
     }
@@ -8310,7 +8430,8 @@ class PlaybackViewModelTest {
             runCurrent()
 
             assertEquals(1, player.togglePlayPauseCallCount)
-            assertEquals(6, player.seekCalls.size)
+            assertEquals(2, player.seekCalls.size)
+            assertEquals(4, player.seekToCalls.size)
             assertEquals(0, gateway.syncPlayCalls)
             assertNull(viewModel.state.value.syncPlay)
         }
@@ -8389,7 +8510,7 @@ class PlaybackViewModelTest {
             assertEquals(0, rig.player.togglePlayPauseCallCount)
             assertEquals(0, rig.player.pauseCallCount)
             assertEquals(emptyList<Long>(), rig.player.seekCalls)
-            assertEquals(emptyList<Long>(), rig.player.groupSeekCalls)
+            assertEquals(emptyList<Long>(), rig.player.seekToCalls)
             assertEquals(300_000_000L, viewModel.positionTicks.value)
         }
 
@@ -8468,6 +8589,7 @@ class PlaybackViewModelTest {
         groupTest(gateway, itemId = plan.itemId) { rig ->
             rig.loadAndLand(plan.itemId, startTicks = 170_000_000L)
             rig.player.playWhenReady = true
+            rig.player.isPlaying = true
             advanceOneTick()
             advanceOneTick()
             rig.viewModel.setPlaybackRate(2f)
@@ -8576,7 +8698,7 @@ class PlaybackViewModelTest {
         rig.player.playWhenReady = true
         rig.directive(2uL, SyncPlayDirective.Seek(450_000_000L))
 
-        assertEquals(listOf(45_000L), rig.player.groupSeekCalls)
+        assertEquals(listOf(45_000L), rig.player.seekToCalls)
         assertFalse(rig.player.playWhenReady)
         rig.player.groupLanded!!(450_000_000L, 120L)
         runCurrent()
@@ -8592,7 +8714,7 @@ class PlaybackViewModelTest {
         assertFalse(rig.player.playWhenReady)
         rig.directive(3uL, SyncPlayDirective.Unpause(positionTicks = 50_000_000L, dueWallMs = now))
 
-        assertEquals(listOf(5_000L), rig.player.groupSeekCalls)
+        assertEquals(listOf(5_000L), rig.player.seekToCalls)
         assertTrue(rig.player.playWhenReady)
         assertNull(rig.player.groupLanded)
     }
@@ -8601,8 +8723,8 @@ class PlaybackViewModelTest {
     private class SerializedSeekPlayer(private val fake: FakePlaybackPlayer) : PlaybackPlayer by fake {
         private val seeks = SeekSerializer()
 
-        override fun seekGroup(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
-            fake.seekGroup(targetMs, onLanded)
+        override fun seekTo(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
+            fake.seekTo(targetMs, onLanded)
             val report = onLanded?.let { { ms: Long, latencyMs: Long -> it(ms * 10_000L, latencyMs) } }
             if (seeks.request(targetMs, nowMs = 0L, report) is SeekSerializer.Decision.Issue) fake.positionTicks = targetMs * 10_000L
         }
@@ -8621,7 +8743,7 @@ class PlaybackViewModelTest {
             rig.player.playWhenReady = true
             rig.directive(2uL, SyncPlayDirective.Correct(300_000_000L))
             rig.directive(3uL, SyncPlayDirective.Pause(freezeTicks = 100_000_000L, dueWallMs = 1_000_000L + testScheduler.currentTime))
-            assertEquals("the pause aligns behind the correction", listOf(30_000L, 10_000L), rig.player.groupSeekCalls)
+            assertEquals("the pause aligns behind the correction", listOf(30_000L, 10_000L), rig.player.seekToCalls)
 
             player!!.land(nowMs = 200L)
             player!!.land(nowMs = 450L)
@@ -8629,6 +8751,8 @@ class PlaybackViewModelTest {
             assertEquals(SyncPlayInput.SeekLanded(2uL, 100_000_000L), rig.inputs.last())
 
             advanceOneTick()
+            assertEquals("docs/28 §5: a buffering player is not drifting", SyncPlayInput.SeekLanded(2uL, 100_000_000L), rig.inputs.last())
+            rig.player.isPlaying = true
             advanceOneTick()
             assertEquals("steady again, so drift is sampled", SyncPlayInput.PositionSample(100_000_000L), rig.inputs.last())
         }
@@ -8644,7 +8768,7 @@ class PlaybackViewModelTest {
             rig.player.firePlaybackStateChanged(Player.STATE_READY)
             runCurrent()
 
-            assertEquals(listOf(5_000L), rig.player.groupSeekCalls)
+            assertEquals(listOf(5_000L), rig.player.seekToCalls)
             assertTrue(rig.player.playWhenReady)
             assertEquals(listOf<SyncPlayInput>(SyncPlayInput.ItemLoaded("entry-1", 0L)), rig.inputs)
         }
@@ -8706,8 +8830,8 @@ class PlaybackViewModelTest {
 
     /** As ExoPlayer: a seek moves the reported position to its target at once. */
     private class SeekMovesPlayer(private val fake: FakePlaybackPlayer) : PlaybackPlayer by fake {
-        override fun seekGroup(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
-            fake.seekGroup(targetMs, onLanded)
+        override fun seekTo(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
+            fake.seekTo(targetMs, onLanded)
             fake.positionTicks = targetMs * 10_000L
         }
     }
@@ -8774,7 +8898,116 @@ class PlaybackViewModelTest {
         assertEquals(listOf(500L, 600L), seeksAfterGroupSeek(asked, 400L))
         assertEquals(emptyList<Long>(), seeksAfterGroupSeek(asked, 600L))
         assertEquals(emptyList<Long>(), seeksAfterGroupSeek(asked, 900L))
-        assertEquals("the oldest matching ask is the one that ran", listOf(500L, 400L), seeksAfterGroupSeek(listOf(400L, 500L, 400L), 400L))
+        assertEquals("the newest matching ask is the one that ran", emptyList<Long>(), seeksAfterGroupSeek(listOf(400L, 500L, 400L), 400L))
+    }
+
+    /** docs/28 §4: the group skipped the middle asks, so the last matching one is the ask that ran. */
+    @Test
+    fun `a repeated ask leaves nothing behind once the group has caught up`() =
+        groupTest(groupGateway(samplePlan(itemId = "item-g", runtimeTicks = 6_000_000_000L)), playerOf = ::SeekMovesPlayer) { rig ->
+            rig.loadAndLand("item-g", startTicks = 150_000_000L)
+            repeat(4) { rig.viewModel.seek(-10_000L, resolveTrickplay = false) }
+            rig.directive(2uL, SyncPlayDirective.Seek(50_000_000L))
+            rig.directive(3uL, SyncPlayDirective.Seek(0L))
+            rig.player.positionTicks = 3_000_000_000L
+            rig.viewModel.seek(10_000L, resolveTrickplay = false)
+            runCurrent()
+            assertEquals("the tap counts from the player", 3_100_000_000L, rig.inputs.filterIsInstance<SyncPlayInput.Seek>().last().ticks)
+        }
+
+    /** docs/28 §5: the group starting to play says nothing about an ask still on its way. */
+    @Test
+    fun `a group unpause leaves the taps adding up`() =
+        groupTest(groupGateway(samplePlan(itemId = "item-g", runtimeTicks = 6_000_000_000L)), playerOf = ::SeekMovesPlayer) { rig ->
+            rig.loadAndLand("item-g", startTicks = 300_000_000L)
+            rig.viewModel.seek(10_000L, resolveTrickplay = false)
+            val now = 1_000_000L + testScheduler.currentTime
+            rig.directive(2uL, SyncPlayDirective.Unpause(positionTicks = 300_000_000L, dueWallMs = now))
+            assertTrue("the group plays", rig.player.playCallCount > 0)
+            rig.viewModel.seek(10_000L, resolveTrickplay = false)
+            runCurrent()
+            assertEquals(listOf(400_000_000L, 500_000_000L), rig.inputs.filterIsInstance<SyncPlayInput.Seek>().map { it.ticks })
+        }
+
+    /** docs/28 §4: the core keeps only the newest held command, so an Unpause can stand in for our Seek. */
+    @Test
+    fun `an unpause from our own target ends that ask`() =
+        groupTest(groupGateway(samplePlan(itemId = "item-g", runtimeTicks = 6_000_000_000L)), playerOf = ::SeekMovesPlayer) { rig ->
+            rig.loadAndLand("item-g", startTicks = 300_000_000L)
+            repeat(2) { rig.viewModel.seek(10_000L, resolveTrickplay = false) }
+            rig.directive(2uL, SyncPlayDirective.Seek(400_000_000L))
+            rig.directive(3uL, SyncPlayDirective.Unpause(positionTicks = 512_000_000L, dueWallMs = 1_000_000L + testScheduler.currentTime))
+            rig.player.positionTicks = 580_000_000L
+            rig.viewModel.seek(10_000L, resolveTrickplay = false)
+            runCurrent()
+            assertEquals(680_000_000L, rig.inputs.filterIsInstance<SyncPlayInput.Seek>().last().ticks)
+        }
+
+    /** docs/28 §5: a request that failed leaves no target behind for a skip much later. */
+    @Test
+    fun `an ask the group never ran stops counting after its lifetime`() =
+        groupTest(groupGateway(samplePlan(itemId = "item-g", runtimeTicks = 6_000_000_000L)), playerOf = ::SeekMovesPlayer) { rig ->
+            rig.loadAndLand("item-g", startTicks = 300_000_000L)
+            rig.viewModel.seek(10_000L, resolveTrickplay = false)
+            testScheduler.advanceTimeBy(ASK_LIFETIME_MS)
+            rig.player.positionTicks = 2_000_000_000L
+            rig.viewModel.seek(10_000L, resolveTrickplay = false)
+            runCurrent()
+            assertEquals(2_100_000_000L, rig.inputs.filterIsInstance<SyncPlayInput.Seek>().last().ticks)
+        }
+
+    /** docs/28 §4: a tap right after a glide adds to the glide's target, not to the old position. */
+    @Test
+    fun `a group tap after a glide adds to the glide's target`() =
+        groupTest(groupGateway(samplePlan(itemId = "item-g", runtimeTicks = 6_000_000_000L)), playerOf = ::SeekMovesPlayer) { rig ->
+            rig.loadAndLand("item-g", startTicks = 300_000_000L)
+            rig.viewModel.commitGlide(300_000L, endClamped = false)
+            rig.viewModel.seek(-10_000L, resolveTrickplay = false)
+            runCurrent()
+            assertEquals(listOf(3_000_000_000L, 2_900_000_000L), rig.inputs.filterIsInstance<SyncPlayInput.Seek>().map { it.ticks })
+        }
+
+    /** docs/28 §4: a second chapter press before the group answers goes one chapter further. */
+    @Test
+    fun `two chapter presses in a group move two chapters`() {
+        val plan = samplePlan(itemId = "item-g", runtimeTicks = 6_000_000_000L)
+        val chapters = listOf(sampleChapter("A", 0L), sampleChapter("B", 1_000_000_000L), sampleChapter("C", 2_000_000_000L))
+        val gateway = FakeCoreGateway(
+            preparePlaybackResult = Result.success(plan),
+            itemDetailResultsByItemId = mapOf("item-g" to Result.success(sampleItemDetail(chapters = chapters))),
+        )
+        groupTest(gateway, playerOf = ::SeekMovesPlayer) { rig ->
+            rig.loadAndLand("item-g")
+            rig.player.fireRenderedFirstFrame()
+            runCurrent()
+            assertEquals("sanity", chapters, rig.viewModel.state.value.chapters)
+            repeat(2) { rig.viewModel.jumpToChapter(forward = true) }
+            runCurrent()
+            assertEquals(listOf(1_000_000_000L, 2_000_000_000L), rig.inputs.filterIsInstance<SyncPlayInput.Seek>().map { it.ticks })
+        }
+    }
+
+    /** As ExoPlayer: a relative seek adds to the live position, an exact one goes to its target. */
+    private class LandingPlayer(private val fake: FakePlaybackPlayer) : PlaybackPlayer by fake {
+        override fun seekBy(deltaMs: Long) {
+            fake.positionTicks += deltaMs * 10_000L
+        }
+        override fun seekTo(targetMs: Long, onLanded: ((landedTicks: Long, latencyMs: Long) -> Unit)?) {
+            fake.positionTicks = targetMs * 10_000L
+        }
+    }
+
+    /** docs/12 §9: the player runs ahead of the once-a-second position, and a chapter still lands on its start. */
+    @Test
+    fun `an absolute seek lands on its target between two position ticks`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan(runtimeTicks = 6_000_000_000L)
+        val fake = FakePlaybackPlayer()
+        val viewModel = buildViewModel(FakeCoreGateway(preparePlaybackResult = Result.success(plan)), LandingPlayer(fake), plan.itemId)
+        withSession(viewModel) {
+            fake.positionTicks = 9_000_000L
+            viewModel.jumpToChapterStart(1_000_000_000L)
+            assertEquals(1_000_000_000L, fake.positionTicks)
+        }
     }
 
     /** docs/28 §1, design Q4: a transcode needs its own stream, so the viewer leaves and falls back solo. */
@@ -8952,5 +9185,181 @@ class PlaybackViewModelTest {
         rig.viewModel.trackPickRefusedShown()
         assertFalse(rig.viewModel.state.value.trackPickRefused)
         assertTrue(rig.gateway.prepareTranscodeFallbackCalls.isEmpty())
+    }
+
+    // -- a seek, a hold or an end met between two ticks --------------------------
+
+    private fun twoEpisodes(vararg decisions: StillWatchingDecision) = FakeCoreGateway(
+        preparePlaybackResultsByItemId = mapOf(
+            "ep-1" to Result.success(episodePlan("ep-1")),
+            "ep-2" to Result.success(episodePlan("ep-2")),
+        ),
+        nextEpisodeByItemId = mapOf("ep-1" to testCard(id = "ep-2", itemType = "Episode", name = "Episode Two", indexNumber = 2)),
+        noteEpisodeFinishedDecisions = ArrayDeque(decisions.toList()),
+    )
+
+    /** docs/12 §13: a skip can reach the end within one tick, before the card was ever evaluated. */
+    @Test
+    fun `an end met before the next tick still autoplays, or asks`() {
+        for (decision in StillWatchingDecision.entries) runTest(timeout = TEST_TIMEOUT) {
+            val gateway = twoEpisodes(decision)
+            val player = FakePlaybackPlayer()
+            val viewModel = buildViewModel(gateway, player, "ep-1")
+            withSession(viewModel) {
+                player.firePlaybackStateChanged(Player.STATE_ENDED)
+                runCurrent()
+                assertNull("$decision", viewModel.events.replayCache.firstOrNull())
+                when (decision) {
+                    StillWatchingDecision.COUNTDOWN -> assertEquals(listOf("ep-1", "ep-2"), gateway.preparePlaybackCalls)
+                    StillWatchingDecision.ASK_STILL_WATCHING -> assertNotNull(viewModel.state.value.stillWatching)
+                }
+            }
+        }
+    }
+
+    /** docs/12 §9: an end reached under the end-clamp hold, or with the card dismissed, just finishes. */
+    @Test
+    fun `an end met under the hold or after a dismissal finishes`() {
+        for (held in listOf(true, false)) runTest(timeout = TEST_TIMEOUT) {
+            val gateway = twoEpisodes(StillWatchingDecision.COUNTDOWN)
+            val player = FakePlaybackPlayer()
+            val viewModel = buildViewModel(gateway, player, "ep-1")
+            withSession(viewModel) {
+                if (held) viewModel.commitGlide(targetMs = 19_000L, endClamped = true) else viewModel.dismissNextUp()
+                player.firePlaybackStateChanged(Player.STATE_ENDED)
+                runCurrent()
+                assertEquals("held=$held", PlaybackEvent.Finish, viewModel.events.replayCache.firstOrNull())
+                assertEquals("held=$held", listOf("ep-1"), gateway.preparePlaybackCalls)
+            }
+        }
+    }
+
+    @Test
+    fun `the next-up card goes as its episode hands over`() = runTest(timeout = TEST_TIMEOUT) {
+        val gateway = twoEpisodes(StillWatchingDecision.COUNTDOWN)
+        val player = FakePlaybackPlayer().apply { positionTicks = 170_000_000L }
+        val viewModel = buildViewModel(gateway, player, "ep-1")
+        withSession(viewModel) {
+            advanceOneTick()
+            assertNotNull(viewModel.state.value.nextUp)
+            val stopping = CompletableDeferred<Unit>().also { gateway.stopPlaybackGate = it }
+            viewModel.playNext()
+            runCurrent()
+            assertNull("Back would promise to dismiss what already began", viewModel.state.value.nextUp)
+            stopping.complete(Unit)
+            runCurrent()
+            assertEquals(listOf("ep-1", "ep-2"), gateway.preparePlaybackCalls)
+        }
+    }
+
+    @Test
+    fun `an explicit Play in a running player resets the still-watching count`() = runTest(timeout = TEST_TIMEOUT) {
+        val gateway = twoEpisodes()
+        val viewModel = buildViewModel(gateway, FakePlaybackPlayer(), "ep-1")
+        withSession(viewModel) {
+            assertEquals(1, gateway.resetStillWatchingCalls.size)
+            viewModel.replaceItem("ep-2")
+            runCurrent()
+            assertEquals(2, gateway.resetStillWatchingCalls.size)
+        }
+    }
+
+    /** docs/18 §3: a seek while the transcode is being negotiated is where the new stream opens. */
+    @Test
+    fun `a transcode opens where the viewer sought meanwhile`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan(transcodeFallbackAllowed = true)
+        val transcode = samplePlan(playMethod = PlayMethodFfi.TRANSCODE, startPositionTicks = 30_000_000L)
+        val negotiating = CompletableDeferred<Unit>()
+        val gateway = FakeCoreGateway(
+            preparePlaybackResult = Result.success(plan),
+            prepareTranscodeFallbackResult = Result.success(transcode),
+        ).apply { prepareTranscodeFallbackGate = negotiating }
+        val player = FakePlaybackPlayer().apply { positionTicks = 30_000_000L }
+        val viewModel = buildViewModel(gateway, player, plan.itemId)
+        withSession(viewModel) {
+            advanceOneTick()
+            player.fireError(PlaybackException("boom", null, PlaybackException.ERROR_CODE_DECODING_FAILED))
+            viewModel.seekToPositionMs(600_000L)
+            negotiating.complete(Unit)
+            runCurrent()
+            assertEquals(transcode, player.loadedPlan)
+            assertEquals(LoadStart.At(6_000_000_000L), player.lastLoadStart)
+            assertEquals(6_000_000_000L, viewModel.positionTicks.value)
+        }
+    }
+
+    /** docs/12 §12: the rate is the session's, and a fallback is the same session on another stream. */
+    @Test
+    fun `a transcode fallback keeps the playback rate`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan(transcodeFallbackAllowed = true)
+        val gateway = FakeCoreGateway(
+            preparePlaybackResult = Result.success(plan),
+            prepareTranscodeFallbackResult = Result.success(samplePlan(playMethod = PlayMethodFfi.TRANSCODE)),
+        )
+        val player = FakePlaybackPlayer()
+        val viewModel = buildViewModel(gateway, player, plan.itemId)
+        withSession(viewModel) {
+            advanceOneTick()
+            viewModel.setPlaybackRate(1.5f)
+            player.fireError(PlaybackException("boom", null, PlaybackException.ERROR_CODE_DECODING_FAILED))
+            runCurrent()
+            assertEquals(PlayMethodFfi.TRANSCODE, player.loadedPlan?.playMethod)
+            assertEquals("the new stream is told the rate", listOf(1f, 1.5f, 1.5f), player.setPlaybackRateCalls)
+            assertEquals(1.5f, viewModel.state.value.playbackRate)
+        }
+    }
+
+    /** docs/12 §9: only the viewer resuming ends the hold, never the load of a transcode under it. */
+    @Test
+    fun `a transcode loaded while paused never intends to play`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan(transcodeFallbackAllowed = true)
+        val gateway = FakeCoreGateway(
+            preparePlaybackResult = Result.success(plan),
+            prepareTranscodeFallbackResult = Result.success(samplePlan(playMethod = PlayMethodFfi.TRANSCODE)),
+        )
+        val player = FakePlaybackPlayer()
+        val intents = mutableListOf<Boolean>()
+        val viewModel = buildViewModel(gateway, IntentLoggingPlayer(player, intents), plan.itemId)
+        withSession(viewModel) {
+            player.playWhenReady = false
+            intents.clear()
+            player.fireError(PlaybackException("boom", null, PlaybackException.ERROR_CODE_DECODING_FAILED))
+            assertEquals(PlayMethodFfi.TRANSCODE, player.loadedPlan?.playMethod)
+            assertEquals(listOf(false), intents)
+        }
+    }
+
+    /** The cleared player goes idle before the final Stopped leaves; that is no un-pause of the ended title. */
+    @Test
+    fun `stopping a paused title reports no un-pause`() = runTest(timeout = TEST_TIMEOUT) {
+        val gateway = FakeCoreGateway(preparePlaybackResult = Result.success(samplePlan()))
+        val fake = FakePlaybackPlayer()
+        val viewModel = buildViewModel(gateway, IdleOnClearPlayer(fake), "item-1")
+        withSession(viewModel) {
+            fake.firePlaybackStateChanged(Player.STATE_READY)
+            fake.firePlayWhenReadyChanged(false)
+            runCurrent()
+            assertEquals(listOf(true), gateway.reportPausedCalls.takeLast(1))
+            val before = gateway.reportPausedCalls.size
+            viewModel.stopPlaybackOnce()
+            runCurrent()
+            assertEquals(before, gateway.reportPausedCalls.size)
+        }
+    }
+}
+
+/** Logs the play intent each load leaves behind. */
+private class IntentLoggingPlayer(private val fake: FakePlaybackPlayer, private val intents: MutableList<Boolean>) : PlaybackPlayer by fake {
+    override fun load(plan: PlaybackPlan, tolerateMislabeledLevels: Boolean, audioDecoderPreferences: AudioDecoderPreferences, fullAssStyling: Boolean, start: LoadStart, playWhenReady: Boolean) {
+        fake.load(plan, tolerateMislabeledLevels, audioDecoderPreferences, fullAssStyling, start, playWhenReady)
+        intents += fake.playWhenReady
+    }
+}
+
+/** As ExoPlayer, whose stop announces IDLE before it returns. */
+private class IdleOnClearPlayer(private val fake: FakePlaybackPlayer) : PlaybackPlayer by fake {
+    override fun stopAndClear() {
+        fake.stopAndClear()
+        fake.firePlaybackStateChanged(Player.STATE_IDLE)
     }
 }

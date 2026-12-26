@@ -88,17 +88,12 @@
     <string name="music_eyebrow_playlist">Playlist</string>
     <!-- Album page eyebrow with the date the server added it. -->
     <string name="music_eyebrow_added">%1$s │ Added %2$s</string>
-    <!-- Playlist page eyebrow with the date it last changed. -->
-    <string name="music_eyebrow_changed">%1$s │ Changed %2$s</string>
 
     <!-- Page actions. -->
     <string name="music_play_all">Play all</string>
     <string name="music_play">Play</string>
     <string name="music_shuffle">Shuffle</string>
     <string name="music_instant_mix">Instant Mix</string>
-    <string name="music_favorite_add">Add to favorites</string>
-    <string name="music_favorite_remove">Remove from favorites</string>
-    <string name="music_more_actions">More actions</string>
     <string name="music_most_played">Most played</string>
     <string name="music_appears_on">Appears on</string>
     <!-- Album page disc header when the album has more than one disc (cased up in code). -->

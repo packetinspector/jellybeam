@@ -183,9 +183,10 @@ class SyncPlayViewTest {
     }
 
     @Test
-    fun `the group waits only in its Waiting phase`() {
+    fun `the group waits only in its Waiting phase and is paused only in its Paused phase`() {
         SyncPlayPhase.entries.forEach { phase ->
             assertEquals("$phase", phase == SyncPlayPhase.WAITING, osd(exec(group = playing.copy(phase = phase)))?.waiting)
+            assertEquals("$phase", phase == SyncPlayPhase.PAUSED, osd(exec(group = playing.copy(phase = phase)))?.paused)
         }
     }
 

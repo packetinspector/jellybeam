@@ -1,7 +1,5 @@
 package tv.jellybeam.player
 
-import java.net.ConnectException
-import java.net.NoRouteToHostException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -17,51 +15,16 @@ import javax.net.ssl.SSLPeerUnverifiedException
  */
 object ReconnectPolicy {
 
-    /** A chain longer than this counts as "no cause found", guarding a pathological cycle. */
-    private const val MAX_CAUSE_CHAIN_DEPTH = 16
-
     /**
      * `true` only when [error]'s cause chain contains a concrete transient transport failure (HTTP
      * codes like 401/403/404 are permanent -- see [NetworkAwareLoadErrorHandlingPolicy]).
      * Certificate failures override a surrounding [SSLException]: those never recover by retrying.
      */
     fun isRecoverable(error: Throwable?): Boolean {
-        // Bounded chain checked for permanent TLS failures before a broader SSLException higher up.
-        var certificateCause = error
-        var certificateDepth = 0
-        while (certificateCause != null && certificateDepth < MAX_CAUSE_CHAIN_DEPTH) {
-            if (
-                certificateCause is SSLPeerUnverifiedException ||
-                certificateCause is CertificateException ||
-                certificateCause is CertPathValidatorException
-            ) {
-                return false
-            }
-            val next = certificateCause.cause
-            if (next == null || next === certificateCause) break
-            certificateCause = next
-            certificateDepth++
-        }
-
-        var cause = error
-        var depth = 0
-        while (cause != null && depth < MAX_CAUSE_CHAIN_DEPTH) {
-            if (
-                cause is UnknownHostException ||
-                cause is NoRouteToHostException ||
-                cause is SocketTimeoutException ||
-                cause is ConnectException ||
-                cause is SocketException ||
-                cause is SSLException
-            ) {
-                return true
-            }
-            val next = cause.cause
-            if (next == null || next === cause) break // self-referential cause -- Throwable's own documented terminal case
-            cause = next
-            depth++
-        }
-        return false
+        // The whole chain is checked for permanent TLS failures before a broader SSLException higher up.
+        if (causes(error).any { it is SSLPeerUnverifiedException || it is CertificateException || it is CertPathValidatorException }) return false
+        // SocketException covers the refused and no-route failures.
+        return causes(error).any { it is UnknownHostException || it is SocketTimeoutException || it is SocketException || it is SSLException }
     }
 
     /**

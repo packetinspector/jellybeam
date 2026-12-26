@@ -50,14 +50,19 @@ internal data class MusicFlow(
     /** docs/26 §1: a starting or playing session holds an update install back, as a video player does. */
     val holdsPlayback: Boolean get() = phase != Phase.Idle
 
+    /** The session the flow plays or starts, `null` while idle. */
+    val session: MusicSession? get() = phase.session
+
     sealed interface Phase {
+        val session: MusicSession? get() = null
+
         data object Idle : Phase
 
         /** Service start [ticket] was asked for and no instance has attached for it yet. */
-        data class Starting(val session: MusicSession, val ticket: Long) : Phase
+        data class Starting(override val session: MusicSession, val ticket: Long) : Phase
 
         /** Service instance [g] plays [session]; [n] is the playing track's report index. */
-        data class Active(val session: MusicSession, val g: Long, val n: Int, val net: Net) : Phase {
+        data class Active(override val session: MusicSession, val g: Long, val n: Int, val net: Net) : Phase {
             val ref: TrackRef get() = TrackRef(session.sid, n)
         }
     }
@@ -98,12 +103,21 @@ internal sealed interface MusicNotice {
 
 internal enum class RepeatMode { Off, All, One }
 
+/** docs/31 §4.2: where a [TransportOp.SeekBy] lands; a [durationMs] not known yet sets no upper bound. */
+internal fun skipTargetMs(positionMs: Long, deltaMs: Long, durationMs: Long): Long {
+    val target = (positionMs + deltaMs).coerceAtLeast(0L)
+    return if (durationMs > 0L) target.coerceAtMost(durationMs) else target
+}
+
 /** A transport or queue command, applied by the service's player as given. */
 internal sealed interface TransportOp {
     data object Pause : TransportOp
     data object Next : TransportOp
     data object Previous : TransportOp
     data class SeekTo(val ms: Long) : TransportOp
+
+    /** docs/31 §4.2: [deltaMs] from where the player is when it applies this; a published position may be old. */
+    data class SeekBy(val deltaMs: Long) : TransportOp
     data class PlayAt(val index: Int) : TransportOp
     data class Shuffle(val on: Boolean) : TransportOp
     data class Repeat(val mode: RepeatMode) : TransportOp
@@ -206,6 +220,9 @@ internal sealed interface MusicEffect {
     data class Pause(val g: Long) : MusicEffect
     data class Play(val g: Long) : MusicEffect
     data class RetryPrepare(val g: Long) : MusicEffect
+
+    /** Reports [ref] started if its own start never reached the server: its plan failed with the network. */
+    data class RetryStart(val ref: TrackRef) : MusicEffect
     data class SkipNext(val g: Long) : MusicEffect
     data class Apply(val g: Long, val op: TransportOp) : MusicEffect
 }
@@ -281,16 +298,22 @@ internal fun reduce(state: MusicFlow, event: MusicEvent): MusicStep {
             if (active != null && active.net == Net.Online && sid == event.sid) MusicStep(state.copy(phase = active.copy(net = Net.Lost)), listOf(MusicEffect.Pause(active.g))) else same
         is MusicEvent.UserPlay -> when {
             active == null -> same
-            active.net == Net.Lost -> MusicStep(state.copy(phase = active.copy(net = Net.Online)), listOf(MusicEffect.RetryPrepare(active.g)))
+            active.net == Net.Lost -> MusicStep(state.copy(phase = active.copy(net = Net.Online)), listOf(MusicEffect.RetryPrepare(active.g), MusicEffect.RetryStart(active.ref)))
             else -> MusicStep(state, listOf(MusicEffect.Play(active.g)))
         }
         is MusicEvent.Transport -> if (active == null) {
             same
         } else {
-            // A skip while the network is lost reconnects and plays the new track.
-            val retry = active.net == Net.Lost && (event.op == TransportOp.Next || event.op == TransportOp.Previous)
+            // A skip or a picked row while the network is lost reconnects and plays the new track.
+            val picked = event.op is TransportOp.PlayAt
+            val retry = active.net == Net.Lost && (picked || event.op == TransportOp.Next || event.op == TransportOp.Previous)
             val apply = MusicEffect.Apply(active.g, event.op)
-            if (retry) MusicStep(state.copy(phase = active.copy(net = Net.Online)), listOf(apply, MusicEffect.RetryPrepare(active.g))) else MusicStep(state, listOf(apply))
+            when {
+                retry -> MusicStep(state.copy(phase = active.copy(net = Net.Online)), listOf(apply, MusicEffect.RetryPrepare(active.g)))
+                // docs/29 §9 H: OK on a queue row plays from there, paused or not.
+                picked -> MusicStep(state, listOf(apply, MusicEffect.Play(active.g)))
+                else -> MusicStep(state, listOf(apply))
+            }
         }
         // A failed track is skipped; the last one ends the session as a queue end does.
         is MusicEvent.PlayerFailed -> when {
@@ -309,13 +332,6 @@ internal fun reduce(state: MusicFlow, event: MusicEvent): MusicStep {
         }
     }
 }
-
-private val Phase.session: MusicSession?
-    get() = when (this) {
-        Phase.Idle -> null
-        is Phase.Starting -> session
-        is Phase.Active -> session
-    }
 
 /** The newest request replaces any waiting one, whose fetch is cancelled. */
 private fun request(state: MusicFlow, r: Long, source: MusicSource, epoch: ULong, startIndex: Int, shuffled: Boolean): MusicStep {
@@ -347,7 +363,7 @@ private fun fetched(state: MusicFlow, event: MusicEvent.Fetched): MusicStep {
         }
         is Phase.Starting -> MusicStep(next.copy(phase = phase.copy(session = session)), listOf(MusicEffect.CancelSession(phase.session.sid)))
         is Phase.Active -> {
-            val replaced = phase.copy(session = session, n = 0)
+            val replaced = phase.copy(session = session, n = 0, net = Net.Online)
             MusicStep(
                 next.copy(phase = replaced),
                 listOf(

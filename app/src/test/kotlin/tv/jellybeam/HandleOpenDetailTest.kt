@@ -69,6 +69,29 @@ class HandleOpenDetailTest {
         assertEquals(listOf(NavBackStack(listOf(Screen.Home, Screen.Detail(series)))), navigated)
     }
 
+    /** docs/29 §9: a link to music opens the page a library card would, not a video page with nothing to play. */
+    @Test
+    fun `an outside link to an album opens its music page`() = runTest {
+        val gateway = FakeCoreGateway().apply { cardsByItemId["album-1"] = testCard(id = "album-1", itemType = "MusicAlbum") }
+        val navigated = mutableListOf<NavBackStack>()
+
+        listOf(NavBackStack.of(Screen.Home), NavBackStack(listOf(Screen.Home, Screen.Detail(testCard(id = "ep-1", itemType = "Episode"))))).forEach {
+            handleOpenDetail(
+                request = detailRequest("album-1"),
+                stillPending = { detailRequest("album-1") },
+                readyStack = it,
+                gateway = gateway,
+                dropped = { error("no drop expected") },
+                stackCovered = { false },
+                endAmbient = { error("no ambient end expected") },
+                consume = {},
+                navigate = { navigated += it },
+            )
+        }
+
+        assertEquals(List(2) { NavBackStack(listOf(Screen.Home, Screen.MusicAlbum("album-1"))) }, navigated)
+    }
+
     @Test
     fun `a request on a stack that is not home-rooted is consumed without navigating`() = runTest {
         val gateway = FakeCoreGateway().apply { cardsByItemId["movie-1"] = testCard(id = "movie-1") }

@@ -15,7 +15,7 @@ import tv.jellybeam.player.music.MusicPlaybackOwner
 /** docs/29 §6: input-free time on any screen, while ambient may count, before it draws. */
 internal const val AMBIENT_IDLE_MS = 2 * 60_000L
 
-/** docs/29 §6 M2: paused time while drawing before the screen goes back to the system screensaver. */
+/** docs/29 §6 M2, docs/17 §3: paused time before ambient or the video player gives the screen back to the system screensaver. */
 internal const val AMBIENT_PAUSED_RELEASE_MS = 10 * 60_000L
 
 /**

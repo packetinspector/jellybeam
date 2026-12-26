@@ -1889,16 +1889,6 @@
       "type": "string",
       "description": "Enum containing hardware acceleration types."
     },
-    "IgnoreWaitRequestDto": {
-      "type": "object",
-      "properties": {
-        "IgnoreWait": {
-          "type": "boolean",
-          "description": "Gets or sets a value indicating whether the client should be ignored."
-        }
-      },
-      "description": "Class IgnoreWaitRequestDto."
-    },
     "ImageBlurHashes": {
       "type": "object",
       "properties": {
@@ -2970,22 +2960,6 @@
       "type": "string",
       "description": "Enum MetadataFields."
     },
-    "MovePlaylistItemRequestDto": {
-      "type": "object",
-      "properties": {
-        "PlaylistItemId": {
-          "type": "string",
-          "description": "Gets or sets the playlist identifier of the item.",
-          "format": "uuid"
-        },
-        "NewIndex": {
-          "type": "integer",
-          "description": "Gets or sets the new position.",
-          "format": "int32"
-        }
-      },
-      "description": "Class MovePlaylistItemRequestDto."
-    },
     "NameGuidPair": {
       "type": "object",
       "properties": {
@@ -3699,28 +3673,6 @@
       },
       "description": "Class ReadyRequest."
     },
-    "RemoveFromPlaylistRequestDto": {
-      "type": "object",
-      "properties": {
-        "PlaylistItemIds": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "description": "Gets or sets the playlist identifiers of the items. Ignored when clearing the playlist."
-        },
-        "ClearPlaylist": {
-          "type": "boolean",
-          "description": "Gets or sets a value indicating whether the entire playlist should be cleared."
-        },
-        "ClearPlayingItem": {
-          "type": "boolean",
-          "description": "Gets or sets a value indicating whether the playing item should be removed as well. Used only when clearing the playlist."
-        }
-      },
-      "description": "Class RemoveFromPlaylistRequestDto."
-    },
     "RepeatMode": {
       "enum": [
         "RepeatNone",
@@ -3985,54 +3937,6 @@
         }
       },
       "description": "Class SessionUserInfo."
-    },
-    "SetPlaylistItemRequestDto": {
-      "type": "object",
-      "properties": {
-        "PlaylistItemId": {
-          "type": "string",
-          "description": "Gets or sets the playlist identifier of the playing item.",
-          "format": "uuid"
-        }
-      },
-      "description": "Class SetPlaylistItemRequestDto."
-    },
-    "SetRepeatModeRequestDto": {
-      "type": "object",
-      "properties": {
-        "Mode": {
-          "enum": [
-            "RepeatOne",
-            "RepeatAll",
-            "RepeatNone"
-          ],
-          "allOf": [
-            {
-              "$ref": "#/$defs/GroupRepeatMode"
-            }
-          ],
-          "description": "Gets or sets the repeat mode."
-        }
-      },
-      "description": "Class SetRepeatModeRequestDto."
-    },
-    "SetShuffleModeRequestDto": {
-      "type": "object",
-      "properties": {
-        "Mode": {
-          "enum": [
-            "Sorted",
-            "Shuffle"
-          ],
-          "allOf": [
-            {
-              "$ref": "#/$defs/GroupShuffleMode"
-            }
-          ],
-          "description": "Gets or sets the shuffle mode."
-        }
-      },
-      "description": "Class SetShuffleModeRequestDto."
     },
     "SubtitleDeliveryMethod": {
       "enum": [

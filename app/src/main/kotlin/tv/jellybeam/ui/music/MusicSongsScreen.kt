@@ -60,7 +60,7 @@ internal fun MusicSongsScreen(
     title: String,
     isTop: Boolean,
     nav: MusicNav,
-    viewModel: MusicSongsViewModel = viewModel(factory = MusicSongsViewModel.Factory(AppGraph.gateway, source)),
+    viewModel: MusicSongsViewModel = viewModel { MusicSongsViewModel(AppGraph.gateway, source) },
     menuModel: MusicMenuViewModel = rememberMusicMenu(),
 ) {
     val state by viewModel.state.collectAsState()

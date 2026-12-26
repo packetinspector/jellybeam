@@ -1,11 +1,14 @@
 package tv.jellybeam.player
 
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import java.io.IOException
+import java.net.ProtocolException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -27,12 +30,17 @@ class NetworkAwareLoadErrorHandlingPolicyTest {
         errorCount: Int,
         loadTaskId: Long = 1L,
         headers: Map<String, List<String>> = emptyMap(),
-    ) = LoadErrorHandlingPolicy.LoadErrorInfo(
+    ) = loadError(HttpDataSource.InvalidResponseCodeException(status, null, null, headers, noSpec, ByteArray(0)), errorCount, loadTaskId)
+
+    private fun loadError(error: IOException, errorCount: Int, loadTaskId: Long = 1L) = LoadErrorHandlingPolicy.LoadErrorInfo(
         LoadEventInfo(loadTaskId, noSpec, noUri, emptyMap(), 0L, 0L, 0L),
         MediaLoadData(C.DATA_TYPE_MEDIA),
-        HttpDataSource.InvalidResponseCodeException(status, null, null, headers, noSpec, ByteArray(0)),
+        error,
         errorCount,
     )
+
+    private fun wrapped(cause: IOException, type: Int = HttpDataSource.HttpDataSourceException.TYPE_READ) =
+        HttpDataSource.HttpDataSourceException(cause, noSpec, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, type)
 
     /** Two variants left, so Media3's default would exclude one. */
     private val twoTracks = LoadErrorHandlingPolicy.FallbackOptions(1, 0, 2, 0)
@@ -105,4 +113,61 @@ class NetworkAwareLoadErrorHandlingPolicyTest {
         assertFalse(policy.hasExhaustedRetryBudget())
         assertNull(policy.getFallbackSelectionFor(twoTracks, held(1)))
     }
+
+    @Test
+    fun `a direct play body cut off mid-read retries inside the 90s window`() {
+        policy.resetForNewPlayback(transcode = false)
+        val cut = wrapped(ProtocolException("unexpected end of stream"))
+        assertEquals(1_000L, policy.getRetryDelayMsFor(loadError(cut, errorCount = 1)))
+        nowMs = 30_000L
+        assertTrue(policy.getRetryDelayMsFor(loadError(cut, errorCount = 2)) != C.TIME_UNSET)
+    }
+
+    @Test
+    fun `a direct play mid-read IOException of any class retries`() {
+        policy.resetForNewPlayback(transcode = false)
+        assertEquals(1_000L, policy.getRetryDelayMsFor(loadError(wrapped(IOException("stream was reset")), errorCount = 1)))
+    }
+
+    @Test
+    fun `a transcode body cut off mid-read retries once then gives up and is not exhaustion`() {
+        policy.resetForNewPlayback(transcode = true)
+        val cut = wrapped(ProtocolException("unexpected end of stream"))
+        assertEquals(2_000L, policy.getRetryDelayMsFor(loadError(cut, errorCount = 1)))
+        nowMs = 2_000L
+        assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(loadError(cut, errorCount = 2)))
+        assertFalse(policy.hasExhaustedRetryBudget())
+    }
+
+    @Test
+    fun `an open failure with a plain IOException stays permanent`() {
+        policy.resetForNewPlayback(transcode = false)
+        val refused = wrapped(IOException("refused"), HttpDataSource.HttpDataSourceException.TYPE_OPEN)
+        assertEquals(C.TIME_UNSET, policy.getRetryDelayMsFor(loadError(refused, errorCount = 1)))
+    }
+
+    @Test
+    fun `a cause tag names the chain root first`() {
+        assertEquals("Protocol.HttpDataSource", causeTag(wrapped(ProtocolException("cut"))))
+        assertNull(causeTag(null))
+    }
+
+    @Test
+    fun `a cause tag is capped at 64 characters`() {
+        val chain = (1..3).fold(LongNamedFailureForTheCap()) { inner, _ -> LongNamedFailureForTheCap(inner) }
+        assertEquals(List(4) { "LongNamedFailureForTheCap" }.joinToString(".").take(64), causeTag(chain))
+    }
+
+    @Test
+    fun `a cause tag keeps to the diag tag charset for nameless and dollar class names`() {
+        assertTrue(causeTag(object : IOException() {})!!.matches(Regex("[A-Za-z0-9_-]+")))
+        assertEquals("Failure", causeTag(`Odd$Failure`()))
+        assertEquals("Odd_Name", causeTag(`Odd&NameException`()))
+    }
+
+    private class `Odd$Failure` : IOException()
+
+    private class `Odd&NameException` : IOException()
+
+    private class LongNamedFailureForTheCap(cause: Throwable? = null) : IOException(cause)
 }

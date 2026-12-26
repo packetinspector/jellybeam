@@ -6,15 +6,19 @@ import uniffi.jellybeam_core.SyncPlayRole
 import uniffi.jellybeam_core.SyncPlayInput
 import uniffi.jellybeam_core.SyncPlaySeverity
 
+/** docs/28 §5: the longest a group Seek is held for the one before it to land; an ask still out after that failed. */
+internal const val ASK_LIFETIME_MS = SeekSerializer.TRANSCODE_LANDING_TIMEOUT_MS
+
 /** docs/28 §5: who drives the player, the viewer alone or the group through [exec] for its load [loadSeq]. */
 internal sealed interface PlayerMode {
     data object Solo : PlayerMode
 
     /**
-     * [pendingSeeks]: the seeks asked of the group whose server Seek hasn't run, oldest first; the next tap adds to the newest.
+     * [pendingSeeks]: the seeks asked of the group whose server Seek hasn't run, oldest first; the next tap adds to the
+     * newest, asked at [askedAtMs], while it is younger than [ASK_LIFETIME_MS].
      * [loadIssued]: the group's load reached the player, so a READY is its landing rather than the old item's.
      */
-    data class Group(val exec: SyncPlayExecutor, val loadSeq: ULong, val pendingSeeks: List<Long> = emptyList(), val loadIssued: Boolean = false) : PlayerMode
+    data class Group(val exec: SyncPlayExecutor, val loadSeq: ULong, val pendingSeeks: List<Long> = emptyList(), val askedAtMs: Long = 0L, val loadIssued: Boolean = false) : PlayerMode
 }
 
 /** docs/28 §4: this player's port for one membership; it acts only while it is the one attached. */
@@ -39,11 +43,21 @@ internal fun PlayerMode.Group.reportState(playbackState: Int, player: PlaybackPl
 
 /**
  * docs/28 §4: the server runs our seeks in the order asked (the core may skip superseded ones), so its Seek to one
- * of ours retires that ask and every older one; any other target is someone else's and starts the taps over.
+ * of ours retires that ask and every older one, the newest match when asks repeat; any other target is someone else's
+ * and starts the taps over.
  */
 internal fun seeksAfterGroupSeek(pending: List<Long>, ranTicks: Long): List<Long> {
-    val ours = pending.indexOf(ranTicks)
+    val ours = pending.lastIndexOf(ranTicks)
     return if (ours < 0) emptyList() else pending.drop(ours + 1)
+}
+
+/**
+ * docs/28 §4: an Unpause that overtook a held Seek starts from that Seek's target, moved on by the landing it waited
+ * for; that ask ran, with every older one. Any other start says nothing about the asks still on their way.
+ */
+internal fun seeksAfterGroupPlay(pending: List<Long>, startTicks: Long): List<Long> {
+    val waited = 0L..PlaybackTicks.msToTicks(SeekSerializer.LANDING_TIMEOUT_MS)
+    return pending.drop(pending.indexOfLast { startTicks - it in waited } + 1)
 }
 
 /** docs/28 §5: a group never renegotiates a transcode, so it refuses only a pick that needs a negotiation. */
@@ -97,7 +111,10 @@ internal fun PlaybackViewModel.executePort(port: AttachedPort, call: PortCall) {
         }
         // Aligned while still paused, so the align's buffering is not reported as a playing stall.
         is PortCall.Play -> {
-            call.positionTicks?.let(::alignSilently)
+            call.positionTicks?.let { at ->
+                (mode as? PlayerMode.Group)?.let { mode = it.copy(pendingSeeks = seeksAfterGroupPlay(it.pendingSeeks, at)) }
+                alignSilently(at)
+            }
             playerHolder.play()
         }
         // The tag is the load this seek was issued for, so a landing after the next Load is stale.
@@ -106,7 +123,7 @@ internal fun PlaybackViewModel.executePort(port: AttachedPort, call: PortCall) {
             // A playing correction is drift, nobody's ask, so only a group Seek retires asks.
             if (!call.playing) mode = group.copy(pendingSeeks = seeksAfterGroupSeek(group.pendingSeeks, call.positionTicks))
             if (!call.playing) playerHolder.pause()
-            playerHolder.seekGroup(PlaybackTicks.ticksToMs(call.positionTicks)) { landed, latencyMs ->
+            playerHolder.seekTo(PlaybackTicks.ticksToMs(call.positionTicks)) { landed, latencyMs ->
                 group.exec.send(GroupEvent.SeekLanded(group.loadSeq, landed, latencyMs))
             }
         }
@@ -124,5 +141,5 @@ internal fun PlaybackViewModel.executePort(port: AttachedPort, call: PortCall) {
 
 /** docs/28 §5: a pause or play lands on the group's position only when the player is out of tolerance, and reports nothing. */
 private fun PlaybackViewModel.alignSilently(targetTicks: Long) {
-    if (groupSeekNeeded(playerHolder.currentPositionTicks(), targetTicks)) playerHolder.seekGroup(PlaybackTicks.ticksToMs(targetTicks), null)
+    if (groupSeekNeeded(playerHolder.currentPositionTicks(), targetTicks)) playerHolder.seekTo(PlaybackTicks.ticksToMs(targetTicks))
 }

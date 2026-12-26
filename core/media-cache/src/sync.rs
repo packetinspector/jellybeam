@@ -184,8 +184,6 @@ fn library_universe_query(view_id: &str) -> ItemQuery {
     ItemQuery {
         parent_id: Some(view_id.to_string()),
         recursive: true,
-        is_missing: None,
-        min_date_last_saved: None,
         ..ItemQuery::new()
     }
 }
@@ -252,9 +250,7 @@ pub(crate) fn spawn(
 
             // After everything Home's first frames need, before the long delta/reconcile work.
             with_upgraded!(startup_weak, |s| {
-                ensure_index_group(&s, IndexGroup::Favorites).await;
-                ensure_index_group(&s, IndexGroup::Resume).await;
-                ensure_index_group(&s, IndexGroup::LatestWatched).await;
+                ensure_app_wide_index_groups(&s).await;
                 // docs/07 Watch state: after Home's needs, never awaited.
                 s.request_user_state_refresh(UserStateReason::Startup);
             });
@@ -514,7 +510,8 @@ async fn refetch_dtos(state: &Weak<MirrorState>, ids: &[String]) -> Option<Vec<B
     Some(dtos)
 }
 
-/// A mirror read on the blocking pool; a SQLite or join error is logged and yields `None`.
+/// A mirror read on the blocking pool (`ReadPool::acquire` blocks); a SQLite or join error is
+/// logged and yields `None`.
 async fn read_blocking<T: Send + 'static>(
     pool: &Arc<crate::pool::ReadPool>,
     what: &'static str,
@@ -524,11 +521,11 @@ async fn read_blocking<T: Send + 'static>(
     match tokio::task::spawn_blocking(move || read(&pool.acquire())).await {
         Ok(Ok(value)) => Some(value),
         Ok(Err(e)) => {
-            tracing::error!(error = %e, what, "user state: local read failed");
+            tracing::error!(error = %e, "{what} read failed");
             None
         }
         Err(e) => {
-            tracing::error!(error = %e, what, "user state: local read task failed");
+            tracing::error!(error = %e, "{what} read task failed");
             None
         }
     }
@@ -547,9 +544,9 @@ struct Drift {
 async fn fetch_drift(state: &Weak<MirrorState>, input: &mut UserStateInput) -> Option<Drift> {
     input.server_played = fetch_played_ids(state).await?;
     let pool = state.upgrade()?.read_pool.clone();
-    input.local = read_blocking(&pool, "leaves", user_state::read_local_leaves).await?;
+    input.local = read_blocking(&pool, "user state leaves", user_state::read_local_leaves).await?;
     let leaves = user_state::changed_leaves(input);
-    let refetch = read_blocking(&pool, "parents", move |c| {
+    let refetch = read_blocking(&pool, "user state parents", move |c| {
         user_state::with_parents_of(c, leaves)
     })
     .await?;
@@ -761,27 +758,26 @@ pub(crate) async fn initial_sync(state: &Weak<MirrorState>) {
 
 async fn sync_views(state: &MirrorState) {
     match state.client.get_user_views().await {
-        Ok(items) => {
-            let rows: Vec<crate::ViewRow> = items
-                .into_iter()
-                .filter_map(|v| {
-                    Some(crate::ViewRow {
-                        id: v.id?.to_string(),
-                        name: v.name.unwrap_or_default(),
-                        collection_type: v
-                            .collection_type
-                            .map(|c| c.to_string())
-                            .unwrap_or_default(),
-                        item_type: v.type_.map(|t| t.to_string()).unwrap_or_default(),
-                    })
-                })
-                .collect();
-            // `/UserViews` is a complete snapshot; replacing it also removes cache rows
-            // belonging to revoked/deleted views in the same transaction.
-            state.writer.replace_views(rows).await;
-        }
+        Ok(items) => store_views(state, &items).await,
         Err(e) => tracing::error!(error = %e, "failed to fetch user views"),
     }
+}
+
+/// `/UserViews` is a complete snapshot; replacing the stored one also removes cache rows
+/// belonging to revoked/deleted views in the same transaction.
+async fn store_views(state: &MirrorState, items: &[BaseItemDto]) {
+    let rows: Vec<crate::ViewRow> = items
+        .iter()
+        .filter_map(|v| {
+            Some(crate::ViewRow {
+                id: v.id?.to_string(),
+                name: v.name.clone().unwrap_or_default(),
+                collection_type: v.collection_type.map(|c| c.to_string()).unwrap_or_default(),
+                item_type: v.type_.map(|t| t.to_string()).unwrap_or_default(),
+            })
+        })
+        .collect();
+    state.writer.replace_views(rows).await;
 }
 
 /// Refreshes `/UserItems/Resume` into the mirror. The only mirror write that can observe a
@@ -817,6 +813,13 @@ pub(crate) async fn ensure_index_group(state: &MirrorState, group: IndexGroup) {
     };
     bits.fetch_or(group.bit(), Ordering::AcqRel);
     let _ = state.changes_tx.send(MirrorChange::Refresh);
+}
+
+/// Every group an empty mirror gets at open, for one that was already populated.
+async fn ensure_app_wide_index_groups(state: &MirrorState) {
+    for group in IndexGroup::ALL.into_iter().filter(|g| g.app_wide()) {
+        ensure_index_group(state, group).await;
+    }
 }
 
 /// Makes the mirror's favorite flags match the server's per-user favorites list, since
@@ -894,6 +897,8 @@ pub(crate) async fn refresh_next_up(state: &MirrorState) {
     // these DTOs are upserted whole over the mirror's rows below, and a
     // field-less NextUp response omits `Overview` etc. -- which is how the
     // currently-watched episode kept losing its synopsis (round-3 item 2).
+    let since = crate::writer::now_millis();
+    let mut skip = normalized_pending(state);
     match state.client.get_next_up(&item_fields(), &api_options).await {
         Ok(result) => {
             let ids: Vec<String> = result
@@ -901,7 +906,12 @@ pub(crate) async fn refresh_next_up(state: &MirrorState) {
                 .iter()
                 .filter_map(|i| i.id.map(|u| u.to_string()))
                 .collect();
-            state.writer.upsert_items(result.items).await;
+            // docs/07 Watch state, Guards: an outcome the server hasn't seen yet stays.
+            skip.extend(normalized_pending(state));
+            state
+                .writer
+                .apply_user_state(Vec::new(), result.items, since, skip)
+                .await;
             // Diffed against the stored list and only broadcast on an actual move (see
             // `WriteCmd::SetNextUpIds`): membership/order can change with no item DTO
             // changing, which the per-item upsert change event above can't catch.
@@ -1082,17 +1092,10 @@ pub(crate) async fn sync_one_boxset_membership(state: &MirrorState, boxset_id: &
 
     loop {
         let query = ItemQuery {
-            sort_order: None,
             parent_id: Some(boxset_id.to_string()),
-            include_item_types: Vec::new(),
-            recursive: false,
-            sort_by: None,
             fields: item_fields(),
             start_index,
             limit: PAGE_SIZE,
-            ids: Vec::new(),
-            is_missing: None,
-            min_date_last_saved: None,
             ..ItemQuery::new()
         };
         let result = match state.client.get_items(&query).await {
@@ -1139,61 +1142,33 @@ pub(crate) async fn sync_one_boxset_membership(state: &MirrorState, boxset_id: &
         .await;
 }
 
-/// Ids of the `BoxSet` items synced as direct children of `view_id`. Wrapped in
-/// `spawn_blocking`: `pool.acquire()` blocks and must not run inline on a tokio worker.
+/// Ids of the `BoxSet` items synced as direct children of `view_id`.
 async fn current_boxset_ids(state: &MirrorState, view_id: &str) -> Vec<String> {
-    let pool = state.read_pool.clone();
     let view_id = view_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.acquire();
-        let result: rusqlite::Result<Vec<String>> = (|| {
-            let mut stmt =
-                conn.prepare("SELECT id FROM items WHERE parent_id = ?1 AND item_type = 'BoxSet'")?;
-            let rows = stmt.query_map([&view_id], |row| row.get(0))?;
-            rows.collect()
-        })();
-        result.unwrap_or_else(|e| {
-            tracing::error!(error = %e, "failed to read boxset ids for membership sync");
-            Vec::new()
-        })
+    read_blocking(&state.read_pool, "boxset ids", move |c| {
+        c.prepare("SELECT id FROM items WHERE parent_id = ?1 AND item_type = 'BoxSet'")?
+            .query_map([&view_id], |row| row.get(0))?
+            .collect()
     })
     .await
-    .unwrap_or_else(|e| {
-        tracing::error!(error = %e, "current_boxset_ids task panicked");
-        Vec::new()
-    })
+    .unwrap_or_default()
 }
 
-/// `pool.acquire()` blocks, so wrapped in `spawn_blocking` via a cloned `Arc<ReadPool>`.
 /// Excludes `item_type = 'Channel'` rows: every caller is a per-library sync walk, and a
 /// channel's content is browsed live, never mirrored.
 async fn current_views(state: &MirrorState) -> Vec<(String, String)> {
-    let pool = state.read_pool.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.acquire();
-        let result: rusqlite::Result<Vec<(String, String)>> = (|| {
-            let mut stmt = conn.prepare(
-                "SELECT id, collection_type FROM views WHERE item_type IS NOT 'Channel'",
-            )?;
-            let rows = stmt.query_map([], |row| {
+    read_blocking(&state.read_pool, "views", |c| {
+        c.prepare("SELECT id, collection_type FROM views WHERE item_type IS NOT 'Channel'")?
+            .query_map([], |row| {
                 Ok((
                     row.get(0)?,
                     row.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 ))
-            })?;
-            rows.collect()
-        })();
-        drop(conn);
-        result.unwrap_or_else(|e| {
-            tracing::error!(error = %e, "failed to read views for sync");
-            Vec::new()
-        })
+            })?
+            .collect()
     })
     .await
-    .unwrap_or_else(|e| {
-        tracing::error!(error = %e, "current_views task panicked");
-        Vec::new()
-    })
+    .unwrap_or_default()
 }
 
 fn now_iso() -> String {
@@ -1396,17 +1371,10 @@ pub(crate) async fn fetch_and_upsert_ids(
         return Vec::new();
     }
     let query = ItemQuery {
-        sort_order: None,
-        parent_id: None,
-        include_item_types: Vec::new(),
         recursive: true,
-        sort_by: None,
         fields: item_fields(),
-        start_index: 0,
         limit: ids.len() as u32,
         ids,
-        is_missing: None,
-        min_date_last_saved: None,
         ..ItemQuery::new()
     };
     match state.client.get_items(&query).await {
@@ -1675,7 +1643,6 @@ async fn delta_pass(state: &MirrorState) {
         let query = ItemQuery {
             // No parent_id: one query covers every library; upsert_cross_library_items
             // resolves each item back to its own library.
-            parent_id: None,
             recursive: true,
             // Stable page ordering: an unspecified default order can skip rows when paged.
             sort_by: Some("SortName".to_string()),
@@ -1739,20 +1706,15 @@ async fn delta_pass(state: &MirrorState) {
         .await;
 }
 
-/// Reads one `meta` value off the read pool. `spawn_blocking` since `ReadPool::acquire`
-/// blocks. Barriers first so a caller's own recent `set_meta` is visible.
+/// Reads one `meta` value off the read pool. Barriers first so a caller's own recent `set_meta`
+/// is visible.
 async fn read_mirror_meta(state: &MirrorState, key: &'static str) -> Option<String> {
     state.writer.barrier().await;
-    let pool = state.read_pool.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.acquire();
-        crate::schema::read_meta(&conn, key)
+    read_blocking(&state.read_pool, key, |c| {
+        Ok(crate::schema::read_meta(c, key))
     })
     .await
-    .unwrap_or_else(|e| {
-        tracing::error!(error = %e, key, "read_mirror_meta task panicked");
-        None
-    })
+    .flatten()
 }
 
 // --- Reconciliation ---------------------------------------------------------
@@ -1797,6 +1759,8 @@ async fn reconcile_all(state: &MirrorState) {
                 break;
             }
         };
+        // docs/13: the menu's library list follows server changes live.
+        store_views(state, &views).await;
         // `reconcile_view` swallows/logs its own errors, so a slow or failing view can't
         // abort the others; each runs independently up to RECONCILE_CONCURRENCY at a time.
         // A `Channel` view is browsed live, never mirrored, so skip it explicitly here
@@ -2176,22 +2140,14 @@ fn id_sweep_query(view_id: &str, start_index: u32) -> ItemQuery {
 /// insert) only ever makes the guard more conservative, never less.
 async fn max_item_rowid(state: &MirrorState) -> i64 {
     state.writer.barrier().await;
-    let pool = state.read_pool.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.acquire();
-        conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM items", [], |row| {
+    read_blocking(&state.read_pool, "max item rowid", |c| {
+        c.query_row("SELECT COALESCE(MAX(rowid), 0) FROM items", [], |row| {
             row.get(0)
-        })
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "failed to read max item rowid; guard disabled for this pass");
-            i64::MAX
         })
     })
     .await
-    .unwrap_or_else(|e| {
-        tracing::error!(error = %e, "max_item_rowid task panicked; guard disabled for this pass");
-        i64::MAX
-    })
+    // No mark: the guard is off for this pass.
+    .unwrap_or(i64::MAX)
 }
 
 /// Every id the mirror currently holds for one library, the same `library_id` scoping
@@ -2199,74 +2155,45 @@ async fn max_item_rowid(state: &MirrorState) -> i64 {
 /// keep state" rather than an empty mirror (which would prune everything).
 ///
 /// Barriers first so a write this reconcile pass already enqueued is visible, not read
-/// stale. `spawn_blocking`; `idx_items_latest_virtual`'s leading `library_id` makes this an
+/// stale. `idx_items_latest_virtual`'s leading `library_id` makes this an
 /// index range scan.
 async fn local_library_ids(
     state: &MirrorState,
     view_id: &str,
 ) -> Option<std::collections::HashSet<String>> {
     state.writer.barrier().await;
-    let pool = state.read_pool.clone();
     let view_id = view_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.acquire();
-        let result: rusqlite::Result<std::collections::HashSet<String>> = (|| {
-            let mut stmt = conn.prepare("SELECT id FROM items WHERE library_id = ?1")?;
-            let rows = stmt.query_map([&view_id], |row| row.get::<_, String>(0))?;
-            rows.collect()
-        })();
-        drop(conn);
-        match result {
-            Ok(ids) => Some(ids),
-            Err(e) => {
-                tracing::error!(error = %e, "reconcile sweep: failed to read local library ids");
-                None
-            }
-        }
+    read_blocking(&state.read_pool, "local library ids", move |c| {
+        c.prepare("SELECT id FROM items WHERE library_id = ?1")?
+            .query_map([&view_id], |row| row.get(0))?
+            .collect()
     })
     .await
-    .unwrap_or_else(|e| {
-        tracing::error!(error = %e, "local_library_ids task panicked");
-        None
-    })
 }
 
 /// Newest-ids presence probe helper: true iff EVERY id is already a row in
-/// `items`. Indexed primary-key lookups (one `IN` list of at most 20 ids),
-/// `spawn_blocking` for the same reason as `local_summary` below. An empty
+/// `items`. Indexed primary-key lookups (one `IN` list of at most 20 ids). An empty
 /// id list is trivially "all present" (a server returning zero items for
 /// the newest-20 query has nothing to be missing).
 async fn local_ids_all_present(state: &MirrorState, ids: &[String]) -> bool {
     if ids.is_empty() {
         return true;
     }
-    let pool = state.read_pool.clone();
-    let ids: Vec<String> = ids.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.acquire();
-        let placeholders = std::iter::repeat_n("?", ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("SELECT COUNT(*) FROM items WHERE id IN ({placeholders})");
-        let params: Vec<&dyn rusqlite::ToSql> =
-            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let found: rusqlite::Result<i64> =
-            conn.query_row(&sql, params.as_slice(), |row| row.get(0));
-        drop(conn);
-        match found {
-            Ok(n) => n as usize == ids.len(),
-            Err(e) => {
-                tracing::error!(error = %e, "newest-ids presence query failed");
-                true // fail open: a broken read must not force resync loops
-            }
-        }
+    let ids = ids.to_vec();
+    read_blocking(&state.read_pool, "newest-ids presence", move |c| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM items WHERE id IN ({})",
+            crate::query::marks(ids.len())
+        );
+        let params = rusqlite::params_from_iter(&ids);
+        let found: i64 = c.query_row(&sql, params, |row| row.get(0))?;
+        Ok(found as usize == ids.len())
     })
     .await
+    // Fail open: a broken read must not force resync loops.
     .unwrap_or(true)
 }
 
-/// `pool.acquire()` blocks, wrapped in `spawn_blocking`.
-///
 /// Scoped by `library_id = view_id`, not just `item_type`, or two libraries sharing a
 /// `collection_type` would compare the server's per-library count against a local count
 /// summed across both, permanently mismatching one and masking drift in the other.
@@ -2285,40 +2212,21 @@ async fn local_summary(
     view_id: &str,
     item_types: &[&str],
 ) -> (i64, Option<String>) {
-    let pool = state.read_pool.clone();
     let view_id = view_id.to_string();
     let item_types: Vec<String> = item_types.iter().map(|s| s.to_string()).collect();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.acquire();
-        let placeholders = std::iter::repeat_n("?", item_types.len())
-            .collect::<Vec<_>>()
-            .join(",");
+    read_blocking(&state.read_pool, "local summary", move |c| {
         let sql = format!(
             "SELECT COUNT(*), \
-                    MAX(CASE WHEN item_type IN ({placeholders}) AND is_virtual = 0 \
+                    MAX(CASE WHEN item_type IN ({}) AND is_virtual = 0 \
                              THEN date_created END) \
-             FROM items WHERE library_id = ?"
+             FROM items WHERE library_id = ?",
+            crate::query::marks(item_types.len())
         );
-        let mut params: Vec<&dyn rusqlite::ToSql> = item_types
-            .iter()
-            .map(|s| s as &dyn rusqlite::ToSql)
-            .collect();
-        params.push(&view_id as &dyn rusqlite::ToSql);
-        let result: rusqlite::Result<(i64, Option<String>)> =
-            conn.query_row(&sql, params.as_slice(), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            });
-        drop(conn);
-        result.unwrap_or_else(|e| {
-            tracing::error!(error = %e, "failed to read local summary for reconciliation");
-            (0, None)
-        })
+        let params = rusqlite::params_from_iter(item_types.iter().chain([&view_id]));
+        c.query_row(&sql, params, |row| Ok((row.get(0)?, row.get(1)?)))
     })
     .await
-    .unwrap_or_else(|e| {
-        tracing::error!(error = %e, "local_summary task panicked");
-        (0, None)
-    })
+    .unwrap_or_default()
 }
 
 /// After a freeze the timer owes one late tick, not a burst of back-to-back passes.
@@ -2345,9 +2253,7 @@ async fn reconcile_timer(
         delta_sync(&state).await;
         reconcile_all(&state).await;
         // Retries a startup build that failed.
-        ensure_index_group(&state, IndexGroup::Favorites).await;
-        ensure_index_group(&state, IndexGroup::Resume).await;
-        ensure_index_group(&state, IndexGroup::LatestWatched).await;
+        ensure_app_wide_index_groups(&state).await;
         sync_favorites(&state).await;
     }
 }
@@ -2788,7 +2694,7 @@ mod tests {
         let task = tokio::spawn(async move { initial_sync(&weak).await });
         tokio::time::timeout(Duration::from_secs(1), async {
             while server.request_count("/UserViews") == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
@@ -4113,6 +4019,7 @@ mod tests {
             &[],
             json!({ "Items": [
                 { "Id": boxsets_view, "Name": "Collections", "CollectionType": "boxsets" },
+                { "Id": movies_view, "Name": "Movies", "CollectionType": "movies" },
             ] }),
         );
         // One of the two locally-known BoxSets is gone server-side.
@@ -6815,6 +6722,56 @@ mod tests {
         out
     }
 
+    /// docs/07 Watch state: a mark patches the columns, not the stored DTO, so the sweep's row can
+    /// equal that DTO and still differ from what the mirror shows.
+    #[tokio::test]
+    async fn a_sweep_undoes_a_watch_the_server_no_longer_has() {
+        let unwatched = leaf(
+            MOVIE,
+            "Movie",
+            json!({ "Played": false, "PlaybackPositionTicks": 0, "IsFavorite": false }),
+        );
+        for (position, played) in [(0, Some(true)), (PARTWAY, None)] {
+            let (server, mirror) = idle().await;
+            seed(&mirror, vec![unwatched.clone()]).await;
+            mirror
+                .state
+                .writer
+                .apply_local_user_data(MOVIE.into(), position, played)
+                .await;
+            mirror.state.writer.barrier().await;
+            // Rows are only rewritten when strictly older than the run's `since`.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            server.route("/UserItems/Resume", &[], json!({ "Items": [] }));
+            route_played(&server, &[]);
+            route_by_ids(&server, std::slice::from_ref(&unwatched));
+            refresh_user_state(&mirror.weak(), UserStateReason::Reconnect).await;
+            assert_eq!(
+                row(&mirror, MOVIE).await,
+                (false, 0, false),
+                "position {position}, played {played:?}"
+            );
+        }
+    }
+
+    /// docs/07 Watch state: a library change may arrive before our own Stopped has landed, so an
+    /// upsert equal to the stored DTO leaves the newer local watch alone.
+    #[tokio::test]
+    async fn a_library_upsert_equal_to_the_stored_row_keeps_a_pending_watch() {
+        let server = MockServer::start().await;
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::with_pending(client, Arc::new(|| [MOVIE.to_uppercase()].into()));
+        let unwatched = leaf(MOVIE, "Movie", json!({ "Played": false }));
+        seed(&mirror, vec![unwatched.clone()]).await;
+        mirror
+            .state
+            .writer
+            .apply_local_user_data(MOVIE.into(), 0, Some(true))
+            .await;
+        seed(&mirror, vec![unwatched]).await;
+        assert_eq!(row(&mirror, MOVIE).await, (true, 0, false));
+    }
+
     /// docs/07 Watch state: the Continue Watching rows are written under the same guard as the
     /// re-fetched rows, and are the only way a new in-progress item enters the mirror.
     #[tokio::test]
@@ -7102,5 +7059,120 @@ mod tests {
             "one full interval after the return, the timer runs again"
         );
         timer.abort();
+    }
+
+    /// docs/07 Watch state, Guards: Next Up never reverts an outcome the server hasn't seen.
+    #[tokio::test]
+    async fn a_next_up_fetch_keeps_a_pending_watch() {
+        let server = MockServer::start().await;
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::with_pending(client, Arc::new(|| [MOVIE.to_uppercase()].into()));
+        let stored = json!({ "Played": false, "PlaybackPositionTicks": 0 });
+        let started = json!({ "Played": false, "PlaybackPositionTicks": PARTWAY, "PlayCount": 1 });
+        seed(&mirror, vec![leaf(MOVIE, "Episode", stored)]).await;
+        mirror
+            .state
+            .writer
+            .apply_local_user_data(MOVIE.to_string(), 0, Some(true))
+            .await;
+        server.route(
+            "/Shows/NextUp",
+            &[],
+            json!({ "Items": [leaf(MOVIE, "Episode", started)] }),
+        );
+        refresh_next_up(&mirror.state).await;
+        assert_eq!(row(&mirror, MOVIE).await, (true, 0, false));
+    }
+
+    /// A Next Up fetch that stores a new title before the delta reads it is what tells the screens.
+    #[tokio::test]
+    async fn a_next_up_fetch_announces_a_renamed_episode() {
+        let (server, mirror) = idle().await;
+        let state = json!({ "Played": false, "PlaybackPositionTicks": 0 });
+        seed(&mirror, vec![leaf(MOVIE, "Episode", state.clone())]).await;
+        let mut renamed = leaf(MOVIE, "Episode", state);
+        renamed["Name"] = "Renamed".into();
+        server.route("/Shows/NextUp", &[], json!({ "Items": [renamed] }));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut changes = mirror.state.changes_tx.subscribe();
+        refresh_next_up(&mirror.state).await;
+        mirror.state.writer.barrier().await;
+        assert!(std::iter::from_fn(|| changes.try_recv().ok())
+            .any(|c| matches!(c, MirrorChange::Upserted { ids, .. } if ids == [MOVIE])));
+    }
+
+    /// docs/13: a library added or removed on the server reaches the list without a relaunch.
+    #[tokio::test]
+    async fn a_reconcile_stores_the_library_list_it_read() {
+        let (server, mirror) = idle().await;
+        let (kept, gone, added) = (
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            "33333333-3333-3333-3333-333333333333",
+        );
+        let row = |id: &str| crate::ViewRow {
+            id: id.to_string(),
+            name: "Synthetic".to_string(),
+            collection_type: "movies".to_string(),
+            item_type: String::new(),
+        };
+        let stored = vec![row(kept), row(gone)];
+        mirror.state.writer.upsert_views(stored).await;
+        let view = |id: &str| json!({ "Id": id, "Name": "Synthetic", "CollectionType": "movies" });
+        server.route(
+            "/UserViews",
+            &[],
+            json!({ "Items": [view(kept), view(added)] }),
+        );
+        server.route("/Items", &[], json!({ "Items": [], "TotalRecordCount": 0 }));
+        reconcile_all(&mirror.state).await;
+        mirror.state.writer.barrier().await;
+        let ids: Vec<String> = crate::query::views(&mirror.state.read_pool.acquire())
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(ids, [kept, added]);
+    }
+
+    /// docs/16 §4.1a: unwatched reads LAST PLAYED `Never`, by a local mark, a push or a fetch.
+    #[tokio::test]
+    async fn marking_unwatched_clears_the_last_played_date() {
+        let watched = json!({ "Played": true, "PlaybackPositionTicks": 0,
+                              "LastPlayedDate": "2020-01-01T00:00:00Z" });
+        let unwatched = json!({ "Played": false, "PlaybackPositionTicks": 0 });
+        for source in ["local", "push", "fetch"] {
+            let (_server, mirror) = idle().await;
+            seed(&mirror, vec![leaf(MOVIE, "Movie", watched.clone())]).await;
+            let writer = &mirror.state.writer;
+            let date = || {
+                let conn = mirror.state.read_pool.acquire();
+                conn.query_row(
+                    "SELECT last_played_date FROM items WHERE id = ?1",
+                    [MOVIE],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .expect("row")
+            };
+            assert!(date().is_some());
+            match source {
+                "local" => {
+                    writer
+                        .apply_local_user_data(MOVIE.to_string(), 0, Some(false))
+                        .await
+                }
+                "push" => {
+                    let data = serde_json::from_value(unwatched.clone()).expect("dto");
+                    writer
+                        .apply_user_data(vec![(MOVIE.to_string(), data)])
+                        .await
+                }
+                _ => seed(&mirror, vec![leaf(MOVIE, "Movie", unwatched.clone())]).await,
+            }
+            writer.barrier().await;
+            assert_eq!(date(), None, "{source}");
+            let stored = crate::query::item(&mirror.state.read_pool.acquire(), MOVIE);
+            let data = stored.and_then(|dto| dto.user_data).expect("user data");
+            assert_eq!(data.last_played_date, None, "{source}, the whole item");
+        }
     }
 }

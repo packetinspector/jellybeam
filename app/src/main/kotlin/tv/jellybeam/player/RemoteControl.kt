@@ -55,12 +55,7 @@ internal fun remoteLive(flow: PlayerFlow, session: SessionScope?, music: MusicFl
         session.accountEpoch == epoch -> Tenure.Own
         else -> Tenure.Parked
     }
-    val musicEpoch = when (music) {
-        null, MusicFlow.Phase.Idle -> null
-        is MusicFlow.Phase.Starting -> music.session.epoch
-        is MusicFlow.Phase.Active -> music.session.epoch
-    }
-    val musicLive = when (musicEpoch) {
+    val musicLive = when (music?.session?.epoch) {
         null -> MusicLive.None
         epoch -> MusicLive.Own
         else -> MusicLive.Parked
@@ -261,7 +256,8 @@ private fun videoPlay(play: RemotePlay, order: List<String>, start: Int): Req.Ki
 /** Playstate and track commands: the own player, else own music, never a parked session (R5). [music] `null`: music has no such command. */
 private fun transport(at: Where, video: VideoOp.Session, music: MusicCall?): RemoteAction = when (at.target) {
     Target.Nothing -> drop(DropWhy.NothingLive)
-    Target.Video -> if (at.opening) drop(DropWhy.NotReady) else RemoteAction.Video(video)
+    // docs/17 §2: Stop also ends a title that is still opening.
+    Target.Video -> if (at.opening && video != VideoOp.Playstate(PlaystateCommandFfi.Stop)) drop(DropWhy.NotReady) else RemoteAction.Video(video)
     Target.Music -> music?.let { RemoteAction.Music(it) } ?: drop(DropWhy.NotApplicable)
     Target.Parked -> drop(DropWhy.NotCommandable)
 }
@@ -378,8 +374,8 @@ internal fun musicEventFor(command: PlaystateCommandFfi, now: MusicNow?): MusicE
     is PlaystateCommandFfi.Seek -> MusicEvent.Transport(TransportOp.SeekTo(PlaybackTicks.ticksToMs(command.positionTicks)))
     PlaystateCommandFfi.NextTrack -> MusicEvent.Transport(TransportOp.Next)
     PlaystateCommandFfi.PreviousTrack -> MusicEvent.Transport(TransportOp.Previous)
-    PlaystateCommandFfi.Rewind -> now?.let { MusicEvent.Transport(TransportOp.SeekTo((it.positionMs - MUSIC_SKIP_MS).coerceAtLeast(0L))) }
-    PlaystateCommandFfi.FastForward -> now?.let { MusicEvent.Transport(TransportOp.SeekTo((it.positionMs + MUSIC_SKIP_MS).coerceAtMost(it.durationMs))) }
+    PlaystateCommandFfi.Rewind -> now?.let { MusicEvent.Transport(TransportOp.SeekBy(-MUSIC_SKIP_MS)) }
+    PlaystateCommandFfi.FastForward -> now?.let { MusicEvent.Transport(TransportOp.SeekBy(MUSIC_SKIP_MS)) }
     PlaystateCommandFfi.Stop -> MusicEvent.Stop
 }
 
@@ -389,7 +385,7 @@ internal fun musicEventFor(command: PlaystateCommandFfi, now: MusicNow?): MusicE
  */
 internal fun remoteFacts(choice: TrackChoice, list: RemoteList): ReportFactsFfi {
     val reported = (list as? RemoteList.Playing)?.let { ReportListFfi(it.ids, it.at.toUInt()) }
-    val p = choice.plan ?: return ReportFactsFfi.Video(null, null, reported)
+    val p = choice.p ?: return ReportFactsFfi.Video(null, null, reported)
     val audio = when (val pick = choice.audio) {
         null -> p.delivered
         AudioPick.NoAudio -> null
@@ -399,7 +395,8 @@ internal fun remoteFacts(choice: TrackChoice, list: RemoteList): ReportFactsFfi 
         null, TextPick.Leave -> p.burned
         TextPick.Off -> NO_SUBTITLE_STREAM
         is TextPick.Sidecar -> pick.index
-        is TextPick.Track -> subtitleIndex(p, pick)
+        // Two alike rows name no one stream; that is unknown, not off.
+        is TextPick.Track -> subtitleIndex(p, pick).takeUnless { it == NO_SUBTITLE_STREAM && pick.on != TextPick.On.Missing }
     }
     return ReportFactsFfi.Video(audio, subtitle, reported)
 }

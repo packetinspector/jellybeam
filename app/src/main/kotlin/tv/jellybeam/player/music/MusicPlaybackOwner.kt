@@ -144,6 +144,9 @@ internal class MusicPlaybackOwner(
 
     private val reports = ReportQueue(scope)
 
+    /** The newest track start, for [MusicEffect.RetryStart]. */
+    private var lastStart: MusicEffect.StartTrack? = null
+
     /** The position ticker; runs only while a session is Active. */
     private var positionReports: Job? = null
 
@@ -211,7 +214,7 @@ internal class MusicPlaybackOwner(
         }
     }
 
-    /** A service instance attaches at its create; returns its instance id `g`. */
+    /** A service instance attaches at its first start; returns its instance id `g`. */
     fun attach(port: MusicPlayerPort): Long {
         val g = ++lastG
         ports[g] = port
@@ -277,6 +280,8 @@ internal class MusicPlaybackOwner(
      * second once it answered, so the playing track's plan never waits on the whole look-ahead.
      */
     fun prefetch(epoch: ULong, items: List<String>) {
+        // A plan that failed is asked for again.
+        plans.values.removeAll { it.isCompleted && it.getCompletionExceptionOrNull() != null }
         val missing = items.distinct().filter { (epoch to it) !in plans }
         if (missing.isEmpty()) return
         val head = missing.take(FIRST_PLANS)
@@ -373,18 +378,19 @@ internal class MusicPlaybackOwner(
             is MusicEffect.BuildPlayer -> ports[effect.g]?.build(effect.session)
             is MusicEffect.ReplaceQueue -> ports[effect.g]?.replaceQueue(effect.session)
             is MusicEffect.Insert -> ports[effect.g]?.insert(effect.mode, effect.items)
-            is MusicEffect.StartTrack -> startTrack(effect, atStep)
+            is MusicEffect.StartTrack -> {
+                lastPaused = false
+                startTrack(effect, atStep)
+            }
+            // [lastPaused] stays: a report already open heard the pause, so it must hear the resume.
+            is MusicEffect.RetryStart -> lastStart?.takeIf { it.ref == effect.ref }?.let { startTrack(it.copy(ends = null), atStep) }
             is MusicEffect.End -> {
                 val ticks = effect.end.at.ticks(atStep)
                 report { playSessions.remove(effect.end.ref)?.let { gateway.stopPlayback(it, ticks) } }
             }
             is MusicEffect.Pause -> ports[effect.g]?.pause()
             is MusicEffect.Play -> ports[effect.g]?.play()
-            is MusicEffect.RetryPrepare -> {
-                // A plan that failed while the network was down is asked for again.
-                plans.values.removeAll { it.isCompleted && it.getCompletionExceptionOrNull() != null }
-                ports[effect.g]?.retryPrepare()
-            }
+            is MusicEffect.RetryPrepare -> ports[effect.g]?.retryPrepare()
             is MusicEffect.SkipNext -> ports[effect.g]?.skipNext()
             is MusicEffect.Apply -> ports[effect.g]?.apply(effect.op)
         }
@@ -392,15 +398,17 @@ internal class MusicPlaybackOwner(
 
     /** docs/18 §2.1: the request is minted on Main as the effect runs; the report then ends the previous track in the same core call. */
     private fun startTrack(effect: MusicEffect.StartTrack, atStep: Long) {
-        val session = currentSession() ?: return
+        val session = _state.value.session ?: return
+        lastStart = effect
         val request = gateway.mintPlaybackRequest(session.epoch)
         // A new session's first track: the snapshot still holds the queue it replaced.
         val queueIds = (snapshot?.queue?.takeIf { effect.ref.n > 0 } ?: session.items).map { it.item }
         val endTicks = effect.ends?.at?.ticks(atStep) ?: 0L
         val plan = planFor(session.epoch, effect.item)
-        lastPaused = false
         lastModes = RepeatMode.Off to false
         report {
+            // docs/29 §2: checked behind the first start, so a retry never reports a track twice.
+            if (effect.ref in playSessions) return@report
             val ended = effect.ends?.let { end -> playSessions.remove(end.ref)?.let { AudioEnd(it, endTicks) } }
             val track = runCatchingCancellable { plan.await() }.getOrNull()?.takeIf { it.stream.reportable }
             val started = track?.let { runCatchingCancellable { gateway.startAudioTrack(it, queueIds, request, ended) }.getOrNull() }
@@ -428,12 +436,6 @@ internal class MusicPlaybackOwner(
     }
 
     private fun report(work: suspend () -> Unit) = reports.send(work)
-
-    private fun currentSession(): MusicSession? = when (val phase = _state.value.phase) {
-        Phase.Idle -> null
-        is Phase.Starting -> phase.session
-        is Phase.Active -> phase.session
-    }
 
     private fun sessionScope(sid: Long): CoroutineScope =
         sessions.getOrPut(sid) { CoroutineScope(SupervisorJob(scope.coroutineContext.job) + mainDispatcher) }

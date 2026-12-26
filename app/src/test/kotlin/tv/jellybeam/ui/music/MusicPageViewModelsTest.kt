@@ -11,6 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import tv.jellybeam.MainDispatcherRule
+import tv.jellybeam.data.CoreGateway
 import tv.jellybeam.data.FakeCoreGateway
 import tv.jellybeam.ui.cards.testCard
 import uniffi.jellybeam_core.AlbumSummary
@@ -149,5 +150,56 @@ class MusicPageViewModelsTest {
         gateway.movePlaylistItem("pl", "e2", 0u)
         advanceTimeBy(1_000)
         assertEquals(2, gateway.playlistItemsCalls.size)
+    }
+
+    /** docs/29 §7: one song lands ahead of the shown rows between two offset pages. */
+    @Test
+    fun `an album page that overlaps the shown rows adds no row twice`() {
+        val gateway = albumGateway(250)
+        val vm = MusicAlbumViewModel(gateway, "al", specLine = { "" }).also { it.setActive(true) }
+        gateway.albumTracksByAlbum = mapOf("al" to tracks(1, "new") + tracks(250))
+        vm.loadMore()
+        val ids = vm.state.value.tracks.map { it.id }
+        assertEquals("a repeated id is a repeated lazy key", ids.distinct(), ids)
+    }
+
+    @Test
+    fun `a song page that overlaps the shown rows adds no row twice`() {
+        val gateway = FakeCoreGateway().apply { musicSongsResult = tracks(250); musicSongCountResult = 250uL }
+        val vm = MusicSongsViewModel(gateway, SongSource.Favorites("music-view")).also { it.setActive(true) }
+        gateway.musicSongsResult = tracks(1, "new") + tracks(250)
+        vm.loadMore()
+        val ids = vm.state.value.songs.map { it.id }
+        assertEquals("a repeated id is a repeated lazy key", ids.distinct(), ids)
+    }
+
+    @Test
+    fun `a refresh whose pages overlap adds no row twice`() {
+        val fake = FakeCoreGateway().apply { musicSongsResult = tracks(250); musicSongCountResult = 250uL }
+        var shiftAfterFirstPage = false
+        val gateway = object : CoreGateway by fake {
+            override suspend fun musicSongs(source: SongSource, offset: UInt, limit: UInt) = fake.musicSongs(source, offset, limit).also {
+                if (shiftAfterFirstPage && offset == 0u) fake.musicSongsResult = tracks(1, "new") + tracks(250)
+            }
+        }
+        val vm = MusicSongsViewModel(gateway, SongSource.Favorites("music-view")).also { it.setActive(true) }
+        vm.loadMore()
+        shiftAfterFirstPage = true
+        vm.retry()
+        val ids = vm.state.value.songs.map { it.id }
+        assertEquals("a repeated id is a repeated lazy key", ids.distinct(), ids)
+    }
+
+    /** docs/29 §11: each track start refreshes every open page; the line is read once and never blanks. */
+    @Test
+    fun `an album refresh keeps the spec line it has without asking again`() {
+        val gateway = albumGateway(3)
+        var line = "FLAC"
+        val vm = MusicAlbumViewModel(gateway, "al", specLine = { line }).also { it.setActive(true) }
+        assertEquals("FLAC", vm.state.value.specLine)
+        line = ""
+        vm.retry()
+        assertEquals("FLAC", vm.state.value.specLine)
+        assertEquals(1, gateway.accountBoundCalls.count { it.first == "audioFacts" })
     }
 }

@@ -83,19 +83,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import tv.jellybeam.ui.common.liveMaxWidth
 import tv.jellybeam.ui.music.pressPlayOnAlbum
 import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
 import tv.jellybeam.R
+import tv.jellybeam.data.runCatchingCancellable
 import tv.jellybeam.i18n.rememberUiStrings
 import tv.jellybeam.i18n.uppercaseUi
 import tv.jellybeam.perf.PerfLog
 import tv.jellybeam.player.PlaybackActivity
-import tv.jellybeam.player.music.MusicSource
 import tv.jellybeam.ui.music.SQUARE_ART
 import tv.jellybeam.ui.music.SquareCard
 import tv.jellybeam.ui.music.albumArt
@@ -109,6 +109,8 @@ import tv.jellybeam.ui.cards.CardFormatting
 import tv.jellybeam.ui.cards.POSTER_CELL_WIDTH
 import tv.jellybeam.ui.cards.PosterCard
 import tv.jellybeam.ui.cards.PreloadOnDwell
+import tv.jellybeam.ui.cards.RetargetPreload
+import tv.jellybeam.ui.cards.preloadTarget
 import tv.jellybeam.ui.cards.ResumeCard
 import tv.jellybeam.ui.cards.focusRing
 import tv.jellybeam.ui.cards.rememberShelfBringIntoViewSpec
@@ -230,9 +232,9 @@ internal fun ClassicHomeScreen(
     isTop: Boolean = true,
     /** docs/29 §9 J1: the remote's Play on a focused album plays it. */
     onPlayAlbum: (albumId: String) -> Unit = ::pressPlayOnAlbum,
-    viewModel: ClassicHomeViewModel = viewModel(
-        factory = ClassicHomeViewModelFactory(AppGraph.gateway, AppGraph.strings, launchWarmup = AppGraph.launchWarmup),
-    ),
+    viewModel: ClassicHomeViewModel = viewModel {
+        ClassicHomeViewModel(AppGraph.gateway, AppGraph.strings, launchWarmup = AppGraph.launchWarmup)
+    },
 ) {
     val focusGate = LocalFocusGate.current
     val feedState by viewModel.state.collectAsState()
@@ -262,7 +264,6 @@ internal fun ClassicHomeScreen(
     // visible. docs/15-focus-and-selection.md §2-§5's shared [tv.jellybeam.ui.focus.FocusMemory]/
     // [tv.jellybeam.ui.focus.FocusRestorer] is the becoming-top restore mechanism; [homeFallback] (§2
     // rule 3) is shared with the drawer-close hook below so both fall back identically.
-    val homeGroupFocusRequester = remember { FocusRequester() }
     var homeWasTop by remember { mutableStateOf(isTop) }
     // docs/15-focus-and-selection.md §3: whether any descendant of the root focus group holds
     // focus; `false` after a refresh disposes the focused shelf cell with nothing re-placing it.
@@ -300,13 +301,8 @@ internal fun ClassicHomeScreen(
             val targetShelfId = shelfIdOf(memory.lastKey)
             shelfListStates.entries.toList().forEach { (shelfId, listState) ->
                 if (shelfId != targetShelfId) {
-                    try {
-                        listState.scrollToItem(0)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        // Best-effort snap; a shelf that can't be reset keeps its stale offset.
-                    }
+                    // Best-effort snap; a shelf that can't be reset keeps its stale offset.
+                    runCatchingCancellable { listState.scrollToItem(0) }
                 }
             }
         }
@@ -585,7 +581,6 @@ internal fun ClassicHomeScreen(
             // into shelf 0 cell 0 just before the explicit focus-memory restore's own request,
             // which the focus system then silently drops. [FocusRestorer]'s becoming-top effect is
             // the only restore mechanism.
-            .focusRequester(homeGroupFocusRequester)
             .focusGroup()
             // Tracks [homeHasFocus] for the refresh guard below; [onTopRegionFocusChanged] is a
             // separate, narrower listener scoped to the top region only.
@@ -624,7 +619,7 @@ internal fun ClassicHomeScreen(
                 true
             },
     ) {
-        val screenWidth = maxWidth
+        val screenWidth = liveMaxWidth()
         val shelfWidthDp = (screenWidth - PAGE_MARGIN * 2).value
         val heroHeight = HERO_HEIGHT
 
@@ -697,6 +692,7 @@ internal fun ClassicHomeScreen(
                                 .onFocusChanged(onTopRegionFocusChanged)
                                 .onGloballyPositioned { heroPositioned = true },
                         ) {
+                            RetargetPreload(preloadTarget(hero.id, hero.itemType)) { topRegionHadFocus }
                             HeroBanner(
                                 card = hero,
                                 widthDp = screenWidth,
@@ -1025,7 +1021,7 @@ private fun HeroBanner(
         }
         // Two-layer scrim: near-opaque under the (Start-aligned) text column, clear over the art's
         // right-hand third.
-        BackdropScrim(textColumnSide = Alignment.Start)
+        BackdropScrim()
         Column(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -1278,10 +1274,12 @@ private fun Shelf(
                         .focusKey(memory, "shelf:${spec.id}/card:${card.id}")
                         .animateItem()
                         .onFocusChanged { focusState ->
+                            // docs/18 §3: a cell's first event is "not focused", and must not stop the hero's preload.
+                            val left = isFocused && !focusState.isFocused
                             isFocused = focusState.isFocused
                             if (focusState.isFocused) {
                                 PreloadOnDwell.default.onCardFocused(card.id, card.itemType)
-                            } else {
+                            } else if (left) {
                                 PreloadOnDwell.default.onCardUnfocused(card.id)
                             }
                         }
