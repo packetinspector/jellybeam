@@ -49,7 +49,13 @@ pub(crate) fn snapshot(
 ) -> HomeSnapshot {
     match layout {
         HomeLayout::Classic => HomeSnapshot::Classic {
-            home: mirror.map_or_else(ClassicHome::default, |m| classic::build(m, settings)),
+            home: mirror.map_or_else(ClassicHome::default, |m| {
+                classic::build(
+                    m,
+                    settings,
+                    u64::try_from(now.timestamp() / 86_400).unwrap_or(0),
+                )
+            }),
         },
         HomeLayout::QuickView => HomeSnapshot::QuickView {
             home: mirror.map_or_else(QuickViewHome::default, |m| {

@@ -264,6 +264,9 @@ pub struct Settings {
     /// View ids [`crate::JellybeamCore::home_snapshot`] skips for "Latest"
     /// shelves. [`crate::JellybeamCore::views`] stays unfiltered.
     pub hidden_library_ids: Vec<String>,
+    /// docs/07 §1: collections (BoxSet ids) Classic Home shows as rows, below "Latest".
+    #[uniffi(default = [])]
+    pub home_collection_ids: Vec<String>,
     /// Passed straight through to `Mirror::latest`'s `hide_watched` parameter.
     pub hide_watched_in_latest: bool,
     /// View id to land on at launch instead of Home; `None` = Home. Kotlin
@@ -418,6 +421,7 @@ impl Default for Settings {
             next_up_cutoff_days: None,
             next_up_rewatching: false,
             hidden_library_ids: Vec::new(),
+            home_collection_ids: Vec::new(),
             hide_watched_in_latest: false,
             startup_screen_view_id: None,
             home_shelf_size: 20,
@@ -580,6 +584,7 @@ mod tests {
             next_up_cutoff_days: Some(30),
             next_up_rewatching: true,
             hidden_library_ids: vec!["lib-1".to_string()],
+            home_collection_ids: Vec::new(),
             hide_watched_in_latest: true,
             startup_screen_view_id: Some("view-1".to_string()),
             home_shelf_size: 30,

@@ -149,6 +149,20 @@ internal fun HomeSectionContent(state: SettingsUiState, viewModel: SettingsViewM
             )
         }
 
+        if (state.collections.isNotEmpty()) {
+            SectionHeader(stringResource(R.string.settings_collections_on_home))
+            val collectionDescription = stringResource(R.string.settings_desc_home_collection)
+            state.collections.forEach { collection ->
+                ToggleRow(
+                    label = collection.name,
+                    description = collectionDescription,
+                    value = collection.id in settings.homeCollectionIds,
+                    onToggle = { viewModel.toggleHomeCollection(collection.id) },
+                    key = "home/collection/${collection.id}",
+                )
+            }
+        }
+
         ToggleRow(
             label = stringResource(R.string.settings_home_show_favorites),
             description = stringResource(R.string.settings_desc_home_show_favorites),

@@ -1611,6 +1611,20 @@ impl JellybeamCore {
         )
     }
 
+    /// docs/07 §1: the collections Settings offers as Home rows. Empty before the mirror opens.
+    pub fn home_collection_choices(&self) -> Vec<Card> {
+        let hidden = self.lock_state().settings.hidden_library_ids.clone();
+        self.require_mirror()
+            .map(|mirror| {
+                mirror
+                    .collections(&hidden)
+                    .into_iter()
+                    .map(Card::list_cell)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// docs/16 §2.7: the item types present among favorites (`"Movie"`, `"Series"`, ...), for
     /// the Favorites grid's Type panel. Empty before the mirror opens.
     pub fn favorite_item_types(&self) -> Vec<String> {
@@ -5767,6 +5781,7 @@ fn shown_as_syncing(syncing: bool, playback_active: bool) -> bool {
 fn home_reads(s: &Settings) -> impl PartialEq + '_ {
     (
         &s.hidden_library_ids,
+        &s.home_collection_ids,
         s.hide_watched_in_latest,
         s.home_shelf_size,
         s.home_show_favorites,

@@ -567,6 +567,36 @@ fn children_via_collection_membership_checked(
     rows.collect()
 }
 
+/// docs/07 §1: every collection outside the hidden libraries, by sort name.
+pub(crate) fn collections(conn: &Connection, hidden: &[String]) -> Vec<CardRow> {
+    let sql = format!(
+        "SELECT {cols} FROM items WHERE items.item_type = 'BoxSet'{not_hidden} \
+         ORDER BY items.sort_name COLLATE NOCASE, items.id",
+        cols = qualified_card_columns(),
+        not_hidden = not_hidden_sql("items.library_id", hidden.len()),
+    );
+    read_rows(conn, &sql, &binds(hidden)[..], "collections", row_to_card)
+}
+
+/// docs/07 §1: every real member of one collection outside the hidden libraries.
+pub(crate) fn collection_members(
+    conn: &Connection,
+    collection_id: &str,
+    hidden: &[String],
+) -> Vec<CardRow> {
+    let sql = format!(
+        "SELECT {cols} FROM collection_members cm JOIN items ON items.id = cm.item_id \
+         WHERE cm.collection_id = ? AND items.is_virtual = 0{not_hidden} \
+         ORDER BY cm.sort_index",
+        cols = qualified_card_columns(),
+        not_hidden = not_hidden_sql("items.library_id", hidden.len()),
+    );
+    let collection_id = collection_id.to_string();
+    let mut params = vec![&collection_id as &dyn rusqlite::ToSql];
+    params.extend(binds(hidden));
+    read_rows(conn, &sql, &params[..], "collection_members", row_to_card)
+}
+
 /// docs/19-detail-action-menu.md §2.2: the menu's `ALREADY IN` state --
 /// every collection (BoxSet id) `item_id` is currently a member of. Unlike
 /// [`children_via_collection_membership_checked`] (one collection's members,
@@ -2381,6 +2411,42 @@ mod tests {
             vec![movie_a.as_str(), movie_b.as_str()],
             "must follow collection_members' sort_index, not alphabetical Sort"
         );
+    }
+
+    #[test]
+    fn home_collection_queries_list_the_set_and_its_members() {
+        let (_dir, mut conn) = open_test_db();
+        let boxset_id = uuid_n(1);
+        let movie_a = uuid_n(2);
+        let movie_b = uuid_n(3);
+        let unrelated = uuid_n(4);
+
+        apply_upsert_items(
+            &mut conn,
+            &[
+                item_dto(&boxset_id, "A Collection", None, BaseItemKind::BoxSet),
+                // Movies live under their library's parent_id, not the boxset's.
+                item_dto(&movie_a, "Zeta", None, BaseItemKind::Movie),
+                item_dto(&movie_b, "Alpha", None, BaseItemKind::Movie),
+                item_dto(&unrelated, "Not In The Set", None, BaseItemKind::Movie),
+            ],
+        )
+        .expect("insert");
+        crate::writer::apply_set_collection_members(
+            &mut conn,
+            &boxset_id,
+            // Server curation order deliberately not alphabetical.
+            &[(movie_a.clone(), 0), (movie_b.clone(), 1)],
+        )
+        .expect("set members");
+
+        // parent_id equality would find nothing (children's parent_id is
+        // None here); the membership join must be what resolves this.
+        let sets = collections(&conn, &[]);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].id, boxset_id);
+        assert!(!collection_members(&conn, &boxset_id, &[]).is_empty());
+        assert!(collection_members(&conn, "unknown", &[]).is_empty());
     }
 
     /// A `Folder` parent (not `BoxSet`/`Season`/`Series`, each special-cased) pins the plain

@@ -255,6 +255,8 @@
     <string name="settings_desc_home_cutoff">Hide shows from Next Up after this many days of inactivity.</string>
     <string name="settings_next_up_rewatching">Include rewatching in Next Up</string>
     <string name="settings_desc_home_next_up_rewatching">Include already-watched shows you are rewatching in Next Up.</string>
+    <string name="settings_collections_on_home">Collections on Home</string>
+    <string name="settings_desc_home_collection">Show this collection as a Home row in a new order each day. Its first card opens the whole collection.</string>
     <string name="settings_home_show_favorites">Favorites row</string>
     <string name="settings_desc_home_show_favorites">Show your favorites as a Home row. Favorites stays in the side menu either way.</string>
     <string name="settings_hide_watched_in_latest">Hide watched in Latest</string>

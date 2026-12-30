@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import tv.jellybeam.ui.music.AmbientStyle
+import uniffi.jellybeam_core.Card
 import uniffi.jellybeam_core.HomeLayout
 import uniffi.jellybeam_core.QuickViewSettings
 import uniffi.jellybeam_core.LanguageSettings
@@ -205,6 +206,8 @@ data class SettingsUiState(
     /** Full server-configured library list (unfiltered by `hiddenLibraryIds`) -- the "Libraries
      * on Home" row needs every library, not just the visible ones. */
     val views: List<ViewSnapshot> = emptyList(),
+    /** docs/07 §1: every collection that can be shown as a Home row. */
+    val collections: List<Card> = emptyList(),
     /** docs/21 §6: the Diagnostic logging row's live status subtitle, collected from
      * [AppGraph.diag]'s own [DiagStatus] flow. */
     val diagStatus: DiagStatus = DiagStatus(enabled = false, onSinceMs = null, lines = 0),
@@ -298,7 +301,13 @@ class SettingsViewModel(
         viewModelScope.launch { settingsStore.settings.filterNotNull().collect { settings -> _state.update { it.copy(settings = settings) } } }
         viewModelScope.launch { refresh() }
         // The screen is retained, so a library added or renamed later reaches it here.
-        viewModelScope.launch { gateway.viewsState.collect { views -> _state.update { it.copy(views = views) } } }
+        viewModelScope.launch {
+            gateway.viewsState.collect { views ->
+                _state.update { it.copy(views = views) }
+                val collections = runCatchingCancellable { gateway.homeCollectionChoices() }.getOrDefault(emptyList())
+                _state.update { it.copy(collections = collections) }
+            }
+        }
         refreshCrashPending()
         viewModelScope.launch { diagStatus.collect { status -> _state.update { it.copy(diagStatus = status) } } }
     }
@@ -356,6 +365,11 @@ class SettingsViewModel(
     fun toggleHomeShowFavorites() = updateSettings { it.copy(homeShowFavorites = !it.homeShowFavorites) }
 
     fun selectHomeResumeArt(value: ResumeArt) = updateSettings { it.copy(homeResumeArt = value) }
+
+    fun toggleHomeCollection(collectionId: String) = updateSettings { settings ->
+        val chosen = settings.homeCollectionIds
+        settings.copy(homeCollectionIds = if (collectionId in chosen) chosen - collectionId else chosen + collectionId)
+    }
 
     fun toggleLibraryVisibility(viewId: String) = updateSettings { settings ->
         settings.copy(hiddenLibraryIds = toggleHiddenLibrary(settings.hiddenLibraryIds, viewId))

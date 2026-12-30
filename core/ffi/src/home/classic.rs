@@ -32,9 +32,14 @@ pub enum ShelfSource {
         view_id: String,
         view_name: String,
     },
+    /// One chosen collection; its first card is the collection itself, which opens it in full.
+    Collection {
+        collection_id: String,
+        name: String,
+    },
 }
 
-pub(super) fn build(mirror: &Mirror, settings: &Settings) -> ClassicHome {
+pub(super) fn build(mirror: &Mirror, settings: &Settings, day: u64) -> ClassicHome {
     let size = settings.home_shelf_size;
     let resume = blocks::resume(mirror, size);
     let next_up = blocks::next_up(mirror, &resume, size);
@@ -47,7 +52,50 @@ pub(super) fn build(mirror: &Mirror, settings: &Settings) -> ClassicHome {
     } else {
         Vec::new()
     };
-    assemble(resume, next_up, favorites, latest_shelves(mirror, settings))
+    let mut library_shelves = latest_shelves(mirror, settings);
+    library_shelves.extend(collection_shelves(mirror, settings, day));
+    assemble(resume, next_up, favorites, library_shelves)
+}
+
+/// docs/07 §1: one shelf per chosen collection that still exists and has a member, in name order.
+fn collection_shelves(mirror: &Mirror, settings: &Settings, day: u64) -> Vec<HomeShelf> {
+    if settings.home_collection_ids.is_empty() {
+        return Vec::new();
+    }
+    let hidden = &settings.hidden_library_ids;
+    mirror
+        .collections(hidden)
+        .into_iter()
+        .filter(|set| settings.home_collection_ids.contains(&set.id))
+        .filter_map(|set| {
+            let mut members = mirror.collection_members(&set.id, hidden);
+            if members.is_empty() {
+                return None;
+            }
+            shuffle_for_day(&mut members, day, |row| &row.id);
+            members.truncate(settings.home_shelf_size as usize);
+            let source = ShelfSource::Collection {
+                collection_id: set.id.clone(),
+                name: set.name.clone(),
+            };
+            let cards = std::iter::once(set)
+                .chain(members)
+                .map(Card::list_cell)
+                .collect();
+            Some(HomeShelf { source, cards })
+        })
+        .collect()
+}
+
+/// A random order that holds for one day, so a refresh never moves cards under the focus.
+fn shuffle_for_day<T>(items: &mut [T], day: u64, id: impl Fn(&T) -> &str) {
+    items.sort_by_cached_key(|item| {
+        // FNV-1a over the id, then mixed with the day.
+        let hash = id(item).bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        jellyfin_core::splitmix64(hash, day)
+    });
 }
 
 /// One shelf per visible library in server order.
@@ -125,6 +173,17 @@ mod tests {
 
     fn sources(home: &ClassicHome) -> Vec<ShelfSource> {
         home.shelves.iter().map(|s| s.source.clone()).collect()
+    }
+
+    #[test]
+    fn the_shuffle_holds_for_a_day_and_changes_between_days() {
+        let order = |day| {
+            let mut ids: Vec<String> = (0..20).map(|n| format!("item-{n}")).collect();
+            shuffle_for_day(&mut ids, day, |id| id);
+            ids
+        };
+        assert_eq!(order(1), order(1));
+        assert_ne!(order(1), order(2));
     }
 
     #[test]

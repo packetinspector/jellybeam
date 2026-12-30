@@ -45,6 +45,7 @@ fun buildShelves(
             val kind = if (source.viewId in musicViewIds) ShelfKind.SQUARE else ShelfKind.POSTER
             ShelfSpec(source.key(), latestInTitle(source.viewName), shelf.cards, kind)
         }
+        is ShelfSource.Collection -> ShelfSpec(source.key(), source.name, shelf.cards, ShelfKind.POSTER)
     }
 }
 
@@ -56,6 +57,7 @@ fun ShelfSource.key(): String = when (this) {
     ShelfSource.NextUp -> "next-up"
     ShelfSource.Favorites -> "favorites"
     is ShelfSource.Latest -> "latest:$viewId"
+    is ShelfSource.Collection -> "collection:$collectionId"
 }
 
 /** Height of Home's floating wordmark band and its top wash. */

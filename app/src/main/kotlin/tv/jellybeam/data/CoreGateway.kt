@@ -291,6 +291,9 @@ interface CoreGateway {
      */
     val viewsState: StateFlow<List<ViewSnapshot>>
 
+    /** docs/07 §1: the collections Settings offers as Home rows. */
+    suspend fun homeCollectionChoices(): List<Card>
+
     /** docs/07 §5: whether the drawer shows its Favorites entry. */
     suspend fun hasFavorites(): Boolean
 
@@ -1122,6 +1125,9 @@ internal class RealCoreGateway(
 
     override suspend fun views(): List<ViewSnapshot> =
         ffi("ffi.views") { views() }
+
+    override suspend fun homeCollectionChoices(): List<Card> =
+        ffi("ffi.homeCollectionChoices") { homeCollectionChoices() }
 
     override suspend fun hasFavorites(): Boolean =
         ffi("ffi.hasFavorites") { hasFavorites() }

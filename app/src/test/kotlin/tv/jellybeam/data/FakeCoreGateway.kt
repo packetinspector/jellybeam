@@ -750,6 +750,10 @@ class FakeCoreGateway(
         return items.drop(startIndex.toInt()).take(limit.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt())
     }
 
+    var homeCollections: List<Card> = emptyList()
+
+    override suspend fun homeCollectionChoices(): List<Card> = homeCollections
+
     override suspend fun views(): List<ViewSnapshot> = viewsError?.let { throw it } ?: viewsList
 
     private val _viewsState = MutableStateFlow(viewsList)

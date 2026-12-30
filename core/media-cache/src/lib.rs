@@ -802,6 +802,16 @@ impl Mirror {
         query::favorites(&self.inner.read_pool.acquire(), limit)
     }
 
+    /// See `query::collections`.
+    pub fn collections(&self, hidden: &[String]) -> Vec<CardRow> {
+        query::collections(&self.inner.read_pool.acquire(), hidden)
+    }
+
+    /// See `query::collection_members`.
+    pub fn collection_members(&self, collection_id: &str, hidden: &[String]) -> Vec<CardRow> {
+        query::collection_members(&self.inner.read_pool.acquire(), collection_id, hidden)
+    }
+
     pub fn resume(&self, limit: u32) -> Vec<CardRow> {
         query::resume(&self.inner.read_pool.acquire(), limit)
     }

@@ -177,6 +177,8 @@
     <string name="settings_desc_home_cutoff">Masque les séries de la rangée À suivre après cette période d\'inactivité.</string>
     <string name="settings_next_up_rewatching">Inclure les séries revues dans À suivre</string>
     <string name="settings_desc_home_next_up_rewatching">Inclut dans À suivre les séries déjà vues que vous êtes en train de revoir.</string>
+    <string name="settings_collections_on_home">Collections sur l’accueil</string>
+    <string name="settings_desc_home_collection">Affiche cette collection sur l’accueil, dans un nouvel ordre chaque jour. La première carte ouvre toute la collection.</string>
     <string name="settings_home_show_favorites">Rangée Favoris</string>
     <string name="settings_desc_home_show_favorites">Affiche vos favoris dans une rangée de l\'accueil. Favoris reste dans le menu latéral dans tous les cas.</string>
     <string name="settings_hide_watched_in_latest">Masquer les éléments vus dans Derniers ajouts</string>

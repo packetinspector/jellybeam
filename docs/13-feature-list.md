@@ -52,7 +52,7 @@ shown anywhere, and nothing runs until the screen is opened.
 mirror, no server round-trip for navigation; the library list in the menu follows
 server changes live, and a library's sort and filter choice is saved even if you leave
 right after changing it); Home shelves (resume, next-up,
-favorites, latest, per-library visibility; a music library's Latest shows one square card per album,
+favorites, latest, chosen collections, per-library visibility; a music library's Latest shows one square card per album,
 OK opens the album and the remote's Play plays it, or pauses and resumes it when it is the album playing; a user-set shelf size caps every row, a row whose newest card changes jumps back to its start so new titles show at the left (the row you are on does too while it sits at its start, focus staying on your card; scrolled along, it keeps your place),
 and Next Up never repeats a Continue Watching title and moves on as soon as an
 episode is finished or marked watched, here or on another device; watched, unwatched and
