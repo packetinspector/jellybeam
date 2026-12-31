@@ -30,9 +30,9 @@
     <string name="detail_watched_count">%d WATCHED</string>
 
     <!-- Spec strip audio channel words (docs/11 item 1). -->
-    <string name="detail_channels_mono">MONO</string>
-    <string name="detail_channels_stereo">STEREO</string>
-    <string name="detail_channels_count">%d CH</string>
+    <string name="detail_channels_mono">Mono</string>
+    <string name="detail_channels_stereo">Stereo</string>
+    <string name="detail_channels_count">%d ch</string>
 
     <!-- Movie eyebrow's ADDED clause (docs/11 §4 item 3). -->
     <string name="detail_added_today">Today</string>
@@ -107,6 +107,37 @@
     </plurals>
     <string name="detail_menu_extras_loading">Loading</string>
     <string name="detail_menu_extras_failed">Couldn\'t load extras</string>
+    <!-- The version picker (docs/07 Several versions); the header is upper-cased. -->
+    <string name="detail_menu_play_another_version">Play another version</string>
+    <string name="version_picker_kicker">Choose a version</string>
+    <plurals name="version_picker_count">
+        <item quantity="one">%d version</item>
+        <item quantity="other">%d versions</item>
+    </plurals>
+    <string name="version_picker_failed">Couldn\'t load the versions</string>
+    <string name="version_picker_starts_over">Starts over</string>
+    <!-- %1$s is version_picker_count, the last argument a time such as 17:01. -->
+    <string name="version_picker_resume">%1$s · resume at %2$s</string>
+    <plurals name="version_picker_some_resume">
+        <item quantity="one">%1$s · %2$d resumes at %3$s</item>
+        <item quantity="other">%1$s · %2$d resume at %3$s</item>
+    </plurals>
+    <!-- Rows scrolled out of view ("▲ 1 more") and sound tracks not listed ("+4 more: German, Italian"). -->
+    <string name="version_picker_more">%1$d more</string>
+    <string name="version_picker_list">%1$s: %2$s</string>
+    <string name="version_picker_picture">Picture</string>
+    <plurals name="version_picker_sound">
+        <item quantity="one">Sound · %d track</item>
+        <item quantity="other">Sound · %d tracks</item>
+    </plurals>
+    <string name="version_picker_subtitles">Subtitles · %1$d</string>
+    <string name="version_picker_text">Text</string>
+    <string name="version_picker_image">Image</string>
+    <string name="version_picker_none">None</string>
+    <string name="version_picker_file">File</string>
+    <string name="version_picker_unanalysed">Not analysed yet</string>
+    <string name="version_picker_unanalysed_details">No picture, sound or subtitle details yet.</string>
+    <string name="version_picker_unanalysed_plays">It can still be played.</string>
     <string name="detail_extra_trailer_fallback">Trailer</string>
     <string name="detail_extra_fallback">Extra</string>
 

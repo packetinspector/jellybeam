@@ -215,6 +215,7 @@ class DetailViewModel(
     private val settingsStore: SettingsStore = AppGraph.settingsStore,
     /** docs/19 §1.3: whether an installed app can open a remote trailer link; tests inject it, Android answers via [tv.jellybeam.ui.common.canOpenTrailer]. */
     private val canOpenTrailer: (String) -> Boolean = { false },
+    private val chooseVersion: (String) -> Unit = { AppGraph.versionPrompt.choose(it) },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(DetailUiState(card = card))
@@ -285,7 +286,7 @@ class DetailViewModel(
 
     init {
         // docs/11 tier 1 item 1 / tier 2 items 8-9: once-per-visit fetch for every item type;
-        // never re-queried on a mirror change.
+        // re-queried only when the active version changes ([refreshCard]).
         viewModelScope.launch { loadItemDetail(card.id) }
         // docs/11 tier 2 item 13: skipped entirely for an Episode page.
         if (card.itemType != EPISODE_ITEM_TYPE && card.itemType != BOXSET_ITEM_TYPE) {
@@ -343,9 +344,13 @@ class DetailViewModel(
         }
     }
 
-    /** Re-fetches the live card so header UI tracks playback; fails open, card left as-is. */
+    /**
+     * Re-fetches the live card so header UI tracks playback; fails open, card left as-is. Another
+     * active version loads the item detail again, which describes it (docs/07 Several versions).
+     */
     private suspend fun refreshCard() {
         runCatchingCancellable { gateway.cardById(card.id) }.getOrNull()?.let { fresh ->
+            if (fresh.versionName != _state.value.card.versionName) viewModelScope.launch { loadItemDetail(card.id) }
             _state.update { it.copy(card = fresh) }
         }
     }
@@ -711,6 +716,7 @@ class DetailViewModel(
             seriesCard = seriesCard,
             highlightedSeasonNumber = state.seasons.firstOrNull { it.id == state.selectedSeasonId }?.indexNumber,
             extrasAvailable = state.extrasAvailable,
+            severalVersions = state.itemDetail?.versions.orEmpty().isNotEmpty(),
         )
         val model = buildMenu(strings, input)
         randomPool = scopeSeason?.let { scopeEpisodes }
@@ -850,6 +856,10 @@ class DetailViewModel(
             MenuAction.RemoveFavorite -> setFavorite(favorite = false)
             is MenuAction.PlayNextUnwatched -> startPlayback(action.targetId, startFromBeginning = false)
             is MenuAction.PlayFromBeginning -> startPlayback(action.targetId, startFromBeginning = true)
+            MenuAction.PlayAnotherVersion -> {
+                dismissMenu()
+                chooseVersion(card.id)
+            }
             is MenuAction.PlayRandom -> playRandom()
             is MenuAction.GoToSeries -> dismissMenu { it.copy(pendingSeriesNavigation = action.series) }
             is MenuAction.WatchTogether -> {

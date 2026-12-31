@@ -264,3 +264,69 @@ closes that gap:
   `ForceKeepAlive` interval + 10 s without a text frame (130 s at the default
   60 s), so a session the server dropped silently reconnects and triggers a
   pass.
+
+## Several versions
+
+A server from 12 on lists a title once however many versions (cuts, resolutions) it has, but
+Continue Watching and Next Up name the version last watched, under that version's own id.
+
+- **One row per title.** A list entry for another version is applied to its title's row and never
+  stored as a row. An unknown version is looked up in the background and both lists are read again
+  once it is placed; the other entries land meanwhile.
+- **One owner of the spot.** On such a title the resume position, the version it belongs to and
+  that version's length move together. Only Continue Watching, a play on this TV and a clear write
+  them. Item answers and change events carry the title's own spot, so theirs is ignored. Next Up
+  picks a version only while there is no spot. A complete Continue Watching list clears the titles
+  it leaves out, and a played flip clears at once.
+- **A play belongs to its version.** Progress and stop give the spot to the version that played,
+  and that version's length, not the title's, decides when the watch is finished. A finish or a
+  mark leaves no version active.
+- **One length.** While a version is active the title's length is that version's everywhere: Continue
+  Watching, progress, time left, sorting, its page. The title's own length returns with the finish or
+  mark.
+- **Labels.** Home's hero, QuickView's open row and the library readout end their line with the active
+  version's name and the count ("Remux · 4 versions"), the count alone with none active or a name not
+  learned yet, nothing with one version. They read the mirror only, and a one-version row never looks
+  a name up. A movie or episode page puts the count alone after year and length; the mirror's count is
+  there at first paint, and without one (a server before 12) the page's own request brings it.
+- **The page describes the active version,** or the title's own with none active: its tracks, container,
+  size, length and what Play does with it (docs/18 §6); the player's stats
+  and scrub tiles are those of the version playing. One the server never probed has no tracks, so the
+  title's stay; one whose tiles the server has not built yet has no scrub preview.
+- **A new version count** forgets which versions the title had, and a version picked without a spot;
+  the next Continue Watching pass places them again, so one moved elsewhere takes its spot along.
+- **Play** asks for the version the spot belongs to. With no version active, a Play pressed in the
+  app opens the picker; on a server before 12, which never names one, it always does. External,
+  remote, group and automatic starts never ask and get the server's choice or, in a series, the
+  version below. A launch by a version's
+  own id plays that version, reported under its title.
+- **The next episode keeps the version.** A start that names no version and has none active takes the
+  one named like the last version chosen in its series, from the reply that lists them all; it asks
+  nothing more. No such name, one the server never probed, or one that needs a transcode when the
+  server's choice plays directly (and no cap transcodes anyway) leaves the server's choice, and the
+  name stays for the episode after, unless Next Up has named a version for it by then: Play plays what
+  the label says. Only a version picked, stored or launched by its id replaces the name, once it plays.
+  It outlives an account switch, as playback does; a preload uses it only while a video plays.
+- **The picker is only UI.** Opening it, looking and Back reach neither player, PiP, music nor
+  group; a pick is what starts playback. A new press, a player start, leaving the app or an account
+  change closes it. It opens at once and its heading says loading, the count, or that loading failed.
+  A Play press on a title the server has since cut to one version just plays it.
+- **What the picker shows.** Its heading counts the versions and says how many resume, and where. A
+  row says picture and main sound ("4K HDR10 · English EAC3 7.1"), never a file or server name; rows
+  that read the same add the first of length, video codec and size that differs among them. The dot
+  and the opening focus are the active version's; with none, focus opens on the first row. At most
+  four rows show, the counts above and below saying what is out of view. Below them is what the
+  focused version holds: picture, up to three sound tracks (the main one first, the rest summed up by
+  language), subtitles by kind, the file and its server name verbatim, and what Play does with that
+  version alone, worded as its page would (docs/18 §6). Under large system text the rows grow, and the lines that
+  no longer fit are left out from the bottom up, never what Play does. One the server never probed says so and still
+  plays. All of it comes with the page's one request.
+- **Another length starts over.** A version more than 5 s longer or shorter than the spot's own
+  starts at 0, and its details say so; an unknown length keeps the spot.
+- **A version of the title already playing** is a new play when it is not the one playing; the same
+  one only expands the mini player.
+- **A deleted version** falls back once to the server's choice, only when the version was our stored
+  one: a version a caller named fails instead.
+- **Libraries without such a title** run none of this: the first one seen turns it on for good.
+  Before 12 the server lists every version as its own item, so nothing changes there. A server
+  upgraded to 12 gets one full resync.

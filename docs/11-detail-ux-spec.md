@@ -84,7 +84,8 @@ it, ranked by contribution to "feels like Jellybeam".
 10. **Series-specific meta line:** `YearRange · N seasons · OfficialRating`.
     Year range: `2007–2013`, `2007–` if Status=Continuing. NEVER runtime or
     genres on a Series. Season count from loaded seasons, not ChildCount.
-    Movie/Episode meta: `Year · Runtime · OfficialRating · Genres`. Empty
+    Movie/Episode meta: `Year · Runtime · N versions · OfficialRating ·
+    Genres`, the count only with several (docs/07 Several versions). Empty
     segments omitted, never placeholdered. OfficialRating only —
     CommunityRating is never displayed anywhere.
 11. **Resume semantics.** Series Play target: walk seasons in watch order
@@ -367,7 +368,7 @@ Movie, Series and Episode pages draw their final layout on the first frame.
 | Eyebrow | Series | library name settled | library name exists |
 | Eyebrow | Episode | card-only, never loads | |
 | Rating badge + genre chips | Movie | detail record settled | a rating or a genre |
-| Meta line | Series, Episode | detail record settled | any meta item (the card's year and runtime count) |
+| Meta line | Series, Episode | detail record settled | any meta item (the card's year, runtime and version count do) |
 | Credits line | all | detail record settled | a director, writer or studio |
 | Spec capsule | Movie, Episode | detail record settled | any spec field (Movie: file size too) |
 | Cast row | all | detail record settled | a cast member with a portrait |

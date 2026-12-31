@@ -421,9 +421,9 @@ class PlaybackActivity : ComponentActivity() {
         val newItemId = intent.getStringExtra(EXTRA_ITEM_ID) ?: return
         val startFromBeginning = intent.getBooleanExtra(EXTRA_START_FROM_BEGINNING, false)
         val startMs = startMsOf(intent)
-        val action = newIntentAction(viewModel.liveItemId, newItemId, startFromBeginning, startMs, intent.getBooleanExtra(EXTRA_GROUP, false))
-        val queue = queueOf(intent)
         val tracks = tracksOf(intent)
+        val action = newIntentAction(viewModel.liveItemIdFor(tracks?.mediaSourceId), newItemId, startFromBeginning, startMs, intent.getBooleanExtra(EXTRA_GROUP, false))
+        val queue = queueOf(intent)
         // docs/31 §4.1, docs/05 "Same item": a remote Play of the item on screen adds its list and picks without a reload.
         if (action == NewIntentAction.Expand) return viewModel.remoteExtras(queue, tracks)
         itemId = newItemId
@@ -544,8 +544,7 @@ class PlaybackActivity : ComponentActivity() {
         private const val EXTRA_GROUP = "tv.jellybeam.player.EXTRA_GROUP"
 
         /** docs/17 §3: an in-app play is a request to the owner, which starts or hands it to the player once the slot allows. */
-        internal fun launch(itemId: String, startFromBeginning: Boolean = false, tracker: PlaybackActivityTracker = playbackActivityTracker) =
-            tracker.arrive(Req.Kind.Play(itemId, if (startFromBeginning) Req.Start.Beginning else Req.Start.Resume), Req.Origin.InApp)
+        internal fun launch(itemId: String, startFromBeginning: Boolean = false) = AppGraph.versionPrompt.play(itemId, startFromBeginning)
 
         fun intent(context: Context, itemId: String, startFromBeginning: Boolean = false, startMs: Long? = null, group: Boolean = false): Intent =
             Intent(context, PlaybackActivity::class.java)

@@ -309,6 +309,12 @@ interface CoreGateway {
     @Throws(CoreException::class)
     suspend fun getItemDetail(itemId: String, accountEpoch: ULong? = null): ItemDetail
 
+    /** docs/07 Several versions: whether any title ever had several; answers at once, with no read. */
+    fun severalVersionsSeen(): Boolean = false
+
+    /** docs/07 Several versions: whether a press on [itemId] must ask which version to play; one mirror read. */
+    suspend fun needsVersionChoice(itemId: String): Boolean = false
+
     /**
      * [getItemDetail]'s first paint from the mirror (docs/11 item 1): overview, genres, added date,
      * no cast/streams/counts; never networks, `null` when the mirror doesn't know [itemId].
@@ -1134,6 +1140,11 @@ internal class RealCoreGateway(
 
     override suspend fun getItemDetail(itemId: String, accountEpoch: ULong?): ItemDetail =
         ffi("ffi.getItemDetail") { getItemDetail(itemId, accountEpoch) }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun severalVersionsSeen(): Boolean = core.isCompleted && core.getCompleted().severalVersionsSeen()
+
+    override suspend fun needsVersionChoice(itemId: String): Boolean = ffi("ffi.needsVersionChoice") { needsVersionChoice(itemId) }
 
     override suspend fun itemDetailLocal(itemId: String): ItemDetail? =
         ffi("ffi.itemDetailLocal") { itemDetailLocal(itemId) }

@@ -32,9 +32,9 @@
     <string name="detail_watched_count">%d VUS</string>
 
     <!-- Spec strip audio channel words. -->
-    <string name="detail_channels_mono">MONO</string>
-    <string name="detail_channels_stereo">STÉRÉO</string>
-    <string name="detail_channels_count">%d CAN.</string>
+    <string name="detail_channels_mono">Mono</string>
+    <string name="detail_channels_stereo">Stéréo</string>
+    <string name="detail_channels_count">%d can.</string>
 
     <!-- Movie eyebrow's ADDED and ENDS clauses. -->
     <string name="detail_added_today">Aujourd\'hui</string>
@@ -108,6 +108,40 @@
     </plurals>
     <string name="detail_menu_extras_loading">Chargement</string>
     <string name="detail_menu_extras_failed">Impossible de charger les bonus</string>
+    <!-- The version picker (docs/07 Several versions); the header is upper-cased. -->
+    <string name="detail_menu_play_another_version">Lire une autre version</string>
+    <string name="version_picker_kicker">Choisir une version</string>
+    <plurals name="version_picker_count">
+        <item quantity="one">%d version</item>
+        <item quantity="many">%d versions</item>
+        <item quantity="other">%d versions</item>
+    </plurals>
+    <string name="version_picker_failed">Impossible de charger les versions</string>
+    <string name="version_picker_starts_over">Reprend du début</string>
+    <!-- %1$s is version_picker_count, the last argument a time such as 17:01. -->
+    <string name="version_picker_resume">%1$s · reprise à %2$s</string>
+    <plurals name="version_picker_some_resume">
+        <item quantity="one">%1$s · %2$d reprend à %3$s</item>
+        <item quantity="many">%1$s · %2$d reprennent à %3$s</item>
+        <item quantity="other">%1$s · %2$d reprennent à %3$s</item>
+    </plurals>
+    <!-- Rows scrolled out of view ("▲ 1 more") and sound tracks not listed ("+4 more: German, Italian"). -->
+    <string name="version_picker_more">%1$d de plus</string>
+    <string name="version_picker_list">%1$s : %2$s</string>
+    <string name="version_picker_picture">Image</string>
+    <plurals name="version_picker_sound">
+        <item quantity="one">Son · %d piste</item>
+        <item quantity="many">Son · %d pistes</item>
+        <item quantity="other">Son · %d pistes</item>
+    </plurals>
+    <string name="version_picker_subtitles">Sous-titres · %1$d</string>
+    <string name="version_picker_text">Texte</string>
+    <string name="version_picker_image">Image</string>
+    <string name="version_picker_none">Aucun</string>
+    <string name="version_picker_file">Fichier</string>
+    <string name="version_picker_unanalysed">Pas encore analysée</string>
+    <string name="version_picker_unanalysed_details">Image, son et sous-titres encore inconnus.</string>
+    <string name="version_picker_unanalysed_plays">Elle peut quand même être lue.</string>
     <string name="detail_extra_trailer_fallback">Bande-annonce</string>
     <string name="detail_extra_fallback">Bonus</string>
 

@@ -2,7 +2,7 @@
 //! WebSocket deltas, and reconciliation. Every mutation flows through `WriterHandle` (the
 //! single writer), so ordering is exactly the order these `async fn`s issue writes in.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 
 use crate::schema::IndexGroup;
 use crate::user_state::{self, UserStateInput};
+use crate::writer::ListKind;
 use crate::{MirrorChange, MirrorState, SyncActivity, UserStateReason};
 
 const PAGE_SIZE: u32 = 500;
@@ -127,6 +128,8 @@ fn item_fields() -> Vec<String> {
         "Genres",
         // Fields-gated: without this, `sort_name` always falls back to the display name.
         "SortName",
+        // Fields-gated; docs/07 Several versions.
+        "MediaSourceCount",
     ]
     .into_iter()
     .map(String::from)
@@ -230,7 +233,7 @@ pub(crate) fn spawn(
             with_upgraded!(startup_weak, |s| sync_views(&s).await);
 
             // Warm-launch resume refresh: nothing else in this pass can observe a
-            // UserData-only change since the last launch (see `sync_resume`). Run early,
+            // UserData-only change since the last launch (see `sync_resume_guarded`). Run early,
             // mirroring `initial_sync`'s ordering, so a stale top-row is corrected first.
             sync_resume_guarded(&startup_weak).await;
 
@@ -269,7 +272,11 @@ pub(crate) fn spawn(
 
     tokio::spawn(next_up_refresher(
         Arc::downgrade(&state),
-        state.next_up_requested.clone(),
+        state.next_up_requested.0.clone(),
+    ));
+    tokio::spawn(resume_refresher(
+        Arc::downgrade(&state),
+        state.resume_requested.0.clone(),
     ));
     tokio::spawn(user_state_refresher(
         Arc::downgrade(&state),
@@ -289,22 +296,28 @@ const NEXT_UP_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(1
 
 /// The only caller of [`refresh_next_up`] outside tests: the first request fetches at once
 /// (returning Home shows the change), later ones within [`NEXT_UP_COOLDOWN`] fetch once at its
-/// end. Wakes each minute to notice a dropped `Mirror`.
+/// end. No timer: its `WakeOnDrop` sends the wake that ends it.
 async fn next_up_refresher(state: Weak<MirrorState>, requested: Arc<tokio::sync::Notify>) {
     loop {
-        if tokio::time::timeout(std::time::Duration::from_secs(60), requested.notified())
-            .await
-            .is_err()
-        {
-            if state.strong_count() == 0 {
-                break;
-            }
-            continue;
-        }
+        requested.notified().await;
         let Some(s) = state.upgrade() else { break };
         refresh_next_up(&s).await;
         drop(s);
         tokio::time::sleep(NEXT_UP_COOLDOWN).await;
+    }
+}
+
+/// docs/07 Several versions: [`next_up_refresher`] for Continue Watching, held back while a video
+/// plays. Only a title with several versions wakes it.
+async fn resume_refresher(state: Weak<MirrorState>, requested: Arc<tokio::sync::Notify>) {
+    loop {
+        requested.notified().await;
+        // First, since the guard skips a row stamped in the millisecond the pass starts.
+        tokio::time::sleep(NEXT_UP_COOLDOWN).await;
+        if !wait_playback_idle(&state).await {
+            break;
+        }
+        sync_resume_guarded(&state).await;
     }
 }
 
@@ -455,33 +468,99 @@ async fn fetch_played_ids(state: &Weak<MirrorState>) -> Option<HashSet<String>> 
 /// `/UserItems/Resume` as the sweep uses it.
 struct ResumeFetch {
     dtos: Vec<BaseItemDto>,
-    ids: HashSet<String>,
-    /// The list is truncated or failed, so "not in it" proves nothing.
+    /// See [`resolve_titles`].
+    titles: HashMap<String, String>,
+    ids: Vec<String>,
+    /// The list is truncated, failed or names an unknown version, so "not in it" proves nothing.
     unknown: bool,
 }
 
 /// The server's Continue Watching list, or `None` on a failed request.
 async fn fetch_resume(state: &Weak<MirrorState>) -> Option<ResumeFetch> {
     let s = state.upgrade()?;
-    let result = s.client.get_resume_items(&item_fields()).await;
-    drop(s);
-    match result {
-        Ok(r) => Some(ResumeFetch {
-            unknown: r
+    match s.client.get_resume_items(&item_fields()).await {
+        Ok(r) => {
+            let (titles, ids) = resolve_titles(&s, &r.items).await;
+            let listed = r
                 .total_record_count
-                .is_some_and(|t| usize::try_from(t).unwrap_or(0) > r.items.len()),
-            ids: r
-                .items
-                .iter()
-                .filter_map(|i| i.id)
-                .map(|id| id.to_string())
-                .collect(),
-            dtos: r.items,
-        }),
+                .map_or(0, |t| usize::try_from(t).unwrap_or(0));
+            Some(ResumeFetch {
+                unknown: listed > r.items.len() || ids.len() < r.items.len(),
+                titles,
+                ids,
+                dtos: r.items,
+            })
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to fetch resume items");
             None
         }
+    }
+}
+
+/// docs/07 Several versions: the title each listed version belongs to, and the list's own title ids
+/// in order. A version the mirror can't place is left out of both and learned off to the side.
+async fn resolve_titles(
+    state: &MirrorState,
+    items: &[BaseItemDto],
+) -> (HashMap<String, String>, Vec<String>) {
+    let id_of = |item: &BaseItemDto| item.id.map(|id| id.to_string());
+    let versioned = |item: &&BaseItemDto| state.grouped && crate::has_versions(item);
+    let mut unplaced: Vec<String> = items.iter().filter(versioned).filter_map(id_of).collect();
+    let mut titles = HashMap::new();
+    if !unplaced.is_empty() {
+        let asked = unplaced.clone();
+        let read = move |c: &rusqlite::Connection| {
+            let title = |id: String| crate::query::title_of(c, &id).map(|title| (id, title));
+            Ok(asked.into_iter().filter_map(title).collect())
+        };
+        titles = read_blocking(&state.read_pool, "titles", read)
+            .await
+            .unwrap_or_default();
+        unplaced.retain(|id| !titles.contains_key(id));
+    }
+    let title_ids = items.iter().filter_map(|item| match versioned(&item) {
+        true => titles.get(&id_of(item)?).cloned(),
+        false => id_of(item),
+    });
+    let title_ids = title_ids.collect();
+    if !unplaced.is_empty() {
+        tokio::spawn(learn_versions(state.self_weak.clone(), unplaced));
+    }
+    (titles, title_ids)
+}
+
+/// docs/07 Several versions: finds the title each of `ids` belongs to and stores it with all its
+/// versions, then has both lists read again; a lookup that places nothing new asks for nothing.
+async fn learn_versions(state: Weak<MirrorState>, ids: Vec<String>) {
+    let mut placed = false;
+    for id in ids {
+        if !wait_playback_idle(&state).await {
+            return;
+        }
+        let Some(s) = state.upgrade() else { return };
+        let sources = match s.client.get_item_by_id(&id, &["MediaSources".into()]).await {
+            Ok(item) => item.media_sources,
+            Err(e) => {
+                tracing::warn!(error = %e, "version lookup failed");
+                continue;
+            }
+        };
+        let sources: Vec<(String, String)> = sources
+            .into_iter()
+            .filter_map(|source| Some((source.id?, source.name.unwrap_or_default())))
+            .collect();
+        let ids: Vec<String> = sources.iter().map(|(id, _)| id.clone()).collect();
+        // Asked for by any version, the server's list answers with the title alone.
+        let title = refetch_dtos(&state, &ids).await.unwrap_or_default();
+        if let Some(title) = title.into_iter().find(crate::has_versions) {
+            let title_id = title.id.map(|id| id.to_string()).unwrap_or_default();
+            s.writer.upsert_items(vec![title]).await;
+            placed |= s.writer.set_versions(title_id, sources).await;
+        }
+    }
+    if let Some(s) = state.upgrade().filter(|_| placed) {
+        s.request_lists_refresh();
     }
 }
 
@@ -584,13 +663,13 @@ fn normalized_pending(state: &MirrorState) -> HashSet<String> {
 
 /// The one guarded watch-state write, shared by the sweep and the warm launch's Continue Watching
 /// refresh (docs/07 Watch state, Guards): `drift` rows update existing ones, `resume` rows may
-/// also enter. Returns the changed row count, or `None` if the write failed or the mirror is gone.
+/// also enter. Returns the changed ids, or `None` if the write failed or the mirror is gone.
 async fn apply_guarded(
     state: &Weak<MirrorState>,
     guard: WriteGuard,
     drift: Vec<BaseItemDto>,
-    resume: Vec<BaseItemDto>,
-) -> Option<usize> {
+    resume: ResumeFetch,
+) -> Option<Vec<String>> {
     let s = state.upgrade()?;
     // A hold taken mid-pass must still skip its item (`since_ms` covers only the remaining
     // writer-queue window: a new session's local write stamps updated_at). The set is keyed by item id only,
@@ -598,24 +677,29 @@ async fn apply_guarded(
     // by one pass.
     let mut skip = guard.pending;
     skip.extend(normalized_pending(&s));
-    let changed = s
-        .writer
-        .apply_user_state(drift, resume, guard.since_ms, skip)
-        .await?;
-    let count = changed.len();
-    if count > 0 && any_episode(&s, changed).await {
-        s.request_next_up_refresh();
-    }
-    Some(count)
+    // Only the versioned writes clear by it, so without them an empty list stays free.
+    let complete = !resume.unknown && s.grouped && s.versions.load(Ordering::Acquire);
+    s.writer
+        .apply_user_state(
+            drift,
+            resume.dtos,
+            ListKind::Resume { complete },
+            resume.titles,
+            guard.since_ms,
+            skip,
+        )
+        .await
 }
 
-/// Warm-launch Continue Watching refresh: the same guarded write as the sweep, with no drift.
+/// Refreshes Continue Watching at launch, and after a change to a title with several versions: the
+/// same guarded write as the sweep, with no drift. At launch nothing else sees a watch from
+/// another device since the last one (`delta_sync` filters on metadata save time).
 async fn sync_resume_guarded(state: &Weak<MirrorState>) {
     let Some(guard) = write_guard(state) else {
         return;
     };
     if let Some(resume) = fetch_resume(state).await {
-        apply_guarded(state, guard, Vec::new(), resume.dtos).await;
+        apply_guarded(state, guard, Vec::new(), resume).await;
     }
 }
 
@@ -631,11 +715,12 @@ async fn refresh_user_state(state: &Weak<MirrorState>, reason: UserStateReason) 
     let resume_ok = resume.is_some();
     let resume = resume.unwrap_or(ResumeFetch {
         dtos: Vec::new(),
-        ids: HashSet::new(),
+        titles: HashMap::new(),
+        ids: Vec::new(),
         unknown: true,
     });
     let mut input = UserStateInput {
-        server_resume: resume.ids,
+        server_resume: resume.ids.iter().cloned().collect(),
         pending: guard.pending.clone(),
         resume_unknown: resume.unknown,
         ..Default::default()
@@ -644,9 +729,15 @@ async fn refresh_user_state(state: &Weak<MirrorState>, reason: UserStateReason) 
     let ok = resume_ok && drift.is_some();
     let drift = drift.unwrap_or_default();
 
-    let applied = apply_guarded(state, guard, drift.dtos, resume.dtos).await;
-    let changed = applied.unwrap_or(0);
+    let applied = apply_guarded(state, guard, drift.dtos, resume).await;
     let ok = ok && applied.is_some();
+    let ids = applied.unwrap_or_default();
+    let changed = ids.len();
+    if let Some(s) = state.upgrade() {
+        if any_episode(&s, ids).await {
+            s.request_next_up_refresh();
+        }
+    }
     tracing::info!(
         "perf userState ms={} played={} refetch={} changed={changed} reason={reason:?}",
         started.elapsed().as_millis(),
@@ -718,7 +809,7 @@ pub(crate) async fn initial_sync(state: &Weak<MirrorState>) {
         completion
     });
 
-    with_upgraded!(state, |s| sync_resume(&s).await);
+    sync_resume_guarded(state).await;
 
     with_upgraded!(state, |s| s.request_next_up_refresh());
 
@@ -778,21 +869,6 @@ async fn store_views(state: &MirrorState, items: &[BaseItemDto]) {
         })
         .collect();
     state.writer.replace_views(rows).await;
-}
-
-/// Refreshes `/UserItems/Resume` into the mirror. The only mirror write that can observe a
-/// UserData-only change (a play/stop with no metadata edit) for an item outside this
-/// session: `delta_sync` filters on metadata save time, not `UserData` save time, and the WS
-/// `UserDataChanged` event never echoes back to the originating session either. Called from
-/// `initial_sync`, where the mirror is fresh and there is nothing local to protect; the warm-launch
-/// pass and later passes write through [`apply_guarded`].
-/// Full `item_fields()`, matching every other whole-persisting fetch (a field-less Resume
-/// response used to upsert-blank `Overview`/`SeriesName`/etc.).
-async fn sync_resume(state: &MirrorState) {
-    match state.client.get_resume_items(&item_fields()).await {
-        Ok(result) => state.writer.upsert_items(result.items).await,
-        Err(e) => tracing::error!(error = %e, "failed to fetch resume items"),
-    }
 }
 
 /// Builds a deferred [`IndexGroup`] once (docs/25 §4.8), then emits a `Refresh` so screens
@@ -901,16 +977,19 @@ pub(crate) async fn refresh_next_up(state: &MirrorState) {
     let mut skip = normalized_pending(state);
     match state.client.get_next_up(&item_fields(), &api_options).await {
         Ok(result) => {
-            let ids: Vec<String> = result
-                .items
-                .iter()
-                .filter_map(|i| i.id.map(|u| u.to_string()))
-                .collect();
+            let (titles, ids) = resolve_titles(state, &result.items).await;
             // docs/07 Watch state, Guards: an outcome the server hasn't seen yet stays.
             skip.extend(normalized_pending(state));
             state
                 .writer
-                .apply_user_state(Vec::new(), result.items, since, skip)
+                .apply_user_state(
+                    Vec::new(),
+                    result.items,
+                    ListKind::NextUp,
+                    titles,
+                    since,
+                    skip,
+                )
                 .await;
             // Diffed against the stored list and only broadcast on an actual move (see
             // `WriteCmd::SetNextUpIds`): membership/order can change with no item DTO
@@ -1341,7 +1420,7 @@ pub(crate) async fn apply_server_event(state: &MirrorState, event: ServerEvent) 
                 // Next Up shifts whenever library contents change; cheap to refresh
                 // opportunistically. Wait for the upserts above to commit first.
                 state.writer.barrier().await;
-                state.request_next_up_refresh();
+                state.request_lists_refresh();
             }
         }
         ServerEvent::UserDataChanged { item_userdata } => {
@@ -1693,7 +1772,7 @@ async fn delta_pass(state: &MirrorState) {
         // re-save, nothing a user would see move) must not re-fetch and re-broadcast Next Up
         // for no visible reason. Barrier first so its upsert can't race a still-in-flight page.
         state.writer.barrier().await;
-        state.request_next_up_refresh();
+        state.request_lists_refresh();
     }
 
     if !state.writer.barrier().await {
@@ -2266,6 +2345,7 @@ mod tests {
     use crate::writer::WriterHandle;
     use jellyfin_api::{ClientIdentity, JellyfinClient};
     use serde_json::json;
+    use std::sync::atomic::AtomicBool;
 
     fn identity() -> ClientIdentity {
         ClientIdentity {
@@ -2300,14 +2380,35 @@ mod tests {
             client: JellyfinClient,
             local_pending: crate::LocalPendingProvider,
         ) -> Self {
+            Self::with_server(client, local_pending, false)
+        }
+
+        /// `grouped`: a server that lists a title once however many versions it has.
+        fn with_server(
+            client: JellyfinClient,
+            local_pending: crate::LocalPendingProvider,
+            grouped: bool,
+        ) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("mirror.db");
-            let (conn, _empty) = crate::schema::open_and_prepare(&path).expect("open");
+            let (conn, _empty) = crate::schema::open_and_prepare(&path, grouped).expect("open");
             let (changes_tx, _) = tokio::sync::broadcast::channel(64);
-            let writer = WriterHandle::spawn(conn, changes_tx.clone()).expect("writer thread");
+            let versions = Arc::<AtomicBool>::default();
+            let resume_requested = crate::WakeOnDrop::default();
+            let writer = WriterHandle::spawn(
+                conn,
+                changes_tx.clone(),
+                grouped,
+                versions.clone(),
+                resume_requested.0.clone(),
+            )
+            .expect("writer thread");
             let read_pool = Arc::new(ReadPool::open(&path, 2).expect("read pool"));
-            let state = Arc::new_cyclic(|weak| {
-                MirrorState::new(
+            let state = Arc::new_cyclic(|weak| MirrorState {
+                grouped,
+                versions,
+                resume_requested,
+                ..MirrorState::new(
                     client,
                     writer,
                     read_pool,
@@ -3159,7 +3260,7 @@ mod tests {
         let mirror = TestMirror::new(client);
         tokio::spawn(next_up_refresher(
             Arc::downgrade(&mirror.state),
-            mirror.state.next_up_requested.clone(),
+            mirror.state.next_up_requested.0.clone(),
         ));
         let fetches = || server.request_count("/Shows/NextUp");
         let wait_for = |n: usize| async move {
@@ -4488,7 +4589,7 @@ mod tests {
         }
     }
 
-    /// The warm-launch startup pass must call `sync_resume` itself, not only `initial_sync`,
+    /// The warm-launch startup pass must call `sync_resume_guarded` itself, not only `initial_sync`,
     /// or a UserData-only change is invisible to `delta_sync` on every warm launch.
     #[tokio::test]
     async fn warm_launch_startup_refreshes_resume() {
@@ -4525,7 +4626,7 @@ mod tests {
         }
     }
 
-    /// A failed `sync_resume` fetch (404, unstaged route) must not abort the rest of the
+    /// A failed `sync_resume_guarded` fetch (404, unstaged route) must not abort the rest of the
     /// warm-launch pass; `refresh_next_up`'s item must still land.
     #[tokio::test]
     async fn warm_launch_resume_failure_does_not_abort_the_pass() {
@@ -4540,7 +4641,7 @@ mod tests {
             json!({ "Items": [movie_json(next_up_id, "Next Up Episode")] }),
         );
         // `/UserItems/Resume` is deliberately left unrouted -- the mock
-        // server 404s it, which `sync_resume` must log and swallow.
+        // server 404s it, which `sync_resume_guarded` must log and swallow.
 
         let mirror = TestMirror::new(client);
         let (_bus_tx, bus_rx) = broadcast::channel(16);
@@ -4807,7 +4908,7 @@ mod tests {
             json!({ "Items": [old, movie_json(now_favorite, "New Favorite")] }),
         );
         let mirror = TestMirror::new(client);
-        sync_resume(&mirror.state).await;
+        sync_resume_guarded(&mirror.weak()).await;
         mirror.state.writer.barrier().await;
         let favorites = |state: &MirrorState| -> Vec<String> {
             state
@@ -4877,7 +4978,7 @@ mod tests {
         let mut changes = mirror.state.changes_tx.subscribe();
 
         sync_views(&mirror.state).await;
-        sync_resume(&mirror.state).await;
+        sync_resume_guarded(&mirror.weak()).await;
         refresh_next_up(&mirror.state).await;
         mirror.state.writer.barrier().await;
         assert!(
@@ -4888,7 +4989,7 @@ mod tests {
 
         // Second pass: same routes, same bytes, nothing changed server-side.
         sync_views(&mirror.state).await;
-        sync_resume(&mirror.state).await;
+        sync_resume_guarded(&mirror.weak()).await;
         refresh_next_up(&mirror.state).await;
         mirror.state.writer.barrier().await;
 
@@ -4923,7 +5024,7 @@ mod tests {
 
         let mirror = TestMirror::new(client);
         sync_views(&mirror.state).await;
-        sync_resume(&mirror.state).await;
+        sync_resume_guarded(&mirror.weak()).await;
         refresh_next_up(&mirror.state).await;
         mirror.state.writer.barrier().await;
         // No cursor yet: adopts "now" and returns without an `/Items` call.
@@ -4960,7 +5061,7 @@ mod tests {
     /// A changed `played`/position in an otherwise-identical Resume fixture must still be
     /// reported -- the no-op skip must never mask a genuine watch-state change. The "before"
     /// row is seeded directly through the writer (the mock server only answers one query
-    /// shape per path -- see `mock_server::MockServer::route`), so `sync_resume`'s one real
+    /// shape per path -- see `mock_server::MockServer::route`), so `sync_resume_guarded`'s one real
     /// HTTP fetch is exactly the moved-position response.
     #[tokio::test]
     async fn resume_position_change_still_emits_a_change() {
@@ -4987,7 +5088,9 @@ mod tests {
                 "UserData": { "PlaybackPositionTicks": 5000, "Played": false }
             }] }),
         );
-        sync_resume(&mirror.state).await;
+        // The guarded write skips rows stamped in its own start millisecond.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        sync_resume_guarded(&mirror.weak()).await;
         mirror.state.writer.barrier().await;
 
         match changes.try_recv() {
@@ -5045,7 +5148,7 @@ mod tests {
     }
 
     /// Root cause of a phantom warm-launch "change": a movie the breadth walk already
-    /// flattened onto its view, then re-fetched by `sync_resume` with the server's raw,
+    /// flattened onto its view, then re-fetched by `sync_resume_guarded` with the server's raw,
     /// un-flattened folder `ParentId` (same fixture shape as
     /// `writer::tests::resume_refresh_does_not_evict_a_movie_from_its_library_grid`), must not
     /// be reported as changed: the stored DTO blob has to resolve the same authoritative-parent
@@ -5088,7 +5191,7 @@ mod tests {
                 "Id": movie_id, "Name": "A Movie", "Type": "Movie", "ParentId": folder_id
             }] }),
         );
-        sync_resume(&mirror.state).await;
+        sync_resume_guarded(&mirror.weak()).await;
         mirror.state.writer.barrier().await;
 
         assert!(
@@ -5173,7 +5276,7 @@ mod tests {
     async fn next_up_was_requested(state: &MirrorState) -> bool {
         tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            state.next_up_requested.notified(),
+            state.next_up_requested.0.notified(),
         )
         .await
         .is_ok()
@@ -5515,7 +5618,9 @@ mod tests {
             &[],
             json!({ "Items": [{ "Id": movie_id, "Name": "A Movie", "Type": "Movie", "ParentId": folder_id }] }),
         );
-        sync_resume(&mirror.state).await;
+        // The guarded write skips rows stamped in its own start millisecond.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        sync_resume_guarded(&mirror.weak()).await;
         mirror.state.writer.barrier().await;
 
         let conn = mirror.state.read_pool.acquire();
@@ -6737,7 +6842,7 @@ mod tests {
             mirror
                 .state
                 .writer
-                .apply_local_user_data(MOVIE.into(), position, played)
+                .apply_local_user_data(MOVIE.into(), position, played, None)
                 .await;
             mirror.state.writer.barrier().await;
             // Rows are only rewritten when strictly older than the run's `since`.
@@ -6766,7 +6871,7 @@ mod tests {
         mirror
             .state
             .writer
-            .apply_local_user_data(MOVIE.into(), 0, Some(true))
+            .apply_local_user_data(MOVIE.into(), 0, Some(true), None)
             .await;
         seed(&mirror, vec![unwatched]).await;
         assert_eq!(row(&mirror, MOVIE).await, (true, 0, false));
@@ -7073,7 +7178,7 @@ mod tests {
         mirror
             .state
             .writer
-            .apply_local_user_data(MOVIE.to_string(), 0, Some(true))
+            .apply_local_user_data(MOVIE.to_string(), 0, Some(true), None)
             .await;
         server.route(
             "/Shows/NextUp",
@@ -7157,7 +7262,7 @@ mod tests {
             match source {
                 "local" => {
                     writer
-                        .apply_local_user_data(MOVIE.to_string(), 0, Some(false))
+                        .apply_local_user_data(MOVIE.to_string(), 0, Some(false), None)
                         .await
                 }
                 "push" => {
@@ -7173,6 +7278,785 @@ mod tests {
             let stored = crate::query::item(&mirror.state.read_pool.acquire(), MOVIE);
             let data = stored.and_then(|dto| dto.user_data).expect("user data");
             assert_eq!(data.last_played_date, None, "{source}, the whole item");
+        }
+    }
+
+    /// docs/07 Several versions: one title, its versions, and the lists that name any of them.
+    mod several_versions {
+        use super::*;
+        use std::time::Duration;
+
+        /// The title's own id, dashed as the mirror keeps it, and two other versions of it.
+        const TITLE: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+        const OTHER: &str = "bbbbbbbb-0000-0000-0000-000000000002";
+        const THIRD: &str = "cccccccc-0000-0000-0000-000000000003";
+        const SINGLE: &str = "dddddddd-0000-0000-0000-000000000004";
+        const TITLE_LENGTH: i64 = 36_000_000_000;
+        const OTHER_LENGTH: i64 = 42_000_000_000;
+        const SPOT: i64 = 6_000_000_000;
+        const TITLE_SPOT: i64 = 3_000_000_000;
+
+        fn plain(id: &str) -> String {
+            crate::version_id(id)
+        }
+
+        /// `id` as a list or page names it: `count` versions, in progress at `spot`.
+        fn named(id: &str, count: Option<i32>, spot: i64) -> serde_json::Value {
+            let length = if id == TITLE {
+                TITLE_LENGTH
+            } else {
+                OTHER_LENGTH
+            };
+            json!({ "Id": plain(id), "Name": "Synthetic", "Type": "Episode",
+                    "RunTimeTicks": length, "MediaSourceCount": count,
+                    "UserData": { "Played": false, "PlaybackPositionTicks": spot } })
+        }
+
+        fn list(items: &[serde_json::Value]) -> serde_json::Value {
+            json!({ "Items": items, "TotalRecordCount": items.len() })
+        }
+
+        async fn grouped() -> (MockServer, TestMirror) {
+            on_server(true).await
+        }
+
+        async fn on_server(grouped: bool) -> (MockServer, TestMirror) {
+            let server = MockServer::start().await;
+            let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+            let mirror = TestMirror::with_server(client, crate::no_pending(), grouped);
+            (server, mirror)
+        }
+
+        /// The two answers that place a version: its sources, then the title they belong to.
+        fn route_lookup(server: &MockServer, id: &str) {
+            let source = |id: &str| json!({ "Id": plain(id), "Name": format!("Cut {}", &id[..1]) });
+            server.route(
+                &format!("/Items/{id}"),
+                &[],
+                json!({ "Id": id, "MediaSources": [source(OTHER), source(TITLE), source(THIRD)] }),
+            );
+            server.reroute("/Items", list(&[named(TITLE, Some(3), TITLE_SPOT)]));
+        }
+
+        fn run_loops(mirror: &TestMirror) {
+            let state = &mirror.state;
+            tokio::spawn(resume_refresher(
+                mirror.weak(),
+                state.resume_requested.0.clone(),
+            ));
+            tokio::spawn(next_up_refresher(
+                mirror.weak(),
+                state.next_up_requested.0.clone(),
+            ));
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct Row {
+            count: Option<i64>,
+            /// The active version and its length.
+            active: Option<(String, i64)>,
+            spot: i64,
+        }
+
+        fn at(count: i64, active: Option<(&str, i64)>, spot: i64) -> Row {
+            Row {
+                count: Some(count),
+                active: active.map(|(id, length)| (plain(id), length)),
+                spot,
+            }
+        }
+
+        async fn title(mirror: &TestMirror) -> Option<Row> {
+            use rusqlite::OptionalExtension;
+            mirror.state.writer.barrier().await;
+            let conn = mirror.state.read_pool.acquire();
+            conn.query_row(
+                "SELECT version_count, active_version_id, runtime_ticks, \
+                 playback_position_ticks FROM items WHERE id = ?1",
+                [TITLE],
+                |r| {
+                    let (active, length): (Option<String>, i64) = (r.get(1)?, r.get(2)?);
+                    if active.is_none() {
+                        assert_eq!(length, TITLE_LENGTH, "the title's own length is back");
+                    }
+                    Ok(Row {
+                        count: r.get(0)?,
+                        active: active.map(|id| (id, length)),
+                        spot: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .expect("row")
+        }
+
+        async fn ids(mirror: &TestMirror) -> Vec<String> {
+            mirror.state.writer.barrier().await;
+            let conn = mirror.state.read_pool.acquire();
+            let mut stmt = conn
+                .prepare("SELECT id FROM items ORDER BY id")
+                .expect("ids");
+            let rows = stmt.query_map([], |r| r.get(0)).expect("ids");
+            rows.collect::<rusqlite::Result<_>>().expect("ids")
+        }
+
+        async fn next_up_ids(mirror: &TestMirror) -> Vec<String> {
+            let stored = mirror.meta("next_up_ids").await.unwrap_or("[]".into());
+            serde_json::from_str(&stored).expect("ids")
+        }
+
+        /// Waits for the title to read `wanted`, and answers what it reads in the end.
+        async fn settled(mirror: &TestMirror, wanted: Row) -> bool {
+            for _ in 0..200 {
+                if title(mirror).await.as_ref() == Some(&wanted) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(title(mirror).await, Some(wanted));
+            false
+        }
+
+        async fn resume(server: &MockServer, mirror: &TestMirror, items: &[serde_json::Value]) {
+            server.reroute("/UserItems/Resume", list(items));
+            sync_resume_guarded(&mirror.weak()).await;
+        }
+
+        async fn next_up(server: &MockServer, mirror: &TestMirror, items: &[serde_json::Value]) {
+            server.reroute("/Shows/NextUp", list(items));
+            refresh_next_up(&mirror.state).await;
+        }
+
+        async fn event(mirror: &TestMirror, updates: &[(&str, serde_json::Value)]) {
+            let item_userdata = updates
+                .iter()
+                .map(|(id, data)| {
+                    let data = serde_json::from_value(data.clone()).expect("user data");
+                    (id.to_string(), data)
+                })
+                .collect();
+            apply_server_event(
+                &mirror.state,
+                ServerEvent::UserDataChanged { item_userdata },
+            )
+            .await;
+            mirror.state.writer.barrier().await;
+        }
+
+        /// The title in the mirror with every version known, at `SPOT` of `OTHER`.
+        async fn watching_other() -> (MockServer, TestMirror) {
+            let (server, mirror) = grouped().await;
+            route_lookup(&server, OTHER);
+            seed(&mirror, vec![named(TITLE, Some(3), TITLE_SPOT)]).await;
+            resume(&server, &mirror, &[named(OTHER, Some(3), SPOT)]).await;
+            for _ in 0..200 {
+                if server.request_count("/Items?") > 0 && known(&mirror).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            sync_resume_guarded(&mirror.weak()).await;
+            let wanted = at(3, Some((OTHER, OTHER_LENGTH)), SPOT);
+            assert_eq!(title(&mirror).await, Some(wanted));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            (server, mirror)
+        }
+
+        async fn known(mirror: &TestMirror) -> bool {
+            mirror.state.writer.barrier().await;
+            let conn = mirror.state.read_pool.acquire();
+            conn.query_row("SELECT COUNT(*) FROM versions", [], |r| r.get::<_, i64>(0))
+                .expect("count")
+                > 0
+        }
+
+        #[tokio::test]
+        async fn a_version_no_page_named_lands_on_its_title_in_either_order() {
+            for breadth_first in [true, false] {
+                let (server, mirror) = grouped().await;
+                route_lookup(&server, OTHER);
+                run_loops(&mirror);
+                let page = vec![named(TITLE, Some(3), TITLE_SPOT)];
+                if breadth_first {
+                    seed(&mirror, page.clone()).await;
+                }
+                let watching = [named(OTHER, Some(3), SPOT), named(SINGLE, None, TITLE_SPOT)];
+                resume(&server, &mirror, &watching).await;
+                assert!(ids(&mirror).await.contains(&SINGLE.to_string()));
+                if !breadth_first {
+                    seed(&mirror, page).await;
+                }
+                settled(&mirror, at(3, Some((OTHER, OTHER_LENGTH)), SPOT)).await;
+                assert_eq!(ids(&mirror).await, [TITLE, SINGLE], "one row per title");
+            }
+        }
+
+        /// A page that lands while the list is fetched writes no spot and shields none.
+        #[tokio::test]
+        async fn a_page_landing_during_a_resume_pass_does_not_shield_its_spot() {
+            let (server, mirror) = watching_other().await;
+            let guard = write_guard(&mirror.weak()).expect("guard");
+            server.reroute(
+                "/UserItems/Resume",
+                list(&[named(OTHER, Some(3), 2 * SPOT)]),
+            );
+            let fetched = fetch_resume(&mirror.weak()).await.expect("resume");
+            let mut page = named(TITLE, Some(3), TITLE_SPOT + 1);
+            page["Overview"] = "Rewritten".into();
+            seed(&mirror, vec![page]).await;
+            apply_guarded(&mirror.weak(), guard, Vec::new(), fetched).await;
+            let wanted = at(3, Some((OTHER, OTHER_LENGTH)), 2 * SPOT);
+            assert_eq!(title(&mirror).await, Some(wanted));
+        }
+
+        #[tokio::test]
+        async fn resume_naming_the_title_itself_makes_its_own_version_active() {
+            let (server, mirror) = watching_other().await;
+            resume(&server, &mirror, &[named(TITLE, Some(3), 2 * SPOT)]).await;
+            let wanted = at(3, Some((TITLE, TITLE_LENGTH)), 2 * SPOT);
+            assert_eq!(title(&mirror).await, Some(wanted));
+        }
+
+        /// Next Up picks a version only for a title with no spot, and stores title ids only.
+        #[tokio::test]
+        async fn resume_wins_over_next_up_in_both_orders() {
+            for next_up_first in [true, false] {
+                let (server, mirror) = grouped().await;
+                route_lookup(&server, OTHER);
+                route_lookup(&server, THIRD);
+                run_loops(&mirror);
+                let picked = [named(THIRD, Some(3), 0), named(SINGLE, None, 0)];
+                let watching = [named(OTHER, Some(3), SPOT)];
+                if next_up_first {
+                    next_up(&server, &mirror, &picked).await;
+                    let known = next_up_ids(&mirror).await;
+                    assert!(!known.contains(&THIRD.to_string()), "{known:?}");
+                    server.reroute("/UserItems/Resume", list(&watching));
+                    settled(&mirror, at(3, Some((OTHER, OTHER_LENGTH)), SPOT)).await;
+                } else {
+                    resume(&server, &mirror, &watching).await;
+                    server.reroute("/Shows/NextUp", list(&picked));
+                    settled(&mirror, at(3, Some((OTHER, OTHER_LENGTH)), SPOT)).await;
+                }
+                next_up(&server, &mirror, &picked).await;
+                let wanted = at(3, Some((OTHER, OTHER_LENGTH)), SPOT);
+                assert_eq!(title(&mirror).await, Some(wanted));
+                assert_eq!(next_up_ids(&mirror).await, [TITLE, SINGLE]);
+                assert_eq!(ids(&mirror).await, [TITLE, SINGLE]);
+            }
+        }
+
+        /// A pick from Next Up leaves the guard alone, so a pass that started before it still lands.
+        #[tokio::test]
+        async fn next_up_picks_the_version_of_a_title_with_no_spot() {
+            let (server, mirror) = watching_other().await;
+            resume(&server, &mirror, &[]).await;
+            assert_eq!(title(&mirror).await, Some(at(3, None, 0)));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let guard = write_guard(&mirror.weak()).expect("guard");
+            next_up(&server, &mirror, &[named(THIRD, Some(3), 0)]).await;
+            let picked = at(3, Some((THIRD, OTHER_LENGTH)), 0);
+            assert_eq!(title(&mirror).await, Some(picked));
+            server.reroute("/UserItems/Resume", list(&[named(OTHER, Some(3), SPOT)]));
+            let fetched = fetch_resume(&mirror.weak()).await.expect("resume");
+            apply_guarded(&mirror.weak(), guard, Vec::new(), fetched).await;
+            let wanted = at(3, Some((OTHER, OTHER_LENGTH)), SPOT);
+            assert_eq!(title(&mirror).await, Some(wanted));
+        }
+
+        #[tokio::test]
+        async fn a_failed_lookup_keeps_the_known_titles_and_is_not_repeated() {
+            let (server, mirror) = grouped().await;
+            run_loops(&mirror);
+            let watching = [named(OTHER, Some(3), SPOT), named(SINGLE, None, TITLE_SPOT)];
+            resume(&server, &mirror, &watching).await;
+            tokio::time::sleep(2 * NEXT_UP_COOLDOWN).await;
+            assert_eq!(ids(&mirror).await, [SINGLE]);
+            let asked = server.request_count(&format!("/Items/{OTHER}"));
+            assert!((1..=2).contains(&asked), "asked {asked} times");
+        }
+
+        /// A list with an unplaced version proves nothing about the titles it leaves out.
+        #[tokio::test]
+        async fn only_a_complete_resume_list_clears_a_spot() {
+            let (server, mirror) = watching_other().await;
+            let stranger = "eeeeeeee-0000-0000-0000-000000000005";
+            resume(&server, &mirror, &[named(stranger, Some(2), SPOT)]).await;
+            let kept = at(3, Some((OTHER, OTHER_LENGTH)), SPOT);
+            assert_eq!(title(&mirror).await, Some(kept));
+            resume(&server, &mirror, &[]).await;
+            assert_eq!(title(&mirror).await, Some(at(3, None, 0)));
+        }
+
+        /// The event carries the title's own spot whichever version was watched.
+        #[tokio::test]
+        async fn an_event_never_moves_a_spot_and_a_played_flip_clears_it() {
+            let own = json!({ "Played": false, "PlaybackPositionTicks": TITLE_SPOT });
+            for named_by in [vec![TITLE], vec![OTHER], vec![TITLE, OTHER]] {
+                for event_first in [true, false] {
+                    let (server, mirror) = watching_other().await;
+                    let updates: Vec<_> = named_by.iter().map(|id| (*id, own.clone())).collect();
+                    if event_first {
+                        event(&mirror, &updates).await;
+                        let kept = at(3, Some((OTHER, OTHER_LENGTH)), SPOT);
+                        assert_eq!(title(&mirror).await, Some(kept));
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    resume(&server, &mirror, &[named(OTHER, Some(3), 2 * SPOT)]).await;
+                    if !event_first {
+                        event(&mirror, &updates).await;
+                    }
+                    let wanted = at(3, Some((OTHER, OTHER_LENGTH)), 2 * SPOT);
+                    assert_eq!(title(&mirror).await, Some(wanted));
+                }
+            }
+            let (_server, mirror) = watching_other().await;
+            let finished = json!({ "Played": true, "PlaybackPositionTicks": 0 });
+            event(&mirror, &[(TITLE, finished)]).await;
+            assert_eq!(title(&mirror).await, Some(at(3, None, 0)));
+        }
+
+        /// The event stamps the title itself, so the pass it wakes must start after that stamp.
+        #[tokio::test]
+        async fn a_lone_event_brings_the_new_spot_in() {
+            for played in [false, true] {
+                let (server, mirror) = watching_other().await;
+                let before = json!({ "Played": played, "PlaybackPositionTicks": 0 });
+                event(&mirror, &[(TITLE, before)]).await;
+                resume(&server, &mirror, &[]).await;
+                run_loops(&mirror);
+                tokio::time::sleep(2 * NEXT_UP_COOLDOWN).await;
+                server.reroute(
+                    "/UserItems/Resume",
+                    list(&[named(OTHER, Some(3), 2 * SPOT)]),
+                );
+                let own = json!({ "Played": false, "PlaybackPositionTicks": TITLE_SPOT });
+                event(&mirror, &[(TITLE, own)]).await;
+                settled(&mirror, at(3, Some((OTHER, OTHER_LENGTH)), 2 * SPOT)).await;
+            }
+        }
+
+        /// The date orders Continue Watching, so it belongs to the spot's version, not the title's.
+        #[tokio::test]
+        async fn a_page_keeps_the_date_of_the_spot() {
+            let (server, mirror) = watching_other().await;
+            let dated = |id: &str, spot: i64, date: &str| {
+                let mut item = named(id, Some(3), spot);
+                item["UserData"]["LastPlayedDate"] = date.into();
+                item
+            };
+            let watched = dated(OTHER, SPOT, "2026-05-02T00:00:00Z");
+            resume(&server, &mirror, &[watched]).await;
+            let page = dated(TITLE, TITLE_SPOT, "2026-01-01T00:00:00Z");
+            seed(&mirror, vec![page]).await;
+            mirror.state.writer.barrier().await;
+            let conn = mirror.state.read_pool.acquire();
+            let sql = "SELECT last_played_date FROM items WHERE id = ?1";
+            let date: String = conn.query_row(sql, [TITLE], |r| r.get(0)).expect("date");
+            assert!(date.starts_with("2026-05-02"), "{date}");
+        }
+
+        #[tokio::test]
+        async fn a_count_change_moves_the_spot_with_its_owner() {
+            for (spot, active) in [(0, None), (SPOT, Some((TITLE, TITLE_LENGTH)))] {
+                let (_server, mirror) = grouped().await;
+                seed(&mirror, vec![named(TITLE, Some(1), spot)]).await;
+                seed(&mirror, vec![named(TITLE, Some(2), spot)]).await;
+                assert_eq!(title(&mirror).await, Some(at(2, active, spot)));
+                seed(&mirror, vec![named(TITLE, Some(3), spot)]).await;
+                assert_eq!(title(&mirror).await, Some(at(3, active, spot)));
+                seed(&mirror, vec![named(TITLE, Some(1), TITLE_SPOT)]).await;
+                let single = Row {
+                    count: None,
+                    active: None,
+                    spot: TITLE_SPOT,
+                };
+                assert_eq!(title(&mirror).await, Some(single));
+            }
+        }
+
+        /// The first title with several versions takes the versioned writes at once, wherever it
+        /// turns up, and asks for one Continue Watching pass.
+        #[tokio::test]
+        async fn the_first_such_title_turns_the_versioned_writes_on() {
+            for way_in in ["resume", "next up", "page"] {
+                let (server, mirror) = grouped().await;
+                assert!(!mirror.state.versions.load(Ordering::Acquire));
+                let own = named(TITLE, Some(3), TITLE_SPOT);
+                match way_in {
+                    "resume" => resume(&server, &mirror, &[own]).await,
+                    "next up" => next_up(&server, &mirror, &[own]).await,
+                    _ => {
+                        let page = vec![named(SINGLE, None, TITLE_SPOT), own];
+                        seed(&mirror, page).await;
+                        assert_eq!(title(&mirror).await, Some(at(3, None, 0)));
+                        assert_eq!(row(&mirror, SINGLE).await, (false, TITLE_SPOT, false));
+                    }
+                }
+                assert!(!ids(&mirror).await.contains(&OTHER.to_string()));
+                assert_eq!(mirror.meta("versions").await.as_deref(), Some("1"));
+                assert!(mirror.state.versions.load(Ordering::Acquire), "{way_in}");
+                let asked = mirror.state.resume_requested.0.notified();
+                let asked = tokio::time::timeout(Duration::from_millis(50), asked).await;
+                assert!(asked.is_ok(), "{way_in}");
+            }
+        }
+
+        /// A server that lists every version on its own keeps 0.1.33's rows.
+        #[tokio::test]
+        async fn an_ungrouped_server_only_remembers_that_versions_exist() {
+            let (server, mirror) = on_server(false).await;
+            let both = [
+                named(TITLE, Some(2), TITLE_SPOT),
+                named(OTHER, Some(2), SPOT),
+            ];
+            resume(&server, &mirror, &both).await;
+            next_up(&server, &mirror, &both).await;
+            let single = Row {
+                count: None,
+                active: None,
+                spot: TITLE_SPOT,
+            };
+            assert_eq!(title(&mirror).await, Some(single));
+            assert_eq!(ids(&mirror).await, [TITLE, OTHER]);
+            assert_eq!(next_up_ids(&mirror).await, [TITLE, OTHER]);
+            assert_eq!(row(&mirror, OTHER).await, (false, SPOT, false));
+            assert!(mirror.state.versions.load(Ordering::Acquire));
+            assert_eq!(server.request_count("/Items"), 0, "nothing is looked up");
+        }
+
+        /// docs/18 §2.1: neither an event nor a lookup asks the server while a video plays.
+        #[tokio::test]
+        async fn nothing_is_asked_while_a_video_plays() {
+            let (server, mirror) = watching_other().await;
+            run_loops(&mirror);
+            mirror.state.playback_active.store(true, Ordering::Release);
+            let resumes = server.request_count("/UserItems/Resume");
+            let own = json!({ "Played": false, "PlaybackPositionTicks": TITLE_SPOT });
+            event(&mirror, &[(TITLE, own)]).await;
+            let stranger = "eeeeeeee-0000-0000-0000-000000000005";
+            next_up(&server, &mirror, &[named(stranger, Some(2), 0)]).await;
+            tokio::time::sleep(NEXT_UP_COOLDOWN + Duration::from_millis(400)).await;
+            let lookups = || server.request_count(&format!("/Items/{stranger}"));
+            assert_eq!(server.request_count("/UserItems/Resume"), resumes);
+            assert_eq!(lookups(), 0);
+            mirror.state.playback_active.store(false, Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(server.request_count("/UserItems/Resume"), resumes + 1);
+            assert!(lookups() >= 1);
+        }
+
+        /// A start reads the active version in the form a source id has, with that version's length.
+        #[tokio::test]
+        async fn a_start_reads_the_active_version_and_its_length() {
+            let (_server, mirror) = watching_other().await;
+            seed(&mirror, vec![named(SINGLE, Some(1), 0)]).await;
+            let conn = mirror.state.read_pool.acquire();
+            let item = crate::query::play_item(&conn, TITLE).expect("title");
+            assert_eq!(item.active_version_id, Some(plain(OTHER)));
+            assert_eq!(item.dto.run_time_ticks, Some(OTHER_LENGTH));
+            let whole = crate::query::item(&conn, TITLE).expect("title");
+            assert_eq!(whole.run_time_ticks, Some(OTHER_LENGTH));
+            let batch = crate::query::items(&conn, &[TITLE.into(), SINGLE.into()]);
+            assert_eq!(batch[TITLE].run_time_ticks, Some(OTHER_LENGTH));
+            assert_eq!(batch[SINGLE].run_time_ticks, Some(OTHER_LENGTH), "its own");
+        }
+
+        /// A card names the version count and the active version; with one version, neither.
+        #[tokio::test]
+        async fn a_card_names_the_count_and_the_active_version() {
+            let (_server, mirror) = watching_other().await;
+            seed(
+                &mirror,
+                vec![named(SINGLE, Some(1), 0), named(THIRD, Some(2), 0)],
+            )
+            .await;
+            let conn = mirror.state.read_pool.acquire();
+            let label = |id: &str| {
+                let card = crate::query::card_by_id(&conn, id).expect("card");
+                (card.version_count, card.version_name)
+            };
+            assert_eq!(label(TITLE), (Some(3), Some("Cut b".to_string())));
+            assert_eq!(label(SINGLE), (None, None));
+            assert_eq!(label(THIRD), (Some(2), None), "none active");
+        }
+
+        fn cut(id: &str, name: &str, length: i64) -> jellyfin_core::PlayedVersion {
+            jellyfin_core::PlayedVersion {
+                id: plain(id),
+                name: name.into(),
+                runtime_ticks: Some(length),
+            }
+        }
+
+        /// What this device reports for the title while it plays `version`.
+        async fn watch(
+            mirror: &TestMirror,
+            position: i64,
+            played: Option<bool>,
+            version: Option<jellyfin_core::PlayedVersion>,
+        ) -> Option<Row> {
+            let writer = &mirror.state.writer;
+            let title_id = TITLE.to_string();
+            writer
+                .apply_local_user_data(title_id, position, played, version)
+                .await;
+            title(mirror).await
+        }
+
+        /// A stop or checkpoint gives the spot to the version that played, and Resume has the last
+        /// word on a stop too short for the server to keep.
+        #[tokio::test]
+        async fn a_watched_version_takes_the_spot() {
+            const FOURTH: &str = "aaaaaaaa-0000-0000-0000-000000000009";
+            const LENGTH: i64 = 48_000_000_000;
+            let kept = at(3, Some((OTHER, OTHER_LENGTH)), SPOT);
+            for (stop, server_keeps) in [(0, false), (50_000_000, false), (600_000_000, true)] {
+                let (server, mirror) = watching_other().await;
+                let version = Some(cut(FOURTH, "Fourth", LENGTH));
+                let row = watch(&mirror, stop, None, version).await;
+                let wanted = || at(3, Some((FOURTH, LENGTH)), stop);
+                assert_eq!(row, Some(wanted()));
+                let (of, name): (String, String) = {
+                    let conn = mirror.state.read_pool.acquire();
+                    let sql = "SELECT title_id, name FROM versions WHERE version_id = ?1";
+                    conn.query_row(sql, [plain(FOURTH)], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .expect("the version is known at once")
+                };
+                assert_eq!((of.as_str(), name.as_str()), (TITLE, "Fourth"));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let mut listed = match server_keeps {
+                    true => named(FOURTH, Some(3), stop),
+                    false => named(OTHER, Some(3), SPOT),
+                };
+                if server_keeps {
+                    listed["RunTimeTicks"] = LENGTH.into();
+                }
+                resume(&server, &mirror, &[listed]).await;
+                let after = if server_keeps { &wanted() } else { &kept };
+                assert_eq!(title(&mirror).await.as_ref(), Some(after), "{stop}");
+            }
+        }
+
+        /// Continue Watching and the card (Detail's too): the title's spot and length, if listed.
+        async fn on_home(mirror: &TestMirror) -> Option<(i64, Option<i64>)> {
+            mirror.state.writer.barrier().await;
+            let conn = mirror.state.read_pool.acquire();
+            let shown = |card: crate::CardRow| (card.position_ticks, card.runtime_ticks);
+            let listed = crate::query::resume(&conn, 9).into_iter();
+            let listed = listed.filter(|card| card.id == TITLE).map(shown).next();
+            let card = shown(crate::query::card_by_id(&conn, TITLE).expect("card"));
+            assert_eq!(listed, (card.0 > 0).then_some(card));
+            listed
+        }
+
+        /// Progress is judged and shown by the length of the version being watched, whatever a page
+        /// or an event says about the title.
+        #[tokio::test]
+        async fn a_longer_cut_stays_and_a_shorter_one_leaves_at_its_own_end() {
+            let late = TITLE_LENGTH - 1;
+            for by_server in [true, false] {
+                let (server, mirror) = watching_other().await;
+                let longer = Some(cut(OTHER, "Longer", OTHER_LENGTH));
+                if by_server {
+                    resume(&server, &mirror, &[named(OTHER, Some(3), late)]).await;
+                } else {
+                    watch(&mirror, late, None, longer).await;
+                }
+                let wanted = Some((late, Some(OTHER_LENGTH)));
+                assert_eq!(on_home(&mirror).await, wanted, "{by_server}");
+
+                let mut page = named(TITLE, Some(3), TITLE_SPOT);
+                page["Overview"] = "Rewritten".into();
+                seed(&mirror, vec![page]).await;
+                let own = json!({ "Played": false, "PlaybackPositionTicks": TITLE_SPOT });
+                event(&mirror, &[(TITLE, own)]).await;
+                assert_eq!(on_home(&mirror).await, wanted, "after a page and an event");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+
+                let mut shorter = named(THIRD, Some(3), TITLE_LENGTH / 2 - 1);
+                shorter["RunTimeTicks"] = (TITLE_LENGTH / 2).into();
+                resume(&server, &mirror, &[shorter]).await;
+                let shorter = at(3, Some((THIRD, TITLE_LENGTH / 2)), TITLE_LENGTH / 2 - 1);
+                assert_eq!(title(&mirror).await, Some(shorter));
+                assert_eq!(on_home(&mirror).await, None, "a shorter cut is at its end");
+            }
+        }
+
+        /// A version moved to another title takes its spot along, whichever title's page lands first.
+        #[tokio::test]
+        async fn a_moved_version_takes_its_spot_to_its_new_title() {
+            const NEW_HOME: &str = "eeeeeeee-0000-0000-0000-000000000005";
+            for old_first in [true, false] {
+                for (spot, pass_between) in [(SPOT, false), (SPOT, true), (0, false), (0, true)] {
+                    let (server, mirror) = watching_other().await;
+                    if spot == 0 {
+                        resume(&server, &mirror, &[]).await;
+                        next_up(&server, &mirror, &[named(OTHER, Some(3), 0)]).await;
+                    }
+                    let moved = [named(OTHER, Some(2), SPOT)];
+                    server.reroute("/UserItems/Resume", list(&moved));
+                    server.reroute("/Shows/NextUp", list(&[]));
+                    let home = named(NEW_HOME, Some(2), 0);
+                    let mut pages = [vec![named(TITLE, Some(2), 0)], vec![home.clone()]];
+                    if !old_first {
+                        pages.reverse();
+                    }
+                    let source = |id: &str| json!({ "Id": plain(id), "Name": "Cut" });
+                    let sources = [source(NEW_HOME), source(OTHER)];
+                    server.reroute(
+                        &format!("/Items/{OTHER}"),
+                        json!({ "Id": OTHER, "MediaSources": sources }),
+                    );
+                    server.reroute("/Items", list(&[home]));
+                    let [first, last] = pages;
+                    seed(&mirror, first).await;
+                    if pass_between {
+                        sync_resume_guarded(&mirror.weak()).await;
+                        mirror.state.writer.barrier().await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    seed(&mirror, last).await;
+
+                    // The wake kept from the first such title, which no loop has taken yet.
+                    let stored = mirror.state.resume_requested.0.notified();
+                    let _ = tokio::time::timeout(Duration::from_millis(50), stored).await;
+                    run_loops(&mirror);
+                    let (added, removed) = (vec![], vec![]);
+                    let updated = vec![NEW_HOME.to_string()];
+                    let change = ServerEvent::LibraryChanged {
+                        added,
+                        updated,
+                        removed,
+                    };
+                    apply_server_event(&mirror.state, change).await;
+                    settled(&mirror, at(2, None, 0)).await;
+                    for _ in 0..200 {
+                        if row(&mirror, NEW_HOME).await.1 == SPOT {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    let state = (false, SPOT, false);
+                    assert_eq!(row(&mirror, NEW_HOME).await, state, "{old_first} {spot}");
+                    assert_eq!(title(&mirror).await, Some(at(2, None, 0)));
+                }
+            }
+        }
+
+        /// A longer or shorter main file counts at once, also while its own version is active.
+        #[tokio::test]
+        async fn a_replaced_main_file_brings_its_length() {
+            const NEW_LENGTH: i64 = TITLE_LENGTH / 2;
+            let (server, mirror) = watching_other().await;
+            resume(&server, &mirror, &[named(TITLE, Some(3), SPOT)]).await;
+            let mut page = named(TITLE, Some(3), TITLE_SPOT);
+            page["RunTimeTicks"] = NEW_LENGTH.into();
+            seed(&mirror, vec![page]).await;
+            let wanted = at(3, Some((TITLE, NEW_LENGTH)), SPOT);
+            assert_eq!(title(&mirror).await, Some(wanted));
+        }
+
+        /// The version that played says when the watch ends, not the title's own length.
+        #[tokio::test]
+        async fn a_finish_is_judged_by_the_length_of_the_version_that_played() {
+            const SHORT: i64 = TITLE_LENGTH / 2;
+            let (_server, mirror) = watching_other().await;
+            let longer = || Some(cut(OTHER, "Longer", OTHER_LENGTH));
+            let past_title = TITLE_LENGTH - 1;
+            let row = watch(&mirror, past_title, None, longer()).await;
+            let wanted = at(3, Some((OTHER, OTHER_LENGTH)), past_title);
+            assert_eq!(row, Some(wanted), "a longer cut goes on");
+            let done = || Some(at(3, None, 0));
+            let row = watch(&mirror, OTHER_LENGTH - 1, None, longer()).await;
+            assert_eq!(row, done(), "and ends at its own end");
+
+            let shorter = Some(cut(THIRD, "Shorter", SHORT));
+            let row = watch(&mirror, SHORT - 1, None, shorter).await;
+            assert_eq!(row, done(), "a shorter cut ends halfway through the title");
+        }
+
+        #[tokio::test]
+        async fn an_own_mark_forgets_the_version() {
+            for played in [true, false] {
+                let (_server, mirror) = watching_other().await;
+                let row = watch(&mirror, 0, Some(played), None).await;
+                assert_eq!(row, Some(at(3, None, 0)), "{played}");
+            }
+        }
+
+        /// A server that lists every version on its own stores none, but still ends by the length.
+        #[tokio::test]
+        async fn an_ungrouped_server_stores_no_watched_version() {
+            let (_server, mirror) = on_server(false).await;
+            seed(&mirror, vec![named(TITLE, Some(2), 0)]).await;
+            let longer = Some(cut(TITLE, "Longer", OTHER_LENGTH));
+            let row = watch(&mirror, TITLE_LENGTH - 1, None, longer).await;
+            let single = Row {
+                count: None,
+                active: None,
+                spot: TITLE_LENGTH - 1,
+            };
+            assert_eq!(row, Some(single));
+            assert!(!known(&mirror).await);
+        }
+
+        /// A version's own id finds its title, once a title with several versions was seen.
+        #[tokio::test]
+        async fn a_versions_own_id_finds_its_title() {
+            let (_server, mirror) = watching_other().await;
+            let title_id = uuid::Uuid::parse_str(TITLE).ok();
+            let ids = [OTHER.to_string(), SINGLE.to_string()];
+            let mirror = crate::Mirror {
+                inner: mirror.state.clone(),
+            };
+            let card = mirror.card_by_id(OTHER).expect("card");
+            assert_eq!(card.id, TITLE);
+            assert_eq!(mirror.item(OTHER).expect("detail").id, title_id);
+            let item = mirror.play_item(OTHER).expect("item");
+            assert_eq!(item.dto.id, title_id);
+            assert_eq!(item.active_version_id, Some(plain(OTHER)));
+            let items = mirror.items(&ids);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[OTHER].id, title_id);
+
+            mirror.inner.versions.store(false, Ordering::Release);
+            assert!(mirror.card_by_id(OTHER).is_none());
+            assert!(mirror.item(OTHER).is_none());
+            assert!(mirror.play_item(OTHER).is_none());
+            assert!(mirror.items(&ids).is_empty());
+        }
+
+        /// Without such a title an empty Continue Watching costs no write: the pass ends while the
+        /// writer is still busy.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_empty_list_writes_nothing_in_a_one_version_library() {
+            let (server, mirror) = grouped().await;
+            seed(&mirror, vec![named(SINGLE, None, TITLE_SPOT)]).await;
+            mirror.state.writer.barrier().await;
+            server.reroute("/UserItems/Resume", list(&[]));
+            let other = rusqlite::Connection::open(&mirror.state.db_path).expect("open");
+            other.execute_batch("BEGIN IMMEDIATE").expect("lock");
+            let queued = mirror.state.writer.set_meta("queued".into(), "1".into());
+            queued.await;
+            let weak = mirror.weak();
+            let pass = sync_resume_guarded(&weak);
+            let ended = tokio::time::timeout(Duration::from_secs(1), pass).await;
+            other.execute_batch("COMMIT").expect("unlock");
+            assert!(ended.is_ok(), "the pass waited for the writer");
+            assert_eq!(server.request_count("/UserItems/Resume"), 1);
+        }
+
+        /// The sweep compares titles, so a spot held by another version is not re-fetched as stale.
+        #[tokio::test]
+        async fn a_sweep_does_not_take_another_versions_spot_for_a_stale_one() {
+            let (server, mirror) = watching_other().await;
+            server.reroute("/Items", list(&[]));
+            let before = server.request_count_matching("ids=");
+            refresh_user_state(&mirror.weak(), UserStateReason::Timer).await;
+            assert_eq!(server.request_count_matching("ids="), before);
+            let wanted = at(3, Some((OTHER, OTHER_LENGTH)), SPOT);
+            assert_eq!(title(&mirror).await, Some(wanted));
         }
     }
 }

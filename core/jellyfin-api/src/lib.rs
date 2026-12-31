@@ -834,7 +834,7 @@ impl JellyfinClient {
         self.get(&path, &query).await
     }
 
-    /// `fields` matters as documented on [`Self::get_next_up`]: `media-cache::sync::sync_resume`
+    /// `fields` matters as documented on [`Self::get_next_up`]: `media-cache::sync::sync_resume_guarded`
     /// upserts this whole over the mirror's rows, and a field-less response omits
     /// `Overview`/`SeriesName`/etc.
     pub async fn get_resume_items(&self, fields: &[String]) -> Result<ItemsResult, ApiError> {

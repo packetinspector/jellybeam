@@ -329,11 +329,11 @@ internal fun reconcileFocusedButton(focused: ControlButton?, visible: List<Contr
 internal fun directPlayCodecSummary(strings: UiStrings, detail: PlaybackOsdDetail?, audioStreamIndex: Int? = null): String? {
     if (detail == null) return null
     val video = detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.VIDEO }
-    val audio = playingAudio(detail, audioStreamIndex)
+    val audio = playingAudio(detail.mediaStreams, audioStreamIndex)
     val parts = listOfNotNull(
         chipResolutionLabel(video?.width, video?.height),
         video?.codec?.takeIf { it.isNotBlank() }?.uppercase(Locale.US),
-        StatsSheetFormat.codecChannelLabel(strings, audio?.codec, audio?.channels),
+        DetailFormatting.audioLabel(strings, DetailFormatting.upperOrNull(audio?.codec), audio?.channels),
     )
     return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
 }
@@ -770,8 +770,7 @@ internal fun PlaybackScreen(
     var glideEpoch by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(glide, glideEpoch) {
-        if (glide == null) return@LaunchedEffect
-        while (glide.needsTicks) {
+        while (glide != null && glide.needsTicks) {
             glide.tick()
             glideSurfaceState.value = glide.surface
             delay(GLIDE_TICK_MS)

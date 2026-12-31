@@ -111,8 +111,8 @@ The "singleInstance player" shape:
     instance's late callbacks (its destroy after a newer one's create) only
     drain it and never touch the newer one.
   - **One request slot:** the waiting Play or detail request, from an
-    external intent, an in-app Play (`PlaybackActivity.launch`) or a Watch
-    Together load. The newest replaces it.
+    external intent, an in-app Play (`PlaybackActivity.launch`, after any
+    version question, docs/07) or a Watch Together load. The newest replaces it.
   - **MainActivity Shown / Hidden,** set by its `onResume` / `onStop`, not by
     its lifecycle state: API 28 restarts a stopped Activity before
     `onNewIntent`, so the state can't tell "covered" from "paused under PiP".

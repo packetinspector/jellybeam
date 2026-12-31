@@ -3,6 +3,7 @@ package tv.jellybeam.ui.detail
 import tv.jellybeam.i18n.ResourceUiStrings
 import tv.jellybeam.ui.cards.ArtSource
 import tv.jellybeam.ui.cards.testCard
+import java.io.File
 import java.time.Instant
 import java.util.Locale
 import org.junit.Assert.assertEquals
@@ -23,6 +24,7 @@ import uniffi.jellybeam_core.PlayabilityReason
 import uniffi.jellybeam_core.SeasonStats
 import uniffi.jellybeam_core.SeriesPlayKind
 import uniffi.jellybeam_core.SeriesPlayTarget
+import uniffi.jellybeam_core.VersionRow
 
 private val strings = ResourceUiStrings.default
 
@@ -43,11 +45,14 @@ private fun testStream(
     sampleRate: Int? = null,
     avgFrameRate: Float? = null,
     audioSpatial: AudioSpatialKind? = null,
+    language: String? = null,
+    title: String? = null,
+    isTextSubtitle: Boolean = false,
 ): MediaStreamInfo = MediaStreamInfo(
     index = null,
     streamType = streamType,
     codec = codec,
-    language = null,
+    language = language,
     displayTitle = null,
     width = width,
     height = height,
@@ -61,6 +66,8 @@ private fun testStream(
     sampleRate = sampleRate,
     avgFrameRate = avgFrameRate,
     audioSpatial = audioSpatial,
+    title = title,
+    isTextSubtitle = isTextSubtitle,
 )
 
 private fun testPerson(
@@ -160,22 +167,43 @@ class DetailFormattingTest {
 
     @Test
     fun `movieMetaLine joins year and runtime with the wide separator`() {
-        assertEquals("2020  ·  1h 30m", DetailFormatting.movieMetaLine(strings, 2020, 9 * 10_000_000L * 60 * 10))
+        assertEquals("2020  ·  1h 30m", DetailFormatting.movieMetaLine(strings, 2020, 9 * 10_000_000L * 60 * 10, null))
     }
 
     @Test
     fun `movieMetaLine drops a missing runtime instead of formatting a stray 0m -- the bug this pass fixes`() {
-        assertEquals("2020", DetailFormatting.movieMetaLine(strings, 2020, null))
+        assertEquals("2020", DetailFormatting.movieMetaLine(strings, 2020, null, null))
     }
 
     @Test
     fun `movieMetaLine drops a missing year`() {
-        assertEquals("45m", DetailFormatting.movieMetaLine(strings, null, 45 * 60 * 10_000_000L))
+        assertEquals("45m", DetailFormatting.movieMetaLine(strings, null, 45 * 60 * 10_000_000L, null))
+    }
+
+    /** docs/07 Several versions: the count alone, after year and length; nothing with one version. */
+    @Test
+    fun `movie and episode lines count several versions`() {
+        val hour = 60 * 60 * 10_000_000L
+        for (one in listOf(null, 0, 1)) {
+            assertEquals("2020  ·  1h 0m", DetailFormatting.movieMetaLine(strings, 2020, hour, one))
+            assertEquals(listOf("2020", "1h 0m", "TV-PG"), DetailFormatting.episodeHeaderItems(strings, 2020, hour, one, "TV-PG", emptyList()))
+        }
+        assertEquals("2020  ·  1h 0m  ·  4 versions", DetailFormatting.movieMetaLine(strings, 2020, hour, 4))
+        assertEquals("1h 0m  ·  4 versions", DetailFormatting.movieMetaLine(strings, null, hour, 4))
+        assertEquals("2020  ·  4 versions", DetailFormatting.movieMetaLine(strings, 2020, null, 4))
+        assertEquals("4 versions", DetailFormatting.movieMetaLine(strings, null, null, 4))
+        assertEquals(
+            listOf("2020", "1h 0m", "2 versions", "TV-PG", "Comedy"),
+            DetailFormatting.episodeHeaderItems(strings, 2020, hour, 2, "TV-PG", listOf("Comedy")),
+        )
+        assertEquals(listOf("2 versions"), DetailFormatting.episodeHeaderItems(strings, null, null, 2, null, emptyList()))
+        val french = ResourceUiStrings(File("src/main/res/values-fr"))
+        assertEquals("2020  ·  4 versions", DetailFormatting.movieMetaLine(french, 2020, null, 4))
     }
 
     @Test
     fun `movieMetaLine is null when both halves are missing`() {
-        assertNull(DetailFormatting.movieMetaLine(strings, null, null))
+        assertNull(DetailFormatting.movieMetaLine(strings, null, null, null))
     }
 
     // -- yearRangeLabel ----------------------------------------------------
@@ -429,14 +457,14 @@ class DetailFormattingTest {
 
     @Test
     fun `resolutionLabel classifies a widescreen crop by width, not height`() {
-        assertEquals("1080P", DetailFormatting.resolutionLabel(1920, 960))
-        assertEquals("1080P", DetailFormatting.resolutionLabel(1920, 800))
+        assertEquals("1080p", DetailFormatting.resolutionLabel(1920, 960))
+        assertEquals("1080p", DetailFormatting.resolutionLabel(1920, 800))
         assertEquals("4K", DetailFormatting.resolutionLabel(3840, 1600))
     }
 
     @Test
     fun `resolutionLabel still promotes 4-3 content by height`() {
-        assertEquals("1080P", DetailFormatting.resolutionLabel(1440, 1080))
+        assertEquals("1080p", DetailFormatting.resolutionLabel(1440, 1080))
     }
 
     @Test
@@ -449,8 +477,8 @@ class DetailFormattingTest {
 
     @Test
     fun `hdrLabel collapses every Dolby Vision variant to one label`() {
-        assertEquals("DOLBY VISION", DetailFormatting.hdrLabel(null, "DOVI"))
-        assertEquals("DOLBY VISION", DetailFormatting.hdrLabel(null, "DOVIWithHDR10"))
+        assertEquals("Dolby Vision", DetailFormatting.hdrLabel(null, "DOVI"))
+        assertEquals("Dolby Vision", DetailFormatting.hdrLabel(null, "DOVIWithHDR10"))
     }
 
     @Test
@@ -475,21 +503,21 @@ class DetailFormattingTest {
 
     @Test
     fun `channelLabel names common layouts, else falls back to a bare count`() {
-        assertEquals("STEREO", DetailFormatting.channelLabel(strings, 2))
+        assertEquals("Stereo", DetailFormatting.channelLabel(strings, 2))
         assertEquals("5.1", DetailFormatting.channelLabel(strings, 6))
         assertEquals("7.1", DetailFormatting.channelLabel(strings, 8))
-        assertEquals("3 CH", DetailFormatting.channelLabel(strings, 3))
+        assertEquals("3 ch", DetailFormatting.channelLabel(strings, 3))
         assertNull(DetailFormatting.channelLabel(strings, null))
     }
 
     @Test
     fun `audioLabel appends the channel layout to the codec name`() {
-        assertEquals("AAC 5.1", DetailFormatting.audioLabel(strings, "aac", 6))
+        assertEquals("AAC 5.1", DetailFormatting.audioLabel(strings, "AAC", 6))
     }
 
     @Test
     fun `audioLabel is bare codec when the channel count is unknown`() {
-        assertEquals("TRUEHD", DetailFormatting.audioLabel(strings, "truehd", null))
+        assertEquals("TRUEHD", DetailFormatting.audioLabel(strings, "TRUEHD", null))
     }
 
     @Test
@@ -499,9 +527,9 @@ class DetailFormattingTest {
 
     @Test
     fun `audioLabel appends the object-based format after the channels`() {
-        assertEquals("TRUEHD 7.1 ATMOS", DetailFormatting.audioLabel(strings, "truehd", 8, AudioSpatialKind.DOLBY_ATMOS))
-        assertEquals("EAC3 5.1 ATMOS", DetailFormatting.audioLabel(strings, "eac3", 6, AudioSpatialKind.DOLBY_ATMOS))
-        assertEquals("DTS 7.1 DTS:X", DetailFormatting.audioLabel(strings, "dts", 8, AudioSpatialKind.DTS_X))
+        assertEquals("TRUEHD 7.1 Atmos", DetailFormatting.audioLabel(strings, "TRUEHD", 8, AudioSpatialKind.DOLBY_ATMOS))
+        assertEquals("EAC3 5.1 Atmos", DetailFormatting.audioLabel(strings, "EAC3", 6, AudioSpatialKind.DOLBY_ATMOS))
+        assertEquals("DTS 7.1 DTS:X", DetailFormatting.audioLabel(strings, "DTS", 8, AudioSpatialKind.DTS_X))
     }
 
     @Test
@@ -523,7 +551,8 @@ class DetailFormattingTest {
     private fun playabilityCell(playability: Playability, streams: List<MediaStreamInfo> = emptyList()) =
         DetailFormatting.playabilityField(
             strings,
-            testItemDetail(mediaStreams = streams, playability = playability),
+            playability,
+            streams,
             locale = Locale.US,
         )
 
@@ -826,9 +855,9 @@ class DetailFormattingTest {
     fun `episodeHeaderItems is year, runtime, rating and genres, omitting every absent part`() {
         assertEquals(
             listOf("2014", "20m", "TV-PG", "Comedy, Romance"),
-            DetailFormatting.episodeHeaderItems(strings, 2014, 20 * 60 * 10_000_000L, "TV-PG", listOf("Comedy", "Romance")),
+            DetailFormatting.episodeHeaderItems(strings, 2014, 20 * 60 * 10_000_000L, null, "TV-PG", listOf("Comedy", "Romance")),
         )
-        assertEquals(emptyList<String>(), DetailFormatting.episodeHeaderItems(strings, null, null, null, emptyList()))
+        assertEquals(emptyList<String>(), DetailFormatting.episodeHeaderItems(strings, null, null, null, null, emptyList()))
     }
 
     // -- seriesHeaderItems ------------------------------------------------------
@@ -894,6 +923,137 @@ class DetailFormattingTest {
     fun `showSeasonsLabel drops past the many-seasons threshold`() {
         assertEquals(false, DetailFormatting.showSeasonsLabel(11))
         assertEquals(false, DetailFormatting.showSeasonsLabel(25))
+    }
+
+    // -- the version picker (docs/07 Several versions) --------------------------
+
+    private val uhd = testStream(
+        MediaStreamKind.VIDEO, codec = "hevc", width = 3840, height = 2160, bitDepth = 10, videoRange = "HDR", videoRangeType = "HDR10",
+    )
+    private val hd = testStream(MediaStreamKind.VIDEO, codec = "h264", width = 1920, height = 1080, bitDepth = 8, videoRange = "SDR", videoRangeType = "SDR")
+    private fun sound(
+        language: String?, codec: String = "eac3", channels: Int = 8, title: String? = null, profile: String? = null,
+        spatial: AudioSpatialKind? = null, main: Boolean = false,
+    ) = testStream(
+        MediaStreamKind.AUDIO, codec = codec, channels = channels, isDefault = main, profile = profile, audioSpatial = spatial,
+        language = language, title = title,
+    )
+    private fun subtitle(language: String?, text: Boolean) = testStream(MediaStreamKind.SUBTITLE, language = language, isTextSubtitle = text)
+    private val gigabyte = 1024L * 1024 * 1024
+    private val hour = 36_000_000_000L
+    private fun version(
+        vararg streams: MediaStreamInfo, runtimeTicks: Long? = 2 * hour, sizeBytes: Long? = gigabyte,
+        playability: Playability = Playability.Unknown, resumeTicks: Long? = null,
+    ) = VersionRow("id", "Some.File.Name", streams.toList(), "mkv", 4_700_000, runtimeTicks, sizeBytes, playability, false, resumeTicks)
+    private fun lines(vararg versions: VersionRow) = DetailFormatting.versionLines(strings, versions.toList())
+    private fun details(version: VersionRow) =
+        DetailFormatting.versionDetails(strings, version, Locale.US).associate { it.label to it.lines + listOfNotNull(it.more) }
+
+    @Test
+    fun `the picker heading counts the versions and where they resume`() {
+        fun heading(vararg spots: Long?, fromStart: Boolean = false) =
+            DetailFormatting.versionHeading(strings, spots.map { version(uhd, resumeTicks = it) }, fromStart)
+        val spot = 10_210_000_000L
+        assertEquals("2 versions · resume at 17:01", heading(spot, spot))
+        assertEquals("3 versions · 2 resume at 17:01", heading(0L, spot, spot))
+        assertEquals("2 versions · 1 resumes at 17:01", heading(spot, 0L))
+        assertEquals("2 versions", heading(null, null))
+        assertEquals("2 versions", heading(spot, spot, fromStart = true))
+    }
+
+    @Test
+    fun `a version row says its picture and main sound, never its name`() {
+        val rows = lines(
+            version(uhd, sound("eng", main = true)),
+            version(hd, sound("fre"), sound("eng", codec = "dts", profile = "DTS-HD MA", main = true)),
+            version(uhd, sound("eng", codec = "truehd", spatial = AudioSpatialKind.DOLBY_ATMOS)),
+            version(hd, sound(null, codec = "aac", channels = 2)),
+            version(uhd),
+        )
+        assertEquals(
+            listOf("4K HDR10|English EAC3 7.1", "1080p SDR|English DTS-HD MA 7.1", "4K HDR10|English TrueHD Atmos", "1080p SDR|AAC Stereo", "4K HDR10|"),
+            rows.map { "${it.headline}|${it.sound}" },
+        )
+        assertEquals(List(5) { null }, rows.map { it.fact })
+    }
+
+    @Test
+    fun `rows that read the same add the first of length, codec and size that differs`() {
+        val eac3 = sound("eng")
+        val avc = uhd.copy(codec = "h264")
+        fun facts(vararg versions: VersionRow) = lines(*versions).map { it.fact }
+        assertEquals(listOf("2h 0m", "3h 0m"), facts(version(uhd, eac3), version(avc, eac3, runtimeTicks = 3 * hour)))
+        assertEquals(listOf("HEVC", "H264"), facts(version(uhd, eac3), version(avc, eac3, sizeBytes = 2 * gigabyte)))
+        assertEquals(listOf("1.0 GB", "2.0 GB"), facts(version(uhd, eac3), version(uhd, eac3, sizeBytes = 2 * gigabyte)))
+        assertEquals(listOf(null, null), facts(version(uhd, eac3), version(uhd, eac3)))
+        assertEquals("an unknown length tells nothing", listOf(null, null), facts(version(uhd, eac3), version(uhd, eac3, runtimeTicks = null)))
+        assertEquals(
+            "three alike, and one that isn't",
+            listOf("2h 0m", null, "2h 0m", "3h 0m"),
+            facts(version(uhd, eac3), version(hd, eac3), version(avc, eac3), version(uhd, eac3, runtimeTicks = 3 * hour)),
+        )
+    }
+
+    @Test
+    fun `a version the server never probed says so, with its size`() {
+        val row = version(runtimeTicks = null)
+        assertEquals(DetailFormatting.VersionLine("Not analysed yet", "", "1.0 GB"), lines(row, version(uhd)).first())
+        assertEquals(
+            mapOf(
+                "Not analysed yet" to listOf("No picture, sound or subtitle details yet.", "It can still be played."),
+                "File" to listOf("MKV · 4.7 Mbps · 1.0 GB"),
+            ),
+            details(row),
+        )
+        assertEquals(emptyList<String>(), details(row.copy(container = null, bitrate = null, sizeBytes = null))["File"])
+    }
+
+    @Test
+    fun `the details list three tracks, the main one first, and sum up the rest by language`() {
+        val main = sound("eng", codec = "truehd", spatial = AudioSpatialKind.DOLBY_ATMOS, title = "Surround", main = true)
+        val more = listOf(sound("ger"), sound("ger"), sound(null), sound("ita"))
+        val seven = version(uhd, sound("eng", codec = "ac3", channels = 6, title = "a Commentary"), sound("fre", channels = 6), main, *more.toTypedArray())
+        assertEquals(
+            listOf("English · TrueHD Atmos", "English · AC3 5.1 · a Commentary", "French · EAC3 5.1", "+4 more: German, Italian"),
+            details(seven)["Sound · 7 tracks"],
+        )
+        val four = version(uhd, sound(null, title = "x"), sound(null, title = ""), sound("eng"), sound(null))
+        assertEquals(listOf("EAC3 7.1", "EAC3 7.1", "English · EAC3 7.1", "+1 more"), details(four)["Sound · 4 tracks"])
+        assertEquals(listOf("English · EAC3 7.1"), details(version(uhd, sound("eng")))["Sound · 1 track"])
+    }
+
+    @Test
+    fun `the details name the picture, and the subtitles by kind`() {
+        assertEquals(listOf("4K · HDR10 · HEVC 10-bit · 2h 0m"), details(version(uhd))["Picture"])
+        assertEquals(listOf("None"), details(version(uhd))["Subtitles · 0"])
+        assertEquals(listOf("None"), details(version(uhd))["Sound · 0 tracks"])
+        val both = version(hd, subtitle("fre", false), subtitle("eng", true), subtitle("eng", true), subtitle("spa", true))
+        assertEquals(listOf("Text: English, Spanish", "Image: French"), details(both)["Subtitles · 4"])
+        assertEquals(listOf("Image"), details(version(hd, subtitle(null, false)))["Subtitles · 1"])
+    }
+
+    @Test
+    fun `the status line words Play as the page does, and says what starts over`() {
+        fun status(playability: Playability, spot: Long?, fromStart: Boolean = false) =
+            DetailFormatting.versionStatus(strings, version(uhd, playability = playability, resumeTicks = spot), fromStart)
+        val direct = DetailFormatting.SpecField("DIRECT PLAY", DetailFormatting.SpecWeight.NOTABLE)
+        val wont = DetailFormatting.SpecField("WON'T PLAY (HEVC)", DetailFormatting.SpecWeight.WARNING)
+        val over = DetailFormatting.SpecField("Starts over", DetailFormatting.SpecWeight.NOTABLE)
+        val hevc = Playability.WontPlay(PlayabilityReason.VIDEO_CODEC, "hevc")
+        assertEquals(listOf(direct, over), status(Playability.DirectPlay, 0L))
+        assertEquals(listOf(direct), status(Playability.DirectPlay, 0L, fromStart = true))
+        assertEquals(listOf(wont), status(hevc, hour))
+        assertEquals(listOf(wont, over), status(hevc, 0L))
+        assertEquals(emptyList<DetailFormatting.SpecField>(), status(Playability.Unknown, null))
+    }
+
+    @Test
+    fun `the picker's window moves only when focus leaves it`() {
+        fun walk(count: Int, vararg focused: Int) =
+            focused.fold(listOf(DetailFormatting.versionWindow(0, 0, count))) { seen, at -> seen + DetailFormatting.versionWindow(seen.last().first, at, count) }
+        assertEquals(listOf(0 to 2, 0 to 2, 1 to 1, 2 to 0, 2 to 0, 1 to 1, 0 to 2), walk(6, 3, 4, 5, 2, 1, 0))
+        assertEquals("opened on the last row", 2 to 0, DetailFormatting.versionWindow(0, 5, 6))
+        assertEquals(listOf(0 to 0, 0 to 0), walk(2, 1))
     }
 
     // -- formatFileSize --------------------------------------------------------

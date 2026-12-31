@@ -314,6 +314,8 @@ pub fn mirror_smoke_test() -> String {
         std::sync::Arc::default(),
         tokio::sync::watch::channel(media_cache::AppPresence::Foreground).1,
         std::sync::Arc::new(std::collections::HashSet::new),
+        false,
+        std::sync::Arc::default(),
     ));
 
     let status = match opened {

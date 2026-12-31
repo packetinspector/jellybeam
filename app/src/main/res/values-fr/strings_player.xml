@@ -37,9 +37,6 @@
     <string name="player_stats_video_bitrate">%1$.1fMb/s</string>
     <string name="player_stats_audio_bitrate">%1$dkb/s</string>
     <string name="player_stats_sample_rate">%1$skHz</string>
-    <string name="player_channels_mono">Mono</string>
-    <string name="player_channels_stereo">Stéréo</string>
-    <string name="player_channels_count">%1$d can.</string>
 
     <!-- Sheets and OSD chrome. -->
     <string name="player_sheet_stats_kicker">Statistiques de lecture</string>

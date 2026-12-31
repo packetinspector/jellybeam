@@ -40,6 +40,7 @@ import tv.jellybeam.player.SheetFetcher
 import tv.jellybeam.player.ass.SeekIndexStore
 import tv.jellybeam.player.PlayerHolder
 import tv.jellybeam.player.RemoteControlBridge
+import tv.jellybeam.player.VersionPrompt
 import tv.jellybeam.player.music.AndroidMusicServiceHost
 import tv.jellybeam.player.music.MusicPlaybackOwner
 import tv.jellybeam.player.playbackActivityTracker
@@ -114,6 +115,9 @@ object AppGraph {
         private set
 
     internal val lockGate = LockGate()
+
+    /** docs/07 Several versions: every play pressed in the app passes here. */
+    internal val versionPrompt by lazy { VersionPrompt(gateway, playbackActivityTracker, CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)) }
 
     /** docs/31 §9: the remote command listener, built with [gateway]; MainActivity attaches its UI port here. */
     internal lateinit var remoteControl: RemoteControlBridge

@@ -78,7 +78,7 @@ mod tests {
     fn acquire_and_release_recycles_connections() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
-        let (_conn, _) = crate::schema::open_and_prepare(&path).expect("open");
+        let (_conn, _) = crate::schema::open_and_prepare(&path, false).expect("open");
 
         let pool = ReadPool::open(&path, 2).expect("pool");
         {

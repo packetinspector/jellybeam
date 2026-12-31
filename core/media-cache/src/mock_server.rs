@@ -109,6 +109,15 @@ impl MockServer {
         self.route_inner(path, query, body, None);
     }
 
+    /// [`Self::route`] for a path already routed: the new answer replaces the earlier one.
+    pub(crate) fn reroute(&self, path: &str, body: serde_json::Value) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|r| r.path != path);
+        self.route(path, &[], body);
+    }
+
     /// Same as [`Self::route`], but delays the response by `delay` to simulate a slow page fetch.
     pub(crate) fn route_delayed(
         &self,

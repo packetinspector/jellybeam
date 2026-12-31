@@ -117,6 +117,7 @@ import tv.jellybeam.ui.common.LocalLayerShown
 import tv.jellybeam.ui.common.serverHostLabel
 import tv.jellybeam.ui.detail.DetailScreen
 import tv.jellybeam.ui.detail.PersonScreen
+import tv.jellybeam.ui.detail.VersionPickerPanel
 import tv.jellybeam.ui.discover.ActionPill
 import tv.jellybeam.ui.discover.DiscoverDetailScreen
 import tv.jellybeam.ui.discover.DiscoverGridScreen
@@ -248,7 +249,10 @@ class MainActivity : ComponentActivity() {
         val app = applicationContext
         playbackActivityTracker.attachHost(
             RequestHost(
-                start = { startPlayer(app, it) },
+                start = {
+                    AppGraph.versionPrompt.cancel()
+                    startPlayer(app, it)
+                },
                 signInRequired = { Toast.makeText(app, R.string.external_playback_sign_in_required, Toast.LENGTH_LONG).show() },
                 leaveGroup = SyncPlayExecutor::leave,
                 remoteDropped = { AppGraph.remoteControl.dropped("request", DropWhy.NotStarted) },
@@ -363,7 +367,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (AppForeground.main.stopped(this)) playbackActivityTracker.send(HostEvent.MainHidden)
+        if (!AppForeground.main.stopped(this)) return
+        AppGraph.versionPrompt.cancel()
+        playbackActivityTracker.send(HostEvent.MainHidden)
     }
 
     /**
@@ -859,6 +865,7 @@ private fun JellybeamRoot(
     /** docs/18 §2.1: the account tree's one reset per account change; blanks [backStack] first so nothing on screen races a cleared ViewModel. */
     fun resetSessionState() {
         SyncPlayExecutor.onEpochMoved()
+        AppGraph.versionPrompt.cancel()
         // docs/18 §2.1: the waiting request drops before the stack blanks, so it never settles against the next account.
         playbackActivityTracker.send(HostEvent.AccountReset)
         focusManager.clearFocus(force = true)
@@ -902,6 +909,7 @@ private fun JellybeamRoot(
     var serverManagementError by remember { mutableStateOf<String?>(null) }
 
     fun showReauthorization(index: UInt, account: AccountInfo) {
+        AppGraph.versionPrompt.cancel()
         focusManager.clearFocus(force = true)
         addServerActive = false
         manageServersActive = false
@@ -1131,7 +1139,8 @@ private fun JellybeamRoot(
     val trackerState = playbackActivityTracker.state.collectAsState()
     val detailRequest by remember { derivedStateOf { trackerState.value.waitingDetail() } }
     // docs/31 §4.3: a surface over the stack that a remote open must not move under.
-    val stackCovered = { crashPromptVisible || addServerActive || manageServersActive || reauthorizationTarget != null || gateState.value != null }
+    val versionPrompt by AppGraph.versionPrompt.prompt.collectAsState()
+    val stackCovered = { crashPromptVisible || versionPrompt != null || addServerActive || manageServersActive || reauthorizationTarget != null || gateState.value != null }
     LaunchedEffect(detailRequest, stack) {
         val request = detailRequest ?: return@LaunchedEffect
         val readyStack = stack ?: return@LaunchedEffect
@@ -1221,6 +1230,7 @@ private fun JellybeamRoot(
     }
 
     val crashPromptShown = crashPromptVisible && stack != null && gate == null
+    val promptShown = crashPromptShown || versionPrompt != null
     // docs/33 §4: recent apps never shows a locked account's screen.
     val hideFromRecents = active?.locked == true
     LaunchedEffect(hideFromRecents) { if (Build.VERSION.SDK_INT >= 33) (context as? MainActivity)?.setRecentsScreenshotEnabled(!hideFromRecents) }
@@ -1422,8 +1432,8 @@ private fun JellybeamRoot(
             if (stack.isHomeRooted) {
                 // docs/31 §4.5: a remote's Go* and library opens take the drawer's path while no prompt covers the stack.
                 val remoteNavigate = LocalRemoteTargets.current?.navigate
-                DisposableEffect(remoteNavigate, crashPromptShown) {
-                    if (!crashPromptShown) remoteNavigate?.claim(navigateFromDrawer)
+                DisposableEffect(remoteNavigate, promptShown) {
+                    if (!promptShown) remoteNavigate?.claim(navigateFromDrawer)
                     onDispose { remoteNavigate?.release(navigateFromDrawer) }
                 }
                 val entries = stack.entries
@@ -1436,9 +1446,9 @@ private fun JellybeamRoot(
                 // replace (dispose+remount) for each slot.
                 entries.forEachIndexed { index, entry ->
                     val isShown = retainedLayerIsActive(index, topIndex, AppForeground.browsing.value)
-                    // docs/21 §1.3: under the crash prompt the top layer stays drawn but non-top,
+                    // docs/21 §1.3: under a prompt the top layer stays drawn but non-top,
                     // so dismissal re-runs its placement.
-                    val isTop = isShown && !crashPromptShown
+                    val isTop = isShown && !promptShown
                     key(entryKeys[index]) {
                         entryStates.SaveableStateProvider(entryKeys[index]) {
                         RetainedScreenLayer(isTop = isTop, isShown = isShown, rootFocus = rootFocus, musicBarInset = musicBarInset(musicSession, entry)) {
@@ -1703,6 +1713,11 @@ private fun JellybeamRoot(
                     AppGraph.updates.browsingReady(0)
                 }
             }
+        }
+
+        versionPrompt?.takeIf { stack != null && gate == null && !crashPromptShown }?.let {
+            val picker = AppGraph.versionPrompt
+            VersionPickerPanel(it, AppGraph.strings, picker::pick, picker::cancel, Modifier.align(Alignment.CenterEnd))
         }
 
         // docs/21 §1.3: drawn above every retained layer, which denies focus while it's up.

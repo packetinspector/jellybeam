@@ -646,6 +646,9 @@ class PlaybackViewModel internal constructor(
      * and a parked account's session must be replaced, not expanded (docs/05 external, docs/17 §2). */
     internal val liveItemId: String? get() = liveScope?.takeIf { it.accountEpoch == gateway.accountEpochs.value.epoch }?.itemId
 
+    /** [liveItemId], or `null` when [version] names one that is not playing: that is a new play (docs/07 Several versions). */
+    internal fun liveItemIdFor(version: String?): String? = liveItemId.takeIf { version == null || version.let(ExternalPlaybackContract::canonicalItemId) == trackChoice.p?.mediaSourceId?.let(ExternalPlaybackContract::canonicalItemId) }
+
     /** The live session's scope for the remote router (docs/31 §5): `null` while none plays. */
     internal val liveSession: SessionScope? get() = liveScope
 
@@ -1640,7 +1643,7 @@ class PlaybackViewModel internal constructor(
         // Per-session reset (see the class doc's autoplay paragraph): every
         // field below is one-shot-per-session, put back to its fresh value on
         // every `start` call exactly as the constructor's own first call does.
-        val scope = SessionScope(owner.generation + 1, itemId, request.accountEpoch)
+        val scope = SessionScope(owner.generation + 1, plan.itemId, request.accountEpoch)
         dismissSkipUndo() // docs/12 §14: the toast belongs to the session that skipped
         currentPlan = plan
         lastKnownItemType = plan.itemType

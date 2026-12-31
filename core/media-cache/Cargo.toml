@@ -22,6 +22,8 @@ uuid = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 
 [dev-dependencies]
+# `trace`: a test pins the statements a one-version library runs.
+rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "test-util", "net", "io-util"] }
 

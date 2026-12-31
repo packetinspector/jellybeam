@@ -126,6 +126,11 @@ pub struct Card {
     /// `MediaType` verbatim ("Audio" on a music playlist); `None` when the server sent none.
     #[uniffi(default = None)]
     pub media_type: Option<String>,
+    /// docs/07 Several versions: `None` with only one, and the active version's name once learned.
+    #[uniffi(default = None)]
+    pub version_count: Option<i32>,
+    #[uniffi(default = None)]
+    pub version_name: Option<String>,
 }
 
 #[cfg(test)]
@@ -172,6 +177,8 @@ impl Card {
             play_count: 0,
             album_artist_id: None,
             media_type: None,
+            version_count: None,
+            version_name: None,
         }
     }
 }
@@ -227,6 +234,8 @@ impl From<media_cache::CardRow> for Card {
             play_count: row.play_count,
             album_artist_id: row.album_artist_id,
             media_type: row.media_type,
+            version_count: row.version_count,
+            version_name: row.version_name,
         }
     }
 }
@@ -325,6 +334,9 @@ impl TryFrom<&jellyfin_api::models::BaseItemDto> for Card {
                 .and_then(|artist| artist.id)
                 .map(|id| id.to_string()),
             media_type: dto.media_type.map(|m| m.to_string()),
+            // docs/07 Several versions: only the mirror knows which servers group them.
+            version_count: None,
+            version_name: None,
         })
     }
 }
@@ -744,6 +756,12 @@ pub struct MediaStreamInfo {
     /// See [`AudioSpatialKind::of`]; `None` on non-audio streams.
     #[uniffi(default = None)]
     pub audio_spatial: Option<AudioSpatialKind>,
+    /// The track's own name in the file, verbatim.
+    #[uniffi(default = None)]
+    pub title: Option<String>,
+    /// Whether a subtitle track is text; an image one (PGS, VobSub) is not.
+    #[uniffi(default = false)]
+    pub is_text_subtitle: bool,
 }
 
 impl From<&jellyfin_api::models::MediaStream> for MediaStreamInfo {
@@ -769,6 +787,8 @@ impl From<&jellyfin_api::models::MediaStream> for MediaStreamInfo {
             sample_rate: stream.sample_rate,
             avg_frame_rate: stream.average_frame_rate.or(stream.real_frame_rate),
             audio_spatial: AudioSpatialKind::of(stream),
+            title: stream.title.clone(),
+            is_text_subtitle: stream.is_text_subtitle_stream.unwrap_or(false),
         }
     }
 }
@@ -831,13 +851,35 @@ impl PlaybackOsdDetail {
             chapters: dto.chapters.iter().map(ChapterInfoFfi::from).collect(),
             size_bytes: primary_source.and_then(|source| source.size),
             path: primary_source.and_then(|source| source.path.clone()),
+            // docs/07 Several versions: the tile URL names the version playing, so another's
+            // manifest would point at tiles the server doesn't have.
             trickplay: playback_policy::trickplay::resolve_trickplay_meta(
                 &dto.trickplay,
                 media_source_id,
             )
+            .filter(|_| dto.media_sources.len() < 2 || dto.trickplay.contains_key(media_source_id))
             .map(TrickplayMetaFfi::from),
         }
     }
+}
+
+/// docs/07 Several versions: one row of the picker, and what its details say.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct VersionRow {
+    pub id: String,
+    pub name: String,
+    /// Empty for a version the server never probed.
+    pub streams: Vec<MediaStreamInfo>,
+    pub container: Option<String>,
+    pub bitrate: Option<i32>,
+    pub runtime_ticks: Option<i64>,
+    pub size_bytes: Option<i64>,
+    /// docs/18 §6, for this version alone.
+    pub playability: Playability,
+    /// The version the title's spot belongs to.
+    pub active: bool,
+    /// Where a resume of this version starts, `0` for one that starts over; `None` with no spot.
+    pub resume_ticks: Option<i64>,
 }
 
 /// One item's full detail record for the Detail/OSD tier-2 UI (docs/11,
@@ -913,6 +955,9 @@ pub struct ItemDetail {
     /// docs/18 §6: whether this TV can play the item; `Unknown` until `get_item_detail`
     /// judges it (the mirror's first paint carries none).
     pub playability: Playability,
+    /// docs/07 Several versions: the title's versions, server order; empty with only one.
+    #[uniffi(default = [])]
+    pub versions: Vec<VersionRow>,
 }
 
 /// docs/18 §6: the part of an item the Detail page names when it can't direct play.
@@ -1147,6 +1192,7 @@ impl From<&jellyfin_api::models::BaseItemDto> for ItemDetail {
                 .filter_map(|media_url| RemoteTrailer::try_from(media_url).ok())
                 .collect(),
             playability: Playability::Unknown,
+            versions: Vec::new(),
         }
     }
 }
@@ -2277,7 +2323,7 @@ pub(crate) enum SecondNegotiation {
 /// rule names: audio when it differs from the delivered stream; once a second negotiation runs
 /// anyway, every subtitle pick, so its own default can't replace it; else a stream pick `url`
 /// neither names nor carries as a rendition, and `-1` for Off or a sidecar over a burn.
-/// Nothing for Leave; `None` when nothing is named.
+/// Nothing for Leave; `None` when no second negotiation runs, as one always names its version.
 pub(crate) fn policy_streams_for_transcode(
     rows: &[TrackRowFfi],
     url: &str,
@@ -2313,7 +2359,7 @@ pub(crate) fn policy_streams_for_transcode(
             _ => None,
         },
     };
-    let named = (audio.is_some() || subtitle.is_some()).then_some(NamedStreams {
+    let named = (renegotiates || subtitle.is_some()).then_some(NamedStreams {
         media_source_id,
         audio,
         subtitle,
@@ -4366,6 +4412,30 @@ mod tests {
             Some(1),
             "falls back to the first source"
         );
+    }
+
+    /// docs/07 Several versions: until the server has built the playing version's tiles there is no
+    /// scrub preview, since their URL names that version; a lone source keeps any manifest.
+    #[test]
+    fn a_version_without_its_own_tiles_has_no_trickplay() {
+        let dto = |sources: &[&str]| -> jellyfin_api::models::BaseItemDto {
+            let sources: Vec<_> = sources
+                .iter()
+                .map(|id| serde_json::json!({ "Id": id }))
+                .collect();
+            let sheet = serde_json::json!({ "Width": 320, "Height": 180, "TileWidth": 10,
+                "TileHeight": 10, "ThumbnailCount": 5, "Interval": 1000, "Bandwidth": 1 });
+            serde_json::from_value(serde_json::json!({
+                "MediaSources": sources, "Trickplay": { "ms-1": { "320": sheet } }
+            }))
+            .expect("a dto")
+        };
+        let tiles = |sources: &[&str], id: &str| {
+            PlaybackOsdDetail::of(&dto(sources), id).trickplay.is_some()
+        };
+        assert!(tiles(&["ms-1", "ms-2"], "ms-1"));
+        assert!(!tiles(&["ms-1", "ms-2"], "ms-2"));
+        assert!(tiles(&["ms-1"], "ms-9"));
     }
 
     #[test]

@@ -182,7 +182,8 @@ A **movie** shows one bar: position over runtime, labelled "{m} MIN IN OF
 
 ### 1.5 Fact line
 
-One short phrase per row, from mirrored fields only:
+One short phrase per row, from mirrored fields only; a title with several versions adds its label
+(docs/07 Several versions):
 
 | Row | Fact line |
 |---|---|

@@ -39,6 +39,7 @@ import uniffi.jellybeam_core.SeriesPlayTarget
 import uniffi.jellybeam_core.SeriesSummary
 import uniffi.jellybeam_core.SortOrder
 import uniffi.jellybeam_core.ViewKind
+import uniffi.jellybeam_core.VersionRow
 import uniffi.jellybeam_core.ViewSnapshot
 
 /** Bare-minimum [ItemDetail] fixture -- only [DetailViewModelTest]'s own assertions (identity, not
@@ -47,7 +48,7 @@ import uniffi.jellybeam_core.ViewSnapshot
 /** What the shelf shows, by the one rule the screen uses. */
 private val DetailUiState.episodes: List<Card> get() = DetailFormatting.visibleEpisodes(seasonEpisodes, showVirtualEpisodes)
 
-private fun testItemDetail(id: String = "item-1"): ItemDetail = ItemDetail(
+internal fun testItemDetail(id: String = "item-1", versions: List<VersionRow> = emptyList()): ItemDetail = ItemDetail(
     id = id,
     name = "Item",
     itemType = "Movie",
@@ -78,6 +79,7 @@ private fun testItemDetail(id: String = "item-1"): ItemDetail = ItemDetail(
     directors = emptyList(),
     writers = emptyList(),
     playability = Playability.Unknown,
+    versions = versions,
 )
 
 class DetailViewModelTest {
@@ -982,6 +984,26 @@ class DetailViewModelTest {
                 runCurrent()
 
                 assertEquals("stopped item $stoppedId", before + if (refreshes) 1 else 0, fake.cardByIdCalls.size)
+            }
+        }
+    }
+
+    /** docs/07 Several versions: the page describes the version Play plays; one version loads once. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `only a change of the active version loads the item detail again`() = runTest {
+        for ((before, after, loads) in listOf(Triple("A", "B", 2), Triple("B", "B", 1), Triple(null, null, 1))) {
+            val movie = testCard(id = "movie-1", itemType = "Movie").copy(versionName = before)
+            val fake = FakeCoreGateway().apply { cardsByItemId["movie-1"] = movie.copy(versionName = after) }
+
+            withDetailViewModel(detailViewModel(fake, movie)) {
+                runCurrent()
+                repeat(2) {
+                    fake.emitChange(ChangeEvent.Upserted(ids = listOf("movie-1"), libraryId = null))
+                    advanceTimeBy(5_000)
+                    runCurrent()
+                }
+                assertEquals("$before to $after", loads, fake.getItemDetailCalls.size)
             }
         }
     }

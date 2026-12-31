@@ -31,8 +31,8 @@ data class StatsSheetContent(
 )
 
 /** docs/12 §5, §17: the audio stream that plays, [index]; where that is unknown, the default one, else the first. */
-internal fun playingAudio(detail: PlaybackOsdDetail, index: Int?): MediaStreamInfo? {
-    val audio = detail.mediaStreams.filter { it.streamType == MediaStreamKind.AUDIO }
+internal fun playingAudio(streams: List<MediaStreamInfo>, index: Int?): MediaStreamInfo? {
+    val audio = streams.filter { it.streamType == MediaStreamKind.AUDIO }
     return audio.firstOrNull { index != null && it.index == index } ?: audio.firstOrNull { it.isDefault } ?: audio.firstOrNull()
 }
 
@@ -58,7 +58,7 @@ object StatsSheetFormat {
         locale: Locale = AppLocale.format,
     ): StatsSheetContent {
         val video = detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.VIDEO }
-        val audio = playingAudio(detail, audioStreamIndex)
+        val audio = playingAudio(detail.mediaStreams, audioStreamIndex)
 
         // docs/18 §3: "Transcoding · <reason>" once playMethod flips; reason is the accented run.
         val headline = if (playMethod == PlayMethodFfi.TRANSCODE) {
@@ -102,7 +102,7 @@ object StatsSheetFormat {
     private fun audioValue(strings: UiStrings, audio: MediaStreamInfo?, locale: Locale): String? {
         if (audio == null) return null
         val parts = listOfNotNull(
-            codecChannelLabel(strings, audio.codec, audio.channels),
+            DetailFormatting.audioLabel(strings, DetailFormatting.upperOrNull(audio.codec), audio.channels),
             kbpsLabel(strings, audio.bitRate),
             khzLabel(strings, audio.sampleRate, locale),
             langLabel(audio.language),
@@ -190,22 +190,6 @@ object StatsSheetFormat {
     private fun bitrateLabel(strings: UiStrings, bitsPerSecond: Int?): String? {
         val value = bitsPerSecond?.takeIf { it > 0 } ?: return null
         return strings.get(R.string.player_stats_video_bitrate, value / 1_000_000.0)
-    }
-
-    /** `"AC3 5.1"` -- codec uppercased plus a channel-count label; `null` if there's no codec. */
-    internal fun codecChannelLabel(strings: UiStrings, codec: String?, channels: Int?): String? {
-        val name = codec?.takeIf { it.isNotBlank() }?.uppercase(Locale.US) ?: return null
-        val channelPart = channels?.let { channelLabel(strings, it) }
-        return if (channelPart != null) "$name $channelPart" else name
-    }
-
-    /** `"5.1"`/`"7.1"`/`"Stereo"`/`"Mono"`, else `"N ch"`; also the OSD chip's mapping. */
-    internal fun channelLabel(strings: UiStrings, channels: Int): String = when (channels) {
-        1 -> strings.get(R.string.player_channels_mono)
-        2 -> strings.get(R.string.player_channels_stereo)
-        6 -> "5.1"
-        8 -> "7.1"
-        else -> strings.get(R.string.player_channels_count, channels)
     }
 
     /** `"448kb/s"` from a bits/sec rate. `null` for a non-positive/absent rate. */

@@ -30,6 +30,8 @@ fun testCard(
     libraryId: String? = null,
     parentThumbItemId: String? = null,
     parentThumbTag: String? = null,
+    versionCount: Int? = null,
+    versionName: String? = null,
 ): Card = Card(
     id = id,
     itemType = itemType,
@@ -57,4 +59,6 @@ fun testCard(
     libraryId = libraryId,
     parentThumbItemId = parentThumbItemId,
     parentThumbTag = parentThumbTag,
+    versionCount = versionCount,
+    versionName = versionName,
 )

@@ -14,6 +14,9 @@ import tv.jellybeam.i18n.AppLocale
 import tv.jellybeam.i18n.mediumDateFormatter
 import tv.jellybeam.i18n.UiStrings
 import tv.jellybeam.i18n.uppercaseUi
+import tv.jellybeam.player.PlaybackTimeFormat
+import tv.jellybeam.player.TrackChoiceText
+import tv.jellybeam.player.playingAudio
 import tv.jellybeam.ui.cards.ArtSource
 import tv.jellybeam.ui.cards.CardFormatting
 import uniffi.jellybeam_core.AudioSpatialKind
@@ -30,6 +33,7 @@ import uniffi.jellybeam_core.PlayabilityReason
 import uniffi.jellybeam_core.SeasonStats
 import uniffi.jellybeam_core.SeriesPlayKind
 import uniffi.jellybeam_core.SeriesPlayTarget
+import uniffi.jellybeam_core.VersionRow
 
 /** docs/11 §4 item 3: [LIBRARY] is the server's name (Pistacchio, verbatim); [STATUS] is generated text (Panna2). */
 enum class EyebrowKind { LIBRARY, STATUS }
@@ -118,13 +122,13 @@ object DetailFormatting {
      */
     const val META_SEPARATOR = "  ·  "
 
-    /** Tier-2 item 6's Movie/Episode header meta line: `"{year}{sep}{runtime}"`, dropping whichever
-     * half is missing rather than formatting a literal zero.
+    /** Tier-2 item 6's Movie/Episode header meta line: `"{year}{sep}{runtime}{sep}{n} versions"`,
+     * dropping whichever part is missing rather than formatting a literal zero.
      */
-    fun movieMetaLine(strings: UiStrings, productionYear: Int?, runtimeTicks: Long?): String? {
+    fun movieMetaLine(strings: UiStrings, productionYear: Int?, runtimeTicks: Long?, versionCount: Int?): String? {
         val yearPart = productionYear?.toString()
         val runtimePart = runtimeTicks?.let { CardFormatting.formatRuntime(strings, it) }
-        return join(yearPart, runtimePart, META_SEPARATOR)
+        return join(join(yearPart, runtimePart, META_SEPARATOR), CardFormatting.versionCount(strings, versionCount), META_SEPARATOR)
     }
 
     /**
@@ -358,15 +362,15 @@ object DetailFormatting {
         return when {
             w >= 7000 || h >= 4000 -> "8K"
             w >= 3500 || h >= 2000 -> "4K"
-            w >= 2400 || h >= 1400 -> "1440P"
-            w >= 1800 || h >= 1000 -> "1080P"
-            w >= 1200 || h >= 700 -> "720P"
-            w >= 1000 || h >= 560 -> "576P"
+            w >= 2400 || h >= 1400 -> "1440p"
+            w >= 1800 || h >= 1000 -> "1080p"
+            w >= 1200 || h >= 700 -> "720p"
+            w >= 1000 || h >= 560 -> "576p"
             else -> "SD"
         }
     }
 
-    /** Every Dolby Vision `videoRangeType` variant collapses to `"DOLBY VISION"`; falls back to the
+    /** Every Dolby Vision `videoRangeType` variant collapses to `"Dolby Vision"`; falls back to the
      * coarse `videoRange`'s "HDR"/"SDR" split otherwise.
      */
     private val DOLBY_VISION_TYPES = setOf(
@@ -378,7 +382,7 @@ object DetailFormatting {
             videoRangeType == "HDR10" -> "HDR10"
             videoRangeType == "HDR10Plus" -> "HDR10+"
             videoRangeType == "HLG" -> "HLG"
-            videoRangeType in DOLBY_VISION_TYPES -> "DOLBY VISION"
+            videoRangeType in DOLBY_VISION_TYPES -> "Dolby Vision"
             else -> null
         }
         return fromType ?: if (videoRange == "HDR") "HDR" else null
@@ -398,30 +402,29 @@ object DetailFormatting {
     }
 
     /**
-     * `"AAC 5.1"`, `"TRUEHD 7.1 ATMOS"` -- codec with the channel layout appended, plus the
+     * `"AAC 5.1"`, `"TRUEHD 7.1 Atmos"` -- [codec] as the caller cases it, the channel layout, and the
      * object-based format when the core found one (never repeated if the codec already names it).
      */
     fun audioLabel(strings: UiStrings, codec: String?, channels: Int?, spatial: AudioSpatialKind? = null): String? {
-        val name = codec?.takeIf { it.isNotBlank() }?.uppercase() ?: return null
+        val name = codec?.takeIf { it.isNotBlank() } ?: return null
         val suffix = when (spatial) {
-            AudioSpatialKind.DOLBY_ATMOS -> "ATMOS"
+            AudioSpatialKind.DOLBY_ATMOS -> "Atmos"
             AudioSpatialKind.DTS_X -> "DTS:X"
             null -> null
-        }?.takeUnless { name.contains(it) }
+        }?.takeUnless { name.contains(it, ignoreCase = true) }
         return listOfNotNull(name, channelLabel(strings, channels), suffix).joinToString(" ")
     }
 
-    private fun formatMbps(bitRate: Int, locale: Locale): String = String.format(locale, "%.1f MBPS", bitRate / 1_000_000.0)
+    private fun formatMbps(bitRate: Int?, locale: Locale): String? =
+        bitRate?.takeIf { it > 0 }?.let { String.format(locale, "%.1f Mbps", it / 1_000_000.0) }
 
     /** The video and audio streams the capsule labels: the first video, the default (else first) audio. */
-    private fun capsuleStreams(detail: ItemDetail): Pair<MediaStreamInfo?, MediaStreamInfo?> {
-        val video = detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.VIDEO }
-        val audio = detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.AUDIO && it.isDefault }
-            ?: detail.mediaStreams.firstOrNull { it.streamType == MediaStreamKind.AUDIO }
-        return video to audio
-    }
+    private fun capsuleStreams(streams: List<MediaStreamInfo>): Pair<MediaStreamInfo?, MediaStreamInfo?> =
+        streams.firstOrNull { it.streamType == MediaStreamKind.VIDEO } to playingAudio(streams, index = null)
 
-    private fun upperOrNull(codec: String?): String? = codec?.takeIf { it.isNotBlank() }?.uppercase()
+    private fun bitDepthLabel(video: MediaStreamInfo?): String? = video?.bitDepth?.let { "$it-bit" }
+
+    internal fun upperOrNull(codec: String?): String? = codec?.takeIf { it.isNotBlank() }?.uppercase()
 
     /**
      * docs/11 item 1's field order: RESOLUTION │ VIDEO CODEC │ BIT DEPTH │ HDR │ AUDIO(+ch) │
@@ -431,22 +434,16 @@ object DetailFormatting {
      * placeholdered.
      */
     fun specStripFields(strings: UiStrings, detail: ItemDetail, locale: Locale = AppLocale.format): List<SpecField> {
-        val (video, audio) = capsuleStreams(detail)
-        val out = mutableListOf<SpecField>()
-        resolutionLabel(video?.width, video?.height)?.let { out += SpecField(it, classify(it)) }
-        upperOrNull(video?.codec)?.let { out += SpecField(it, classify(it)) }
-        video?.bitDepth?.let {
-            val value = "$it-BIT"
-            out += SpecField(value, classify(value))
-        }
-        hdrLabel(video?.videoRange, video?.videoRangeType)?.let { out += SpecField(it, classify(it)) }
-        audioLabel(strings, audio?.codec, audio?.channels, audio?.audioSpatial)?.let { out += SpecField(it, classify(it)) }
-        video?.bitRate?.takeIf { it > 0 }?.let {
-            val value = formatMbps(it, locale)
-            out += SpecField(value, classify(value))
-        }
-        containerLabel(detail.container)?.let { out += SpecField(it, classify(it)) }
-        return out
+        val (video, audio) = capsuleStreams(detail.mediaStreams)
+        return listOfNotNull(
+            resolutionLabel(video?.width, video?.height),
+            video?.codec?.takeIf { it.isNotBlank() },
+            bitDepthLabel(video),
+            hdrLabel(video?.videoRange, video?.videoRangeType),
+            audioLabel(strings, audio?.codec, audio?.channels, audio?.audioSpatial),
+            formatMbps(video?.bitRate, locale),
+            containerLabel(detail.container),
+        ).map { it.uppercase() }.map { SpecField(it, classify(it)) }
     }
 
     /**
@@ -455,12 +452,17 @@ object DetailFormatting {
      * move them. `X` is the failing property as the capsule already labels it, omitted when the
      * stream doesn't carry it (the stream info has no level).
      */
-    fun playabilityField(strings: UiStrings, detail: ItemDetail, locale: Locale = AppLocale.format): SpecField? {
+    fun playabilityField(
+        strings: UiStrings,
+        verdict: Playability,
+        streams: List<MediaStreamInfo>,
+        locale: Locale = AppLocale.format,
+    ): SpecField? {
         fun cell(plain: Int, withReason: Int, reason: PlayabilityReason?, value: String?, weight: SpecWeight): SpecField {
-            val label = reason?.let { playabilityReasonLabel(strings, detail, it, value, locale) }
+            val label = reason?.let { playabilityReasonLabel(strings, streams, it, value, locale)?.uppercase() }
             return SpecField(if (label == null) strings.get(plain) else strings.get(withReason, label), weight)
         }
-        return when (val verdict = detail.playability) {
+        return when (verdict) {
             Playability.DirectPlay -> SpecField(strings.get(R.string.detail_playability_direct_play), SpecWeight.NOTABLE)
             is Playability.WillTranscode -> cell(
                 R.string.detail_playability_will_transcode, R.string.detail_playability_will_transcode_reason,
@@ -474,16 +476,136 @@ object DetailFormatting {
         }
     }
 
-    /** docs/18 §6: [value] is the judged version's own fact; a resolution miss names one axis, so the label reads the page's video. */
-    private fun playabilityReasonLabel(strings: UiStrings, detail: ItemDetail, reason: PlayabilityReason, value: String?, locale: Locale): String? =
+    /** docs/18 §6: [value] is the judged version's own fact; a resolution miss names one axis, so the label reads the video in [streams]. */
+    private fun playabilityReasonLabel(
+        strings: UiStrings,
+        streams: List<MediaStreamInfo>,
+        reason: PlayabilityReason,
+        value: String?,
+        locale: Locale,
+    ): String? =
         when (reason) {
             PlayabilityReason.VIDEO_CODEC, PlayabilityReason.VIDEO_PROFILE, PlayabilityReason.AUDIO_CODEC -> upperOrNull(value)
             PlayabilityReason.VIDEO_LEVEL -> null
-            PlayabilityReason.RESOLUTION -> capsuleStreams(detail).first?.let { resolutionLabel(it.width, it.height) }
+            PlayabilityReason.RESOLUTION -> capsuleStreams(streams).first?.let { resolutionLabel(it.width, it.height) }
             PlayabilityReason.VIDEO_RANGE -> value?.let { hdrLabel(null, it) ?: upperOrNull(it) }
-            PlayabilityReason.VIDEO_BITRATE -> value?.toIntOrNull()?.takeIf { it > 0 }?.let { formatMbps(it, locale) }
+            PlayabilityReason.VIDEO_BITRATE -> formatMbps(value?.toIntOrNull(), locale)
             PlayabilityReason.NO_SERVER_TRANSCODING -> strings.get(R.string.detail_playability_no_server_transcoding)
         }
+
+    // docs/07 Several versions: the picker. Every string is mixed case; the panel upper-cases its mono lines.
+
+    /** A picker row; [fact] tells it from the rows that would read the same. Never a file or server name. */
+    data class VersionLine(val headline: String, val sound: String = "", val fact: String? = null)
+
+    /** One block of the focused version's details; [more] sums up what [lines] leave out. */
+    data class VersionSection(val label: String, val lines: List<String>, val more: String? = null)
+
+    /** How many rows the picker shows at once, and how many sound tracks its details list. */
+    const val VERSION_WINDOW = 4
+    private const val VERSION_TRACKS = 3
+
+    /** The picker's rows out of view above and below, once [focused] moved the list that hid [above]. */
+    fun versionWindow(above: Int, focused: Int, count: Int): Pair<Int, Int> {
+        val first = above.coerceIn(focused - VERSION_WINDOW + 1, focused)
+        return first to (count - first - VERSION_WINDOW).coerceAtLeast(0)
+    }
+
+    fun versionHeading(strings: UiStrings, versions: List<VersionRow>, fromStart: Boolean): String {
+        val count = strings.plural(R.plurals.version_picker_count, versions.size, versions.size)
+        val spots = versions.mapNotNull { it.resumeTicks }.filter { it > 0L && !fromStart }
+        val at = PlaybackTimeFormat.format((spots.firstOrNull() ?: return count) / 10_000)
+        if (spots.size == versions.size) return strings.get(R.string.version_picker_resume, count, at)
+        return strings.plural(R.plurals.version_picker_some_resume, spots.size, count, spots.size, at)
+    }
+
+    /** Rows with the same picture and sound add the first of length, codec and size that differs among them. */
+    fun versionLines(strings: UiStrings, versions: List<VersionRow>): List<VersionLine> {
+        val lines = versions.map { version ->
+            val (video, audio) = capsuleStreams(version.streams)
+            if (version.streams.isEmpty()) {
+                VersionLine(strings.get(R.string.version_picker_unanalysed), fact = formatFileSize(version.sizeBytes))
+            } else {
+                VersionLine(pictureLabels(video).joinToString(" "), trackLabels(strings, audio).joinToString(" "))
+            }
+        }
+        val facts = listOf<(VersionRow) -> String?>(
+            { version -> version.runtimeTicks?.let { CardFormatting.formatRuntime(strings, it) } },
+            { upperOrNull(capsuleStreams(it.streams).first?.codec) },
+            { formatFileSize(it.sizeBytes) },
+        )
+        return lines.mapIndexed { index, line ->
+            val alike = versions.filterIndexed { other, _ -> lines[other] == line }
+            val telling = facts.firstOrNull { fact -> alike.mapNotNull(fact).distinct().size > 1 }
+            line.copy(fact = line.fact ?: telling?.invoke(versions[index]))
+        }
+    }
+
+    fun versionDetails(strings: UiStrings, version: VersionRow, locale: Locale = AppLocale.format): List<VersionSection> {
+        val file = VersionSection(
+            strings.get(R.string.version_picker_file),
+            listOfNotNull(
+                listOfNotNull(containerLabel(version.container), formatMbps(version.bitrate, locale), formatFileSize(version.sizeBytes, locale))
+                    .joinToString(THIN_SEPARATOR).ifEmpty { null },
+            ),
+        )
+        if (version.streams.isEmpty()) {
+            val lines = listOf(R.string.version_picker_unanalysed_details, R.string.version_picker_unanalysed_plays).map { strings.get(it) }
+            return listOf(VersionSection(strings.get(R.string.version_picker_unanalysed), lines), file)
+        }
+        val (video, main) = capsuleStreams(version.streams)
+        val codec = listOfNotNull(upperOrNull(video?.codec), bitDepthLabel(video)).joinToString(" ").ifEmpty { null }
+        val picture = pictureLabels(video) + listOfNotNull(codec, version.runtimeTicks?.let { CardFormatting.formatRuntime(strings, it) })
+        val others = version.streams.filter { it.streamType == MediaStreamKind.AUDIO && it !== main }
+        val tracks = listOfNotNull(main) + others
+        val hidden = tracks.drop(VERSION_TRACKS)
+        val sound = tracks.take(VERSION_TRACKS).map { track ->
+            (trackLabels(strings, track) + listOfNotNull(track.title?.takeIf { track !== main && it.isNotBlank() })).joinToString(THIN_SEPARATOR)
+        }
+        val none = listOf(strings.get(R.string.version_picker_none))
+        val subtitles = version.streams.filter { it.streamType == MediaStreamKind.SUBTITLE }
+        val kinds = subtitles.groupBy { it.isTextSubtitle }.toSortedMap(reverseOrder()).map { (text, streams) ->
+            languageList(strings, strings.get(if (text) R.string.version_picker_text else R.string.version_picker_image), streams)
+        }
+        return listOf(
+            VersionSection(strings.get(R.string.version_picker_picture), listOf(picture.joinToString(THIN_SEPARATOR))),
+            VersionSection(
+                strings.plural(R.plurals.version_picker_sound, tracks.size, tracks.size),
+                sound.ifEmpty { none },
+                hidden.ifEmpty { null }?.let { languageList(strings, "+" + strings.get(R.string.version_picker_more, it.size), it) },
+            ),
+            VersionSection(
+                strings.get(R.string.version_picker_subtitles, subtitles.size),
+                kinds.ifEmpty { none },
+            ),
+            file,
+        )
+    }
+
+    /** What Play does with this version, worded as the page's capsule, and that it starts over; empty when neither is known. */
+    fun versionStatus(strings: UiStrings, version: VersionRow, fromStart: Boolean): List<SpecField> = listOfNotNull(
+        playabilityField(strings, version.playability, version.streams),
+        SpecField(strings.get(R.string.version_picker_starts_over), SpecWeight.NOTABLE).takeIf { version.resumeTicks == 0L && !fromStart },
+    )
+
+    private fun pictureLabels(video: MediaStreamInfo?): List<String> = listOfNotNull(
+        resolutionLabel(video?.width, video?.height),
+        hdrLabel(video?.videoRange, video?.videoRangeType) ?: video?.videoRange?.takeIf { it == "SDR" },
+    )
+
+    /** `[English, TrueHD Atmos]`: DTS-HD only shows in the profile, and an object-based mix has no channel count to name. */
+    private fun trackLabels(strings: UiStrings, audio: MediaStreamInfo?): List<String> {
+        val codec = audio?.profile?.takeIf { it.startsWith("DTS-HD") }?.substringBefore(" +")
+            ?: upperOrNull(audio?.codec)?.replace("TRUEHD", "TrueHD")
+        val label = audioLabel(strings, codec, audio?.channels.takeIf { audio?.audioSpatial == null }, audio?.audioSpatial)
+        return listOfNotNull(TrackChoiceText.languageName(audio?.language, AppLocale.text), label)
+    }
+
+    /** `"Text: English, Spanish"`, the [label] alone when no stream names its language. */
+    private fun languageList(strings: UiStrings, label: String, streams: List<MediaStreamInfo>): String {
+        val names = streams.mapNotNull { TrackChoiceText.languageName(it.language, AppLocale.text) }.distinct()
+        return if (names.isEmpty()) label else strings.get(R.string.version_picker_list, label, names.joinToString(", "))
+    }
 
     // docs/11 tier 2 item 9: cast row.
 
@@ -561,7 +683,7 @@ object DetailFormatting {
     /** A tighter separator than [META_SEPARATOR]: micro card-level text rather than a hero's header
      * meta line.
      */
-    private const val THIN_SEPARATOR = " · "
+    const val THIN_SEPARATOR = " · "
 
     /** Joins with [separator], dropping whichever half is missing. */
     private fun join(first: String?, second: String?, separator: String): String? =
@@ -596,12 +718,12 @@ object DetailFormatting {
     /** §2 item 2's Episode header line as constituent parts -- docs/19 §1.5's [ItemBoundaryLine]
      * needs individual items to drop trailing ones whole.
      */
-    fun episodeHeaderItems(strings: UiStrings, productionYear: Int?, runtimeTicks: Long?, officialRating: String?, genres: List<String>): List<String> {
+    fun episodeHeaderItems(strings: UiStrings, productionYear: Int?, runtimeTicks: Long?, versionCount: Int?, officialRating: String?, genres: List<String>): List<String> {
         val yearPart = productionYear?.toString()
         val runtimePart = runtimeTicks?.let { CardFormatting.formatRuntime(strings, it) }
         val ratingPart = officialRating?.takeIf { it.isNotBlank() }
         val genrePart = genres.filter { it.isNotBlank() }.takeIf { it.isNotEmpty() }?.joinToString(", ")
-        return listOfNotNull(yearPart, runtimePart, ratingPart, genrePart)
+        return listOfNotNull(yearPart, runtimePart, CardFormatting.versionCount(strings, versionCount), ratingPart, genrePart)
     }
 
     /**
@@ -783,7 +905,7 @@ object DetailFormatting {
         if (detail == null) {
             emptyList()
         } else {
-            specStripFields(strings, detail) + extraFields + listOfNotNull(playabilityField(strings, detail))
+            specStripFields(strings, detail) + extraFields + listOfNotNull(playabilityField(strings, detail.playability, detail.mediaStreams))
         }
 
     // docs/19 §1.5 panel-open reflow: pure arithmetic backing [ItemBoundaryLine] and DetailScreen's

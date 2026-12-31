@@ -23,6 +23,7 @@ import uniffi.jellybeam_core.ExtraItem
 import uniffi.jellybeam_core.ItemDetail
 import uniffi.jellybeam_core.Playability
 import uniffi.jellybeam_core.RemoteTrailer
+import uniffi.jellybeam_core.VersionRow
 
 private val strings = ResourceUiStrings.default
 
@@ -371,6 +372,22 @@ class DetailExtrasViewModelTest {
 
     private fun DetailViewModel.loadedIds(): List<String> =
         (extrasState() as ExtrasState.Loaded).entries.map { (it as ExtraEntry.Local).item.id }
+
+    /** docs/07 Several versions: the row hands the page's own title over and closes the menu. */
+    @Test
+    fun `Play another version opens the picker for the page's title`() = runTest {
+        val chosen = mutableListOf<String>()
+        val rows = List(2) { VersionRow("v$it", "Name $it", emptyList(), null, null, null, null, Playability.Unknown, false, null) }
+        val gateway = gatewayWith(testItemDetail("movie-1", rows))
+        withDetailViewModel(DetailViewModel(gateway, movie, strings, Random.Default, SettingsStore(gateway, backgroundScope), { false }, { chosen += it })) { viewModel ->
+            viewModel.openMenu()
+            assertTrue(viewModel.state.value.menu!!.model.groups.flatMap { it.rows }.any { it.action == MenuAction.PlayAnotherVersion })
+            viewModel.runAction(MenuAction.PlayAnotherVersion)
+
+            assertEquals(listOf("movie-1"), chosen)
+            assertNull(viewModel.state.value.menu)
+        }
+    }
 
     // -- idle cost ----------------------------------------------------------------
 

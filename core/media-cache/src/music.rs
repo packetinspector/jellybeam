@@ -906,7 +906,7 @@ mod tests {
             .into_iter()
             .map(|v| serde_json::from_value(v).expect("dto"))
             .collect();
-        apply_upsert_items_scoped(&mut conn, &dtos, Some(VIEW)).expect("seed");
+        apply_upsert_items_scoped(&mut conn, &dtos, Some(VIEW), false).expect("seed");
         (dir, conn)
     }
 
@@ -931,7 +931,7 @@ mod tests {
         );
         gained["AlbumNormalizationGain"] = json!(-7.5);
         let dto: BaseItemDto = serde_json::from_value(gained).expect("dto");
-        apply_upsert_items_scoped(&mut conn, &[dto], Some(VIEW)).expect("upsert");
+        apply_upsert_items_scoped(&mut conn, &[dto], Some(VIEW), false).expect("upsert");
         assert!(has_normalization_gain(&conn).expect("query"));
     }
 
@@ -1042,7 +1042,7 @@ mod tests {
         let mut movie = json!({ "Id": id(401), "Name": "Film", "Type": "Movie", "ParentId": VIEW });
         movie["AlbumArtists"] = json!([pair(TEST_BAND, "Test Band")]);
         let dto: BaseItemDto = serde_json::from_value(movie).expect("dto");
-        apply_upsert_items_scoped(&mut conn, &[dto], Some(VIEW)).expect("upsert");
+        apply_upsert_items_scoped(&mut conn, &[dto], Some(VIEW), false).expect("upsert");
         let film = crate::query::card_by_id(&conn, &id(401)).expect("film");
         assert_eq!((film.album_artist_id, film.play_count), (None, 0));
     }

@@ -39,6 +39,8 @@ sealed interface MenuAction {
 
     data class PlayNextUnwatched(val targetId: String, val subtext: String?) : MenuAction
     data class PlayFromBeginning(val targetId: String) : MenuAction
+    /** docs/07 Several versions: opens the picker for the page's own title. */
+    data object PlayAnotherVersion : MenuAction
     data class PlayRandom(val count: Int) : MenuAction
     /** docs/28 §1: opens the lobby holding [targetId], with its resume position for the host's Start choice. */
     data class WatchTogether(val targetId: String, val resumeTicks: Long) : MenuAction
@@ -86,6 +88,8 @@ data class MenuInput(
     val highlightedSeasonNumber: Int? = null,
     /** [extrasAvailable]'s answer; gates the [MenuAction.Extras] row. */
     val extrasAvailable: Boolean = false,
+    /** Whether the title has several versions; gates the [MenuAction.PlayAnotherVersion] row. */
+    val severalVersions: Boolean = false,
 )
 
 /**
@@ -243,6 +247,7 @@ private fun buildPlaybackRows(strings: UiStrings, input: MenuInput, counts: Scop
         if (action is DetailFormatting.PrimaryAction.Playable && action.hasProgress) {
             rows += MenuRow(MenuAction.PlayFromBeginning(action.targetId), strings.get(R.string.detail_menu_play_from_beginning), null)
         }
+        if (input.severalVersions) rows += MenuRow(MenuAction.PlayAnotherVersion, strings.get(R.string.detail_menu_play_another_version), null)
     }
     // docs/28 §1: the group plays what Play would, so it exists only with a playable target.
     val action = input.primaryAction

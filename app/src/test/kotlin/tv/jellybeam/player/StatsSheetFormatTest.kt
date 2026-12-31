@@ -119,7 +119,7 @@ class StatsSheetFormatTest {
             stream(MediaStreamKind.AUDIO, isDefault = default).copy(index = i)
         }
         val d = detail(mediaStreams = streams)
-        assertEquals(listOf(2, 1, 1), listOf(2, null, 9).map { playingAudio(d, it)?.index })
+        assertEquals(listOf(2, 1, 1), listOf(2, null, 9).map { playingAudio(d.mediaStreams, it)?.index })
     }
 
     // docs/18-playback-quality.md §3: "Transcoding · <transcode_reason>" once playMethod flips.

@@ -216,7 +216,7 @@ private fun OpenRowPanel(row: BoardRow, button: Int, focused: Boolean, env: QvEn
         RowPoster(row, env, frame.posterWidth, Modifier.offset(0.px, FRAME_MARGIN.px))
         Column(Modifier.offset(frame.titleX.px, frame.titleY.px).width((MAP_X - frame.titleX - 32).px), verticalArrangement = Arrangement.spacedBy(2.px)) {
             QvText(row.item.titleOf(row), archivo(32, JellybeamTheme.Panna, FontWeight.Bold).copy(lineHeight = 40.pxSp))
-            QuickViewFormatting.factLine(strings, row.fact, row.item)?.let { QvText(it, archivo(24, JellybeamTheme.Panna2).copy(lineHeight = 30.pxSp)) }
+            CardFormatting.withVersions(strings, QuickViewFormatting.factLine(strings, row.fact, row.item), row.item)?.let { QvText(it, archivo(24, JellybeamTheme.Panna2).copy(lineHeight = 30.pxSp)) }
         }
         row.seasonMap?.let { SeasonMapBlock(it, strings) }
         Column(Modifier.offset(MAP_X.px, (frame.stripTop - CARET_AREA).px).width(STRIP_WIDTH.px), verticalArrangement = Arrangement.spacedBy(8.px)) {

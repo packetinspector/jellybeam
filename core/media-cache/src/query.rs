@@ -9,8 +9,9 @@ use rusqlite::{params, Connection, Row};
 
 use crate::{
     CardRow, Decade, GridCounts, GridFilters, GridGroup, GridSort, GridSortField, LibraryCounts,
-    NewKind, PlayedSeries, QuickList, RuntimeBand, SeasonEpisodeCounts, SeriesFacts, ShuffleKind,
-    ShuffleSource, ShuffleSourceRef, Sort, StatusFilter, WatchedFilter, FAVORITES_VIEW_ID,
+    NewKind, PlayItem, PlayedSeries, QuickList, RuntimeBand, SeasonEpisodeCounts, SeriesFacts,
+    ShuffleKind, ShuffleSource, ShuffleSourceRef, Sort, StatusFilter, WatchedFilter,
+    FAVORITES_VIEW_ID,
 };
 
 /// The item types a favorite can be shown as (people, music and playlists are left out).
@@ -64,7 +65,9 @@ pub(crate) const CARD_COLUMNS: &str = concat!(
      has_lyrics, album_primary_tag, normalization_gain, album_normalization_gain, play_count, \
      CASE WHEN items.item_type IN ('Audio','MusicAlbum') THEN (SELECT ia.artist_id \
      FROM item_artists ia WHERE ia.item_id = items.id AND ia.role = 0 AND ia.ord = 0) END, \
-     media_type"
+     media_type, version_count, \
+     CASE WHEN items.active_version_id IS NOT NULL THEN (SELECT v.name FROM versions v \
+     WHERE v.version_id = items.active_version_id) END"
 );
 
 /// Joins `CardRow::artists` in the `CARD_COLUMNS` subquery; a server name never holds it.
@@ -123,6 +126,8 @@ pub(crate) fn row_to_card(row: &Row<'_>) -> rusqlite::Result<CardRow> {
         play_count: crate::count_u32(row.get::<_, i64>(36)?),
         album_artist_id: row.get(37)?,
         media_type: row.get(38)?,
+        version_count: row.get(39)?,
+        version_name: row.get(40)?,
     })
 }
 
@@ -867,6 +872,17 @@ pub(crate) fn any_episode(conn: &Connection, ids: &[String]) -> bool {
         .unwrap_or(false)
 }
 
+/// docs/07 Several versions: the title `id` belongs to, itself or through `versions`.
+pub(crate) fn title_of(conn: &Connection, id: &str) -> Option<String> {
+    conn.prepare_cached(
+        "SELECT id FROM items WHERE id = ?1 AND version_count IS NOT NULL
+         UNION ALL SELECT id FROM versions JOIN items ON id = title_id
+         WHERE version_id = ?2 AND version_count IS NOT NULL LIMIT 1",
+    )
+    .and_then(|mut stmt| stmt.query_row([id, &crate::version_id(id)], |row| row.get(0)))
+    .ok()
+}
+
 /// "Next Up" isn't derivable from indexed columns alone; the sync engine mirrors
 /// `/Shows/NextUp`'s ordered id list into `meta.next_up_ids`, and this resolves those ids
 /// back to rows (primary-key lookup, not a scan), preserving server order.
@@ -1063,7 +1079,7 @@ pub(crate) fn card_by_id(conn: &Connection, id: &str) -> Option<CardRow> {
 const ITEM_COLUMNS: &str = concat!(
     "id, dto, played, playback_position_ticks, play_count, is_favorite, ",
     unplayed_count_sql!(),
-    ", last_played_date"
+    ", last_played_date, runtime_ticks"
 );
 
 /// `writer::apply_local_user_data`/`writer::apply_user_data` both patch the dedicated
@@ -1078,6 +1094,8 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Option<(String, BaseItemDto)
         return Ok(None);
     };
     let last_played_date: Option<String> = row.get(7)?;
+    // docs/07 Several versions: one length everywhere, the active version's.
+    dto.run_time_ticks = row.get(8)?;
     let user_data = dto.user_data.get_or_insert_default();
     user_data.played = Some(row.get(2)?);
     user_data.playback_position_ticks = Some(row.get(3)?);
@@ -1094,6 +1112,20 @@ pub(crate) fn item(conn: &Connection, id: &str) -> Option<BaseItemDto> {
         .and_then(|mut stmt| stmt.query_row([id], item_from_row))
         .ok()?
         .map(|(_, dto)| dto)
+}
+
+/// [`item`] with its active version (docs/07 Several versions).
+pub(crate) fn play_item(conn: &Connection, id: &str) -> Option<PlayItem> {
+    let sql = format!("SELECT {ITEM_COLUMNS}, active_version_id FROM items WHERE id = ?1");
+    let read = conn
+        .prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.query_row([id], |row| Ok((item_from_row(row)?, row.get(9)?))));
+    let (found, active_version_id) = read.ok()?;
+    let (_, dto) = found?;
+    Some(PlayItem {
+        dto,
+        active_version_id,
+    })
 }
 
 /// Batch form of [`item`]. SQLite has a default 999-parameter limit, so this splits any
@@ -2031,12 +2063,13 @@ mod tests {
             &mut conn,
             &[item_dto(&series, "Series", None, BaseItemKind::Series)],
             Some("shows"),
+            false,
         )
         .expect("insert series");
         let mut ep = item_dto(&uuid_n(2), "S1E1", Some(&series), BaseItemKind::Episode);
         ep.series_id = Some(uuid::Uuid::parse_str(&series).expect("uuid"));
         ep.date_created = Some("2024-06-01T00:00:00Z".parse().expect("date"));
-        apply_upsert_items_scoped(&mut conn, &[ep], Some("shows")).expect("insert episode");
+        apply_upsert_items_scoped(&mut conn, &[ep], Some("shows"), false).expect("insert episode");
 
         let fallback = latest(&conn, "shows", 10, true, false);
         let widened = latest(&conn, "shows", 10, true, true);
@@ -2832,12 +2865,14 @@ mod tests {
             &mut conn,
             &[item_dto(&uuid_n(1), "A Movie", None, BaseItemKind::Movie)],
             Some("lib1"),
+            false,
         )
         .expect("insert");
         apply_upsert_items_scoped(
             &mut conn,
             &[item_dto(&uuid_n(2), "A Series", None, BaseItemKind::Series)],
             Some("lib1"),
+            false,
         )
         .expect("insert");
 
@@ -2865,12 +2900,14 @@ mod tests {
             &mut conn,
             &[item_dto(&uuid_n(1), "Movie A", None, BaseItemKind::Movie)],
             Some("library-a"),
+            false,
         )
         .expect("insert");
         apply_upsert_items_scoped(
             &mut conn,
             &[item_dto(&uuid_n(2), "Movie B", None, BaseItemKind::Movie)],
             Some("library-b"),
+            false,
         )
         .expect("insert");
 
@@ -2940,7 +2977,8 @@ mod tests {
             rating: None,
         });
         let unwatched = item_dto(&uuid_n(2), "Unwatched Movie", None, BaseItemKind::Movie);
-        apply_upsert_items_scoped(&mut conn, &[watched, unwatched], Some("lib1")).expect("insert");
+        apply_upsert_items_scoped(&mut conn, &[watched, unwatched], Some("lib1"), false)
+            .expect("insert");
 
         let with_watched = latest(&conn, "lib1", 10, false, false);
         assert_eq!(
@@ -2973,7 +3011,7 @@ mod tests {
         let mut virtual_movie = item_dto(&uuid_n(1), "Announced Movie", None, BaseItemKind::Movie);
         virtual_movie.location_type = Some(jellyfin_api::models::LocationType::Virtual);
         let real_movie = item_dto(&uuid_n(2), "Real Movie", None, BaseItemKind::Movie);
-        apply_upsert_items_scoped(&mut conn, &[virtual_movie, real_movie], Some("lib1"))
+        apply_upsert_items_scoped(&mut conn, &[virtual_movie, real_movie], Some("lib1"), false)
             .expect("insert");
 
         let rows = latest(&conn, "lib1", 10, false, false);
@@ -3004,6 +3042,7 @@ mod tests {
                 item_dto(&series_b, "Series B", None, BaseItemKind::Series),
             ],
             Some("shows"),
+            false,
         )
         .expect("insert series");
 
@@ -3017,7 +3056,7 @@ mod tests {
         ep_b1.series_id = Some(uuid::Uuid::parse_str(&series_b).expect("uuid"));
         ep_b1.date_created = Some("2024-03-01T00:00:00Z".parse().expect("date"));
 
-        apply_upsert_items_scoped(&mut conn, &[ep_a1, ep_a2, ep_b1], Some("shows"))
+        apply_upsert_items_scoped(&mut conn, &[ep_a1, ep_a2, ep_b1], Some("shows"), false)
             .expect("insert episodes");
 
         let rows = latest(&conn, "shows", 10, false, false);
@@ -3049,6 +3088,7 @@ mod tests {
                 item_dto(&series_b, "Real Series", None, BaseItemKind::Series),
             ],
             Some("shows"),
+            false,
         )
         .expect("insert series");
 
@@ -3062,7 +3102,7 @@ mod tests {
         ep_b_real.series_id = Some(uuid::Uuid::parse_str(&series_b).expect("uuid"));
         ep_b_real.date_created = Some("2024-01-01T00:00:00Z".parse().expect("date"));
 
-        apply_upsert_items_scoped(&mut conn, &[ep_a_virtual, ep_b_real], Some("shows"))
+        apply_upsert_items_scoped(&mut conn, &[ep_a_virtual, ep_b_real], Some("shows"), false)
             .expect("insert episodes");
 
         let rows = latest(&conn, "shows", 10, false, false);
@@ -3095,6 +3135,7 @@ mod tests {
                 item_dto(&series_b, "Series B", None, BaseItemKind::Series),
             ],
             Some("shows"),
+            false,
         )
         .expect("insert series");
 
@@ -3128,7 +3169,7 @@ mod tests {
         ep_b2.date_created = Some("2024-03-01T00:00:00Z".parse().expect("date"));
         // ep_b2 left unwatched.
 
-        apply_upsert_items_scoped(&mut conn, &[ep_a1, ep_b1, ep_b2], Some("shows"))
+        apply_upsert_items_scoped(&mut conn, &[ep_a1, ep_b1, ep_b2], Some("shows"), false)
             .expect("insert episodes");
 
         let with_watched = latest(&conn, "shows", 10, false, false);
@@ -3254,7 +3295,7 @@ mod tests {
             "sanity check: a freshly-synced item starts with no resume position"
         );
 
-        apply_local_user_data(&mut conn, &id, 12_345, None).expect("apply");
+        apply_local_user_data(&mut conn, &id, 12_345, None, None, false).expect("apply");
 
         let dto = item(&conn, &id).expect("found");
         assert_eq!(
@@ -3355,7 +3396,8 @@ mod tests {
         let mut dto = item_dto(&id, "Distinctive Name", None, BaseItemKind::Movie);
         dto.genres = vec!["Noir".to_string(), "Sci-Fi".to_string()];
         apply_upsert_items(&mut conn, &[dto]).expect("insert");
-        apply_local_user_data(&mut conn, &id, 54_321, Some(true)).expect("apply user data");
+        apply_local_user_data(&mut conn, &id, 54_321, Some(true), None, false)
+            .expect("apply user data");
 
         let via_item = item(&conn, &id).expect("item() found row");
         let via_items = items(&conn, std::slice::from_ref(&id))
@@ -4350,7 +4392,8 @@ mod tests {
             30 * 10_000_000,
             120 * MIN,
         );
-        apply_upsert_items_scoped(&mut conn, &[credits, early], Some("mov")).expect("movies");
+        apply_upsert_items_scoped(&mut conn, &[credits, early], Some("mov"), false)
+            .expect("movies");
 
         let series_done = uuid_n(3);
         let series_open = uuid_n(4);
@@ -4373,6 +4416,7 @@ mod tests {
                 ep_open,
             ],
             Some("shows"),
+            false,
         )
         .expect("shows");
 
@@ -4448,7 +4492,7 @@ mod tests {
             dtos.push(e);
             ids.push(id);
         }
-        apply_upsert_items_scoped(conn, &dtos, Some(view)).expect("insert");
+        apply_upsert_items_scoped(conn, &dtos, Some(view), false).expect("insert");
         (series, season, ids)
     }
 
@@ -4474,18 +4518,30 @@ mod tests {
             (Some(2), Some(2))
         );
 
-        apply_local_user_data(&mut conn, &eps[1], 0, Some(true)).expect("local stop");
+        apply_local_user_data(&mut conn, &eps[1], 0, Some(true), None, false).expect("local stop");
         assert_eq!(
             (count_of(&conn, &series), count_of(&conn, &season)),
             (Some(1), Some(1))
         );
 
-        crate::writer::apply_user_data(&mut conn, &[(eps[0].clone(), played_user_data(false))])
-            .expect("ws");
-        crate::writer::apply_user_data(&mut conn, &[(eps[1].clone(), played_user_data(false))])
-            .expect("ws");
-        crate::writer::apply_user_data(&mut conn, &[(eps[2].clone(), played_user_data(true))])
-            .expect("ws");
+        crate::writer::apply_user_data(
+            &mut conn,
+            &[(eps[0].clone(), played_user_data(false))],
+            false,
+        )
+        .expect("ws");
+        crate::writer::apply_user_data(
+            &mut conn,
+            &[(eps[1].clone(), played_user_data(false))],
+            false,
+        )
+        .expect("ws");
+        crate::writer::apply_user_data(
+            &mut conn,
+            &[(eps[2].clone(), played_user_data(true))],
+            false,
+        )
+        .expect("ws");
         assert_eq!(count_of(&conn, &series), Some(2));
         let grid = library_grid(&conn, &view, name_sort(), &no_filters(), 0, 10);
         assert_eq!(
@@ -4506,8 +4562,12 @@ mod tests {
         );
 
         for id in &eps[..3] {
-            crate::writer::apply_user_data(&mut conn, &[(id.clone(), played_user_data(true))])
-                .expect("ws");
+            crate::writer::apply_user_data(
+                &mut conn,
+                &[(id.clone(), played_user_data(true))],
+                false,
+            )
+            .expect("ws");
         }
         assert_eq!(
             count_of(&conn, &series),

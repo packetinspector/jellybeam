@@ -277,19 +277,29 @@ object CardFormatting {
         }
     }
 
+    /** docs/07 Several versions: [line], then the active version's name and how many versions there are; unchanged with one. */
+    fun withVersions(strings: UiStrings, line: String?, card: Card): String? {
+        val count = versionCount(strings, card.versionCount) ?: return line
+        return listOfNotNull(line, card.versionName, count).joinToString(" · ")
+    }
+
+    /** docs/07 Several versions: `"{n} versions"`, `null` with one or none known. */
+    fun versionCount(strings: UiStrings, count: Int?): String? =
+        count?.takeIf { it > 1 }?.let { strings.plural(R.plurals.version_picker_count, it, it) }
+
     /** Hero banner metadata line (docs/07 §1): `"S{s} E{e} · {runtime} · {year}"` for an episode,
-     * dropping missing parts; bare `"{year}"` otherwise.
+     * dropping missing parts; bare `"{year}"` otherwise; both [withVersions].
      */
     fun heroMetaLine(strings: UiStrings, card: Card): String? {
         if (card.itemType != "Episode") {
-            return card.productionYear?.toString()
+            return withVersions(strings, card.productionYear?.toString(), card)
         }
         val parts = listOfNotNull(
             seasonEpisodeLabel(strings, card.parentIndexNumber, card.indexNumber),
             card.runtimeTicks?.let { formatRuntime(strings, it) },
             card.productionYear?.toString(),
         )
-        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        return withVersions(strings, parts.takeIf { it.isNotEmpty() }?.joinToString(" · "), card)
     }
 
     /** Hero primary button state (docs/07 §1): "Resume" once progress exists, "Play" for unstarted

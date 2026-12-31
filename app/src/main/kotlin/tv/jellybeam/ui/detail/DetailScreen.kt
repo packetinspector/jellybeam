@@ -633,7 +633,7 @@ private fun EpisodeDetailScreen(
     val primaryAction = remember(strings, card) { DetailFormatting.resolvePrimaryAction(strings, card, null) }
     val hasResume = primaryAction is DetailFormatting.PrimaryAction.Playable && primaryAction.hasProgress
     val eyebrow = DetailFormatting.episodeEyebrow(strings, card.seriesName, card.parentIndexNumber, card.indexNumber)
-    val metaItems = DetailFormatting.episodeHeaderItems(strings, card.productionYear, card.runtimeTicks, detail?.officialRating, detail?.genres.orEmpty())
+    val metaItems = DetailFormatting.episodeHeaderItems(strings, card.productionYear, card.runtimeTicks, card.versionCount ?: detail?.versions?.size, detail?.officialRating, detail?.genres.orEmpty())
     // docs/17-mini-player.md §6: [card] is the live mirror card, so a resume/watched flip landing
     // after a PiP dismissal is reflected here; not `remember`ed at all.
     val remainingLabel = CardFormatting.remainingLabel(strings, card.runtimeTicks, card.positionTicks)
@@ -2062,14 +2062,14 @@ private fun frameBringIntoViewSpec(scrollState: ScrollState): BringIntoViewSpec 
 }
 
 /**
- * §4 item 4's metadata row: "{year} · {runtime}", a boxed rating badge, then up to 3 genre chips.
+ * §4 item 4's metadata row: "{year} · {runtime} · {n} versions", a boxed rating badge, then up to 3 genre chips.
  * The row keeps a genre chip's height while the chips load (docs/11 §Loading state), so their
  * arrival changes no height; each chip fades in on the shared region fade.
  */
 @Composable
 private fun MovieMetadataRow(card: Card, detail: ItemDetail?, detailLoaded: Boolean) {
     // Computed inline, not remembered, so a refreshed Card recomputes instead of staying stale.
-    val metaLine = DetailFormatting.movieMetaLine(rememberUiStrings(), card.productionYear, card.runtimeTicks)
+    val metaLine = DetailFormatting.movieMetaLine(rememberUiStrings(), card.productionYear, card.runtimeTicks, card.versionCount ?: detail?.versions?.size)
     val rating = detail?.officialRating?.takeIf { it.isNotBlank() }
     val genres = detail?.genres.orEmpty().filter { it.isNotBlank() }.take(3)
     val chipsShow = movieChipsShow(detailLoaded, rating != null, genres.size)
@@ -2647,7 +2647,7 @@ private fun PrimaryPillButton(
 }
 
 /** [DetailFormatting.SpecWeight]'s tier colors -- one place, so a call site never picks. */
-private fun specWeightColor(weight: DetailFormatting.SpecWeight, bestInClass: Color): Color = when (weight) {
+internal fun specWeightColor(weight: DetailFormatting.SpecWeight, bestInClass: Color): Color = when (weight) {
     DetailFormatting.SpecWeight.BASELINE -> JellybeamTheme.Grigio
     DetailFormatting.SpecWeight.NOTABLE -> JellybeamTheme.Panna
     DetailFormatting.SpecWeight.BEST_IN_CLASS -> bestInClass

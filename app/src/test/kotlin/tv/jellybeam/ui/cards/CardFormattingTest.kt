@@ -446,6 +446,19 @@ class CardFormattingTest {
         assertEquals("S3 E9 · 45m · 2024", CardFormatting.heroMetaLine(strings, card))
     }
 
+    /** docs/07 Several versions: the count, after the active version's name when it is known; nothing with one version. */
+    @Test
+    fun `a line names the active version and the count`() {
+        val movie = testCard(productionYear = 2019, versionCount = 4)
+        assertEquals("2019 · 4 versions", CardFormatting.heroMetaLine(strings, movie))
+        assertEquals("2019 · Remux · 4 versions", CardFormatting.heroMetaLine(strings, movie.copy(versionName = "Remux")))
+        val episode = testCard(itemType = "Episode", indexNumber = 9, versionCount = 2, versionName = "4K")
+        assertEquals("E9 · 4K · 2 versions", CardFormatting.heroMetaLine(strings, episode))
+        assertEquals("4 versions", CardFormatting.withVersions(strings, null, movie))
+        assertEquals("line", CardFormatting.withVersions(strings, "line", testCard()))
+        assertNull(CardFormatting.withVersions(strings, null, testCard()))
+    }
+
     @Test
     fun `hero meta line drops missing parts for an episode`() {
         val card = testCard(itemType = "Episode", indexNumber = 9, runtimeTicks = null, productionYear = null)

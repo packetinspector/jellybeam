@@ -100,7 +100,7 @@ stream profile, from there; its last cell says what Play will do on this TV:
 DIRECT PLAY, WILL TRANSCODE (with the reason, e.g. AV1) or, in amber, WON'T
 PLAY (AV1) when the Quality mode is Direct Play or the server doesn't allow
 this user to transcode, judged against the same device profile the server is
-sent, any version counting, docs/18 §6 -- and a fixed-width cast row whose
+sent, for the version the other cells describe, docs/18 §6 -- and a fixed-width cast row whose
 names and characters wrap to two lines before they truncate --
 nothing overlaps however long the title, synopsis, or a cast name runs, and
 nothing moves while the page loads: each region still waiting on its data -- eyebrow,
@@ -493,6 +493,19 @@ rejects prompts too, even while the app sits idle; the screen underneath
 is left alone while the prompt is up; Seerr's own sign-in failures never
 trigger it.
 <!-- verified: core/ffi/src/device_id.rs for_server; core/ffi/src/object.rs client_identity/saved_identity, install_authenticated_session, reauthorization_account; core/jellyfin-api/src/lib.rs JellyfinClient::check; app/src/main/kotlin/tv/jellybeam/data/CoreGateway.kt ffi()/noteCoreFailure; data/CoreExceptions.kt routesToReauthorization; player/PlaybackActivity.kt AuthorizationRecoveryCoordinator; MainActivity.kt authorizationRecoveryCoordinator collector, checkSession; core/ffi/src/object.rs validate_session, bus_reauthorization_locked, ChangeListener::on_unauthorized -->
+
+**Several versions of one title** — on Jellyfin 12 a movie or episode with several versions
+shows once in Continue Watching and Next Up, and Play resumes the version last watched, at its
+spot. A longer or shorter cut shows its own progress and time left, and counts as watched at its
+own end (docs/07 Several versions). Play asks which version when none is active (always on 10.11,
+which never names one): each row says picture and sound, and the focused one lists its tracks,
+subtitles, length, size, file name, whether it plays directly and whether it starts over; the
+··· menu's "Play another version" asks any time. Looking and backing out never touch what is playing.
+Home, QuickView and the library readout name the active version and the count ("Remux · 4 versions"),
+the title's page shows the count after its year and length, and the active version's length, tracks
+and size, scrub previews are the playing version's, and the next episode plays the version of the
+same name.
+<!-- verified: app/src/main/kotlin/tv/jellybeam/player/VersionPrompt.kt; ui/detail/DetailActionPanel.kt VersionPickerPanel; ui/cards/CardFormatting.kt withVersions, versionCount; ui/detail/DetailFormatting.kt movieMetaLine, episodeHeaderItems; core/ffi/src/object.rs must_ask, starts_at, needs_version_choice; core/media-cache/src/writer.rs write_version_spots, apply_set_versions; core/media-cache/src/sync.rs resolve_titles, learn_versions, resume_refresher; core/media-cache/src/query.rs play_item; core/ffi/src/object.rs negotiate_admitted, played_version, build_preload_cache, open_begin, describe_version, followed_name, trickplay_tile_url -->
 
 **Server compatibility** — support floor 10.11; the server's version is
 captured from `/System/Info/Public` at sign-in and persisted on the

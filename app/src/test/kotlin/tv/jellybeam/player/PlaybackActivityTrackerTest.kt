@@ -325,17 +325,6 @@ class PlaybackActivityTrackerTest {
         assertEquals(listOf(Req(2, Req.Kind.Play("item-c"), Req.Origin.InApp)), host.started)
     }
 
-    /** docs/17 §3: an in-app Play is a request to the process's owner, not a direct Activity start. */
-    @Test
-    fun `an in-app launch arrives at the owner as an in-app request`() {
-        val tracker = PlaybackActivityTracker()
-        fun waiting() = (tracker.state.value.request as PlayerFlow.Request.Waiting).req
-        PlaybackActivity.launch("item-a", startFromBeginning = true, tracker = tracker)
-        assertEquals(Req(1, Req.Kind.Play("item-a", Req.Start.Beginning), Req.Origin.InApp), waiting())
-        PlaybackActivity.launch("item-b", tracker = tracker)
-        assertEquals(Req(2, Req.Kind.Play("item-b", Req.Start.Resume), Req.Origin.InApp), waiting())
-    }
-
     /** A host whose platform call runs later, as the update owner may defer it; [runDeferred] runs each start the owner still confirms. */
     private class DeferringHost(private val tracker: PlaybackActivityTracker) {
         private val pending = mutableListOf<Req<Req.Kind.Play>>()

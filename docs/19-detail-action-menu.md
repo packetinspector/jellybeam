@@ -50,7 +50,7 @@ Decisions, where the design was left open:
 | Group | Movie | Series | Season scope | Episode |
 |---|---|---|---|---|
 | This title | Mark as watched `NEVER PLAYED` *or* Mark as unwatched · Add to / Remove from favorites | Mark series as watched `N EPISODES` · Mark series as unwatched `N EPISODES` · favorite | Mark season as watched `N EPISODES` · Mark season as unwatched `N EPISODES` · favorite `SERIES` | Mark as watched `NEVER PLAYED` *or* unwatched · favorite |
-| Playback | Play from the beginning · Watch together · Trailers & extras `▸` | Play next unwatched `E8`/`S2 E6` · Play from the beginning · Play something random `FROM N` · Watch together · Trailers & extras `▸` | Play next unwatched `E{n}` · Play something random `FROM N` · Watch together · Trailers & extras `▸` (the series') | Play from the beginning · Watch together · Trailers & extras `▸` |
+| Playback | Play from the beginning · Play another version · Watch together · Trailers & extras `▸` | Play next unwatched `E8`/`S2 E6` · Play from the beginning · Play something random `FROM N` · Watch together · Trailers & extras `▸` | Play next unwatched `E{n}` · Play something random `FROM N` · Watch together · Trailers & extras `▸` (the series') | Play from the beginning · Play another version · Watch together · Trailers & extras `▸` |
 | Library | Add to collection `▸` · Refresh metadata | Add to collection `▸` · Refresh metadata | Refresh metadata `SERIES` | Go to series · Add to collection `▸` · Refresh metadata |
 
 `NEVER PLAYED` appears on the single-item Mark as watched row only when the
@@ -74,6 +74,7 @@ fetch on open):
 | Go to series | episode with a known `seriesId`; opens the series page (`DetailFormatting.seriesCardFrom`). Label `Go to series` with the series name as trailing subtext, verbatim, not re-cased. |
 | Add to collection | movie, series, episode; the session collections list is non-empty. Absent in season scope and while the list is unknown or empty. |
 | Refresh metadata | the signed-in user is an administrator (`isAdministrator()`, cached per session). |
+| Play another version | Movie, Episode: the server lists several versions (docs/07 Several versions). Closes the menu and opens the picker. |
 | Trailers & extras | from the detail record's counts alone (§1.6): Movie: local trailers + openable remote trailers > 1, or any special feature (the pill plays the first trailer). Series, season scope, Episode: any of the three. Never on a collection. |
 
 A collection (BoxSet) page (docs/11 §Collection) uses the same table with

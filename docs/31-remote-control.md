@@ -112,6 +112,8 @@ become optional initial picks.
   `prepare_playback` with `TrackRequest?`.
 - They feed TrackChoice's first pick as if the viewer had chosen them in the
   picker (docs/18 §3.1).
+- On the item already on screen, a `MediaSourceId` of another version is a new
+  play; the playing one, however spelled, never reloads.
 - A hint never forces a transcode the viewer's own pick would not
   (Direct Play is the default).
 

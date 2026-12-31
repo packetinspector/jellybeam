@@ -93,6 +93,11 @@ CREATE TABLE IF NOT EXISTS items (
     album_normalization_gain REAL,
     -- `MediaType` verbatim: a Playlist card opens the music page only when it is "Audio".
     media_type TEXT,
+    -- docs/07 Several versions: NULL for a one-version title. `runtime_ticks` is the active
+    -- version's length, or the title's own, which is also kept here.
+    version_count INTEGER,
+    active_version_id TEXT,
+    own_runtime_ticks INTEGER,
     dto BLOB NOT NULL,
     -- Local write clock (unix millis): the stale-write guard of the favorites and user-state
     -- sweeps, an index tiebreaker; not server-meaningful, so user-facing lists don't sort by it.
@@ -182,6 +187,14 @@ CREATE TABLE IF NOT EXISTS item_artists (
     PRIMARY KEY (item_id, role, ord)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_item_artists_artist ON item_artists(artist_id, role, item_id);
+
+-- docs/07 Several versions: which title a version belongs to; trusted only through a join to a
+-- title whose `version_count` is set.
+CREATE TABLE IF NOT EXISTS versions (
+    version_id TEXT PRIMARY KEY,
+    title_id TEXT NOT NULL,
+    name TEXT NOT NULL
+);
 "#;
 
 fn db_err(e: impl std::fmt::Display) -> CacheError {
@@ -229,12 +242,19 @@ fn harden_db_perms(path: &Path) {
 fn harden_db_perms(_path: &Path) {}
 
 /// Opens the mirror at `path`, dropping and recreating it if `schema_version` doesn't match
-/// (or can't be read — disposable cache). Returns the prepared connection and whether
+/// (or can't be read — disposable cache), or if `grouped` (the server lists a title once however
+/// many versions it has) isn't what the mirror was built for. Returns the prepared connection and whether
 /// `items` was empty (drives whether the sync engine needs a full initial sync).
-pub(crate) fn open_and_prepare(path: &Path) -> Result<(Connection, bool), CacheError> {
+pub(crate) fn open_and_prepare(
+    path: &Path,
+    grouped: bool,
+) -> Result<(Connection, bool), CacheError> {
     if path.exists() {
         let mismatched = match Connection::open(path) {
-            Ok(probe) => read_schema_version(&probe) != Some(SCHEMA_VERSION),
+            Ok(probe) => {
+                read_schema_version(&probe) != Some(SCHEMA_VERSION)
+                    || read_meta(&probe, "grouped") != Some(grouped.to_string())
+            }
             Err(_) => true,
         };
         if mismatched {
@@ -256,9 +276,9 @@ pub(crate) fn open_and_prepare(path: &Path) -> Result<(Connection, bool), CacheE
     harden_db_perms(path);
     conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
     conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1), ('grouped', ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [SCHEMA_VERSION.to_string()],
+        [SCHEMA_VERSION.to_string(), grouped.to_string()],
     )
     .map_err(db_err)?;
 
@@ -506,7 +526,7 @@ pub(crate) fn built_index_groups(conn: &Connection) -> u8 {
 pub(crate) fn open_test_db() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("mirror.db");
-    let (conn, _) = open_and_prepare(&path).expect("open");
+    let (conn, _) = open_and_prepare(&path, false).expect("open");
     (dir, conn)
 }
 
@@ -518,7 +538,7 @@ mod tests {
     fn favorite_indexes_come_free_on_a_fresh_mirror_and_wait_on_a_populated_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
-        let (conn, _) = open_and_prepare(&path).expect("open");
+        let (conn, _) = open_and_prepare(&path, false).expect("open");
         assert!(
             IndexGroup::Favorites.is_built(&conn),
             "a fresh mirror gets them at open"
@@ -544,7 +564,7 @@ mod tests {
         )
         .expect("drop");
         drop(conn);
-        let (conn, _) = open_and_prepare(&path).expect("reopen");
+        let (conn, _) = open_and_prepare(&path, false).expect("reopen");
         assert!(
             !IndexGroup::Favorites.is_built(&conn),
             "a populated mirror defers the build"
@@ -628,7 +648,7 @@ mod tests {
     fn fresh_open_creates_schema_and_reports_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
-        let (conn, empty) = open_and_prepare(&path).expect("open");
+        let (conn, empty) = open_and_prepare(&path, false).expect("open");
         assert!(empty);
         assert_eq!(read_schema_version(&conn), Some(SCHEMA_VERSION));
     }
@@ -640,7 +660,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
-        let (_conn, _) = open_and_prepare(&path).expect("open");
+        let (_conn, _) = open_and_prepare(&path, false).expect("open");
         let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600, "mirror.db must be owner-only");
         // WAL mode created these sidecars; whichever exist must be 0600 too.
@@ -659,14 +679,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
         {
-            let (conn, _) = open_and_prepare(&path).expect("open");
+            let (conn, _) = open_and_prepare(&path, false).expect("open");
             conn.execute(
                 "INSERT INTO items (id, item_type, dto, updated_at) VALUES ('x', 'Movie', '{}', 0)",
                 [],
             )
             .expect("insert");
         }
-        let (_conn, empty) = open_and_prepare(&path).expect("reopen");
+        let (_conn, empty) = open_and_prepare(&path, false).expect("reopen");
         assert!(
             !empty,
             "existing row should survive a reopen at the same schema version"
@@ -678,7 +698,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
         {
-            let (conn, _) = open_and_prepare(&path).expect("open");
+            let (conn, _) = open_and_prepare(&path, false).expect("open");
             conn.execute(
                 "INSERT INTO items (id, item_type, dto, updated_at) VALUES ('x', 'Movie', '{}', 0)",
                 [],
@@ -686,7 +706,7 @@ mod tests {
             .expect("insert");
             upsert_meta(&conn, "schema_version", "999").expect("bump version");
         }
-        let (_conn, empty) = open_and_prepare(&path).expect("reopen after mismatch");
+        let (_conn, empty) = open_and_prepare(&path, false).expect("reopen after mismatch");
         assert!(
             empty,
             "version mismatch must drop and rebuild, losing prior rows"
@@ -703,7 +723,7 @@ mod tests {
             conn.execute("CREATE TABLE unrelated (x INTEGER)", [])
                 .expect("create");
         }
-        let (_conn, empty) = open_and_prepare(&path).expect("open despite garbage file");
+        let (_conn, empty) = open_and_prepare(&path, false).expect("open despite garbage file");
         assert!(empty);
     }
 }

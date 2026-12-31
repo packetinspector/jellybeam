@@ -3,14 +3,27 @@
 //! flows through here, so there's no interleaving hazard).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 
 use jellyfin_api::models::{BaseItemDto, UserItemDataDto};
+use jellyfin_core::PlayedVersion;
 
 use crate::rows::{extract_columns, search_text, to_dto_bytes, SearchText};
 use crate::{MirrorChange, ViewRow};
+
+/// Which server list a guarded write applies (docs/07 Several versions).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ListKind {
+    /// `complete`: every title in progress is in the list, so one that isn't has no spot.
+    Resume {
+        complete: bool,
+    },
+    NextUp,
+}
 
 pub(crate) enum WriteCmd {
     #[cfg(test)]
@@ -69,6 +82,7 @@ pub(crate) enum WriteCmd {
         item_id: String,
         position_ticks: i64,
         played: Option<bool>,
+        version: Option<PlayedVersion>,
     },
     /// docs/feature-dev/music-design-brief.md §1.2: a song started playing; see
     /// [`apply_local_audio_play`].
@@ -101,15 +115,20 @@ pub(crate) enum WriteCmd {
         ids: Vec<String>,
         since: i64,
     },
-    /// docs/07 Watch state: one guarded transaction for a sweep; only `resume` rows may insert,
+    /// docs/07 Watch state: one guarded transaction for a sweep; only `list` rows may insert,
     /// and a row is written only if `updated_at` < `since_ms` and its id is outside `skip`.
     ApplyUserState {
         dtos: Vec<BaseItemDto>,
-        resume: Vec<BaseItemDto>,
+        list: Vec<BaseItemDto>,
+        kind: ListKind,
+        titles: HashMap<String, String>,
         since_ms: i64,
         skip: HashSet<String>,
         reply: oneshot::Sender<Option<Vec<String>>>,
     },
+    /// docs/07 Several versions: stores the `(id, name)` of a title's versions; replies whether any
+    /// was new or moved.
+    SetVersions(String, Vec<(String, String)>, oneshot::Sender<bool>),
     /// Builds one deferred [`crate::schema::IndexGroup`]; replies whether it succeeded.
     BuildIndexGroup(crate::schema::IndexGroup, oneshot::Sender<bool>),
     /// Fired after enqueueing a batch the caller wants to know completed; commands are
@@ -128,11 +147,18 @@ impl WriterHandle {
     pub(crate) fn spawn(
         conn: Connection,
         changes: broadcast::Sender<MirrorChange>,
+        grouped: bool,
+        versions: Arc<AtomicBool>,
+        resume_requested: Arc<Notify>,
     ) -> std::io::Result<Self> {
+        let seen = crate::schema::read_meta(&conn, "versions").is_some();
+        if seen {
+            versions.store(true, Ordering::Release);
+        }
         let (tx, rx) = mpsc::channel(256);
         std::thread::Builder::new()
             .name("mirror-writer".to_string())
-            .spawn(move || run(conn, rx, changes))?;
+            .spawn(move || run(conn, rx, changes, grouped, seen, versions, resume_requested))?;
         Ok(Self { tx })
     }
 
@@ -234,11 +260,13 @@ impl WriterHandle {
         item_id: String,
         position_ticks: i64,
         played: Option<bool>,
+        version: Option<PlayedVersion>,
     ) {
         self.send(WriteCmd::ApplyLocalUserData {
             item_id,
             position_ticks,
             played,
+            version,
         })
         .await;
     }
@@ -273,23 +301,39 @@ impl WriterHandle {
     pub(crate) async fn apply_user_state(
         &self,
         dtos: Vec<BaseItemDto>,
-        resume: Vec<BaseItemDto>,
+        list: Vec<BaseItemDto>,
+        kind: ListKind,
+        titles: HashMap<String, String>,
         since_ms: i64,
         skip: HashSet<String>,
     ) -> Option<Vec<String>> {
-        if dtos.is_empty() && resume.is_empty() {
+        if dtos.is_empty() && list.is_empty() && kind != (ListKind::Resume { complete: true }) {
             return Some(Vec::new());
         }
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ApplyUserState {
             dtos,
-            resume,
+            list,
+            kind,
+            titles,
             since_ms,
             skip,
             reply: tx,
         })
         .await;
         rx.await.ok().flatten()
+    }
+
+    /// See [`WriteCmd::SetVersions`].
+    pub(crate) async fn set_versions(
+        &self,
+        title_id: String,
+        sources: Vec<(String, String)>,
+    ) -> bool {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::SetVersions(title_id, sources, tx))
+            .await;
+        rx.await.unwrap_or(false)
     }
 
     /// See [`WriteCmd::BuildIndexGroup`].
@@ -345,12 +389,32 @@ pub(crate) fn run(
     mut conn: Connection,
     mut rx: mpsc::Receiver<WriteCmd>,
     changes: broadcast::Sender<MirrorChange>,
+    grouped: bool,
+    // This mirror's own, unlike `versions`, which every account shares.
+    mut seen: bool,
+    versions: Arc<AtomicBool>,
+    resume_requested: Arc<Notify>,
 ) {
     // Sticky: a failed SQLite mutation means later successful commands must not make an
     // acknowledgement green again.
     let mut writer_healthy = true;
     let upserted = |ids, library_id| {
         let _ = changes.send(MirrorChange::Upserted { ids, library_id });
+    };
+    // docs/07 Several versions: whether a batch takes the versioned writes. The first title that
+    // needs them turns them on for good and asks for the Continue Watching pass that places its spot.
+    let mut versioned = |conn: &Connection, batch: &[&[BaseItemDto]]| {
+        if !seen && batch.iter().copied().flatten().any(crate::has_versions) {
+            if let Err(e) = crate::schema::upsert_meta(conn, "versions", "1") {
+                tracing::error!(error = %e, "failed to write meta");
+            }
+            seen = true;
+            versions.store(true, Ordering::Release);
+            if grouped {
+                resume_requested.notify_one();
+            }
+        }
+        grouped && seen
     };
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
@@ -382,9 +446,10 @@ pub(crate) fn run(
                 library_id,
                 reply,
             } => {
+                let multi = versioned(&conn, &[&items]);
                 let ids = changed_ids(
                     &mut writer_healthy,
-                    apply_upsert_items_scoped(&mut conn, &items, library_id.as_deref()),
+                    apply_upsert_items_scoped(&mut conn, &items, library_id.as_deref(), multi),
                     |e| tracing::error!(error = %e, "failed to upsert items"),
                 );
                 if let Some(reply) = reply {
@@ -441,21 +506,36 @@ pub(crate) fn run(
                 }
             }
             WriteCmd::ApplyUserData(updates) => {
+                let multi = versioned(&conn, &[]);
                 if let Some(ids) = changed_ids(
                     &mut writer_healthy,
-                    apply_user_data(&mut conn, &updates),
+                    apply_user_data(&mut conn, &updates, multi),
                     |e| tracing::error!(error = %e, "failed to apply user data changes"),
                 ) {
                     upserted(with_parent_ids(&conn, ids), None);
+                }
+                // The event carries only a title's own spot, never the version it was watched in.
+                let several = |id| crate::query::title_of(&conn, id).is_some();
+                if multi && updates.iter().any(|(id, _)| several(id)) {
+                    resume_requested.notify_one();
                 }
             }
             WriteCmd::ApplyLocalUserData {
                 item_id,
                 position_ticks,
                 played,
+                version,
             } => {
-                let result = apply_local_user_data(&mut conn, &item_id, position_ticks, played)
-                    .map(|id| id.into_iter().collect::<Vec<_>>());
+                let multi = versioned(&conn, &[]);
+                let result = apply_local_user_data(
+                    &mut conn,
+                    &item_id,
+                    position_ticks,
+                    played,
+                    version.as_ref(),
+                    multi,
+                )
+                .map(|id| id.into_iter().collect::<Vec<_>>());
                 if let Some(ids) = changed_ids(
                     &mut writer_healthy,
                     result,
@@ -518,12 +598,16 @@ pub(crate) fn run(
             }
             WriteCmd::ApplyUserState {
                 dtos,
-                resume,
+                list,
+                kind,
+                titles,
                 since_ms,
                 skip,
                 reply,
             } => {
-                let result = apply_user_state(&mut conn, &dtos, &resume, since_ms, &skip);
+                let titles = versioned(&conn, &[&dtos, &list]).then_some(&titles);
+                let result =
+                    apply_user_state(&mut conn, &dtos, &list, kind, titles, since_ms, &skip);
                 let _ = reply.send(result.as_ref().ok().map(|write| write.moved.clone()));
                 // Every written row: the delta that follows finds a new title or art already stored
                 // and says nothing.
@@ -534,6 +618,14 @@ pub(crate) fn run(
                 if let Some(ids) = ids {
                     upserted(ids, None);
                 }
+            }
+            WriteCmd::SetVersions(title_id, sources, reply) => {
+                let placed = apply_set_versions(&conn, &title_id, &sources);
+                if let Err(e) = &placed {
+                    tracing::error!(error = %e, "failed to store a title's versions");
+                    writer_healthy = false;
+                }
+                let _ = reply.send(placed.unwrap_or(false));
             }
             WriteCmd::BuildIndexGroup(group, reply) => {
                 let result = group.build(&conn);
@@ -744,7 +836,7 @@ pub(crate) fn apply_upsert_items(
     conn: &mut Connection,
     items: &[BaseItemDto],
 ) -> rusqlite::Result<Vec<String>> {
-    apply_upsert_items_scoped(conn, items, None)
+    apply_upsert_items_scoped(conn, items, None, false)
 }
 
 /// `(rowid, dto, library_id, parent_id)` of a row already in `items`, read before an upsert
@@ -763,7 +855,7 @@ fn view_ids(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<HashSet<String>>
 /// Mirrors `UPSERT_ITEM_SQL`'s `parent_id` CASE outside SQL: an incoming view id always wins
 /// (a genuine library move); otherwise an already-flattened view id already stored survives a
 /// raw, un-flattened incoming `ParentId` (e.g. Resume/NextUp handing back the physical folder
-/// id for an item the breadth walk already stamped onto its view, see `sync::sync_resume`'s
+/// id for an item the breadth walk already stamped onto its view, see `sync::sync_resume_guarded`'s
 /// doc comment). Used to resolve what the persisted row's `parent_id` will actually become, so
 /// the no-op comparison below -- and the stored DTO blob itself -- agree with the column
 /// instead of a browse-flatten looking like a real change forever after.
@@ -788,29 +880,49 @@ pub(crate) fn apply_upsert_items_scoped(
     conn: &mut Connection,
     items: &[BaseItemDto],
     library_id: Option<&str>,
+    multi: bool,
 ) -> rusqlite::Result<Vec<String>> {
     let tx = conn.transaction()?;
-    let upserted = upsert_items_in_tx(&tx, items, library_id, false)?;
+    let upserted = upsert_items_in_tx(&tx, items, library_id, false, multi)?;
     tx.commit()?;
     Ok(upserted)
 }
 
 /// The body of [`apply_upsert_items_scoped`] on a caller-owned transaction, so
-/// [`apply_user_state`] shares the exact column path instead of forking it.
+/// [`apply_user_state`] shares the exact column path instead of forking it. `multi`: docs/07
+/// Several versions, the mirror holds such titles, whose spot no item answer may write.
 fn upsert_items_in_tx<'a>(
     tx: &rusqlite::Transaction<'_>,
     items: impl IntoIterator<Item = &'a BaseItemDto>,
     library_id: Option<&str>,
     heal_watch_state: bool,
+    multi: bool,
 ) -> rusqlite::Result<Vec<String>> {
     let views = view_ids(tx)?;
     let items = items.into_iter();
     let mut upserted = Vec::with_capacity(items.size_hint().0);
     for item in items {
-        let Some(cols) = extract_columns(item) else {
+        let Some(mut cols) = extract_columns(item) else {
             tracing::warn!("skipping item with no id");
             continue;
         };
+        let versions = item.media_source_count.filter(|n| multi && *n > 1);
+        let held = versions.map(|_| read_user_data(tx, &cols.id));
+        let held = held.transpose()?.flatten();
+        let own_length = versions.and(cols.runtime_ticks);
+        if versions.is_some() {
+            cols.playback_position_ticks = None;
+            let active = "SELECT runtime_ticks FROM items WHERE id = ?1 AND (version_count = ?2
+                 OR playback_position_ticks > 0) AND active_version_id != replace(id, '-', '')";
+            cols.runtime_ticks = tx
+                .prepare_cached(active)?
+                .query_row(params![cols.id, versions], |row| row.get(0))
+                .optional()?
+                .unwrap_or(own_length);
+        }
+        if let Some((_, held)) = held.as_ref().filter(|(_, held)| held.position_ticks > 0) {
+            cols.last_played_date = held.last_played_date.clone();
+        }
 
         // Per-item statements come from the connection's statement cache: preparing them per
         // item would dominate a page write.
@@ -878,7 +990,11 @@ fn upsert_items_in_tx<'a>(
             }
         }
 
-        let now = now_millis();
+        // With several versions the stamp says when the spot was last written, so it stays.
+        let now = match versions {
+            Some(_) => held.map_or(0, |(stamp, _)| stamp),
+            None => now_millis(),
+        };
 
         let rowid: i64 = tx.prepare_cached(UPSERT_ITEM_SQL)?.query_row(
             params![
@@ -933,6 +1049,22 @@ fn upsert_items_in_tx<'a>(
             ],
             |row| row.get(0),
         )?;
+
+        if multi {
+            // A spot stored while the title had one version was that version's.
+            let recount = "UPDATE items SET version_count = ?2, own_runtime_ticks = ?4,
+                    active_version_id = CASE WHEN ?2 IS NULL THEN NULL
+                        WHEN version_count IS NULL AND playback_position_ticks > 0 THEN ?3
+                        WHEN version_count = ?2 OR playback_position_ticks > 0
+                            THEN active_version_id END
+                 WHERE id = ?1 AND (version_count, own_runtime_ticks) IS NOT (?2, ?4)";
+            let values = params![cols.id, versions, crate::version_id(&cols.id), own_length];
+            // Its versions may have moved to another title, so they are placed anew.
+            if tx.prepare_cached(recount)?.execute(values)? > 0 {
+                tx.prepare_cached("DELETE FROM versions WHERE title_id = ?1")?
+                    .execute([&cols.id])?;
+            }
+        }
 
         if let Some((old_rowid, old_blob, _, _)) = old {
             debug_assert_eq!(
@@ -1018,18 +1150,109 @@ fn read_user_data(
 }
 
 /// What [`apply_user_state`] did: the rows it wrote, which screens must re-read, and those of them
-/// whose [`UserDataCols`] moved or that `resume` inserted.
+/// whose [`UserDataCols`] moved or that the list inserted.
 #[derive(Default)]
 pub(crate) struct UserStateWrite {
     pub(crate) written: Vec<String>,
     pub(crate) moved: Vec<String>,
 }
 
-/// [`WriteCmd::ApplyUserState`].
+/// docs/07 Several versions: the one writer of a multi-version title's spot from a server list.
+/// Resume writes the spot with its version and length; Next Up picks a version only for a title with
+/// no spot and leaves the stamp, so it never shields the title from Resume. A complete Resume
+/// clears the titles it leaves out. Returns the changed titles.
+fn write_version_spots(
+    tx: &rusqlite::Transaction<'_>,
+    list: &[BaseItemDto],
+    kind: ListKind,
+    titles: &HashMap<String, String>,
+    since_ms: i64,
+    skip: &HashSet<String>,
+) -> rusqlite::Result<Vec<String>> {
+    let mut changed = Vec::new();
+    let mut keep = skip.clone();
+    for cols in list.iter().filter_map(extract_columns) {
+        let Some(title) = titles.get(&cols.id) else {
+            continue;
+        };
+        if !keep.insert(title.clone()) {
+            continue;
+        }
+        let (version, length) = (crate::version_id(&cols.id), cols.runtime_ticks);
+        let written = match kind {
+            ListKind::Resume { .. } => tx.execute(
+                "UPDATE items SET playback_position_ticks = ?3, active_version_id = ?4,
+                    runtime_ticks = COALESCE(?5, own_runtime_ticks), last_played_date = ?6,
+                    updated_at = ?7
+                 WHERE id = ?1 AND updated_at < ?2 AND (playback_position_ticks,
+                    active_version_id, runtime_ticks, last_played_date)
+                    IS NOT (?3, ?4, COALESCE(?5, own_runtime_ticks), ?6)",
+                params![
+                    title,
+                    since_ms,
+                    cols.playback_position_ticks.unwrap_or(0),
+                    version,
+                    length,
+                    cols.last_played_date,
+                    now_millis(),
+                ],
+            ),
+            ListKind::NextUp => tx.execute(
+                "UPDATE items SET active_version_id = ?3,
+                    runtime_ticks = COALESCE(?4, own_runtime_ticks)
+                 WHERE id = ?1 AND updated_at < ?2 AND playback_position_ticks = 0
+                    AND active_version_id IS NOT ?3",
+                params![title, since_ms, version, length],
+            ),
+        }?;
+        if written > 0 {
+            changed.push(title.clone());
+        }
+    }
+    if kind == (ListKind::Resume { complete: true }) {
+        let keep = serde_json::to_string(&keep).unwrap_or_default();
+        let cleared = tx
+            .prepare_cached(
+                "UPDATE items SET playback_position_ticks = 0, active_version_id = NULL,
+                    runtime_ticks = own_runtime_ticks, updated_at = ?1
+                 WHERE playback_position_ticks > 0 AND version_count IS NOT NULL
+                    AND updated_at < ?2 AND id NOT IN (SELECT value FROM json_each(?3))
+                 RETURNING id",
+            )?
+            .query_map(params![now_millis(), since_ms, keep], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        changed.extend(cleared);
+    }
+    Ok(changed)
+}
+
+/// [`WriteCmd::SetVersions`]: whether any was new, renamed or on another title.
+fn apply_set_versions(
+    conn: &Connection,
+    title_id: &str,
+    sources: &[(String, String)],
+) -> rusqlite::Result<bool> {
+    let mut placed = false;
+    for (id, name) in sources {
+        placed |= conn.execute(
+            "INSERT INTO versions (version_id, title_id, name) VALUES (?1, ?2, ?3)
+             ON CONFLICT(version_id) DO UPDATE SET title_id = excluded.title_id,
+                name = excluded.name
+             WHERE (title_id, name) IS NOT (excluded.title_id, excluded.name)",
+            [id, title_id, name],
+        )? > 0;
+    }
+    Ok(placed)
+}
+
+/// [`WriteCmd::ApplyUserState`]. `titles` is `Some` once the mirror holds titles with several
+/// versions; their list entries go through [`write_version_spots`] and never insert a row.
 pub(crate) fn apply_user_state(
     conn: &mut Connection,
     dtos: &[BaseItemDto],
-    resume: &[BaseItemDto],
+    list: &[BaseItemDto],
+    kind: ListKind,
+    titles: Option<&HashMap<String, String>>,
     since_ms: i64,
     skip: &HashSet<String>,
 ) -> rusqlite::Result<UserStateWrite> {
@@ -1037,11 +1260,12 @@ pub(crate) fn apply_user_state(
     let mut before: HashMap<String, UserDataCols> = HashMap::new();
     let mut inserts: HashSet<String> = HashSet::new();
     let mut accepted: Vec<&BaseItemDto> = Vec::new();
-    // `dtos` first: it is the later fetch, so it wins over `resume` for a shared id.
+    // `dtos` first: it is the later fetch, so it wins over `list` for a shared id.
     let candidates = dtos
         .iter()
         .map(|d| (d, false))
-        .chain(resume.iter().map(|d| (d, true)));
+        .chain(list.iter().map(|d| (d, true)))
+        .filter(|(d, listed)| !(*listed && titles.is_some() && crate::has_versions(d)));
     for (dto, may_insert) in candidates {
         let Some(id) = dto.id.map(|u| u.to_string()) else {
             continue;
@@ -1054,7 +1278,7 @@ pub(crate) fn apply_user_state(
             Some((_, cols)) => {
                 before.insert(id, cols);
             }
-            // A row gone since the plan (pruned, account cleared) stays gone unless `resume`
+            // A row gone since the plan (pruned, account cleared) stays gone unless the list
             // brings it: new items are otherwise breadth's job.
             None if may_insert => {
                 inserts.insert(id);
@@ -1063,7 +1287,7 @@ pub(crate) fn apply_user_state(
         }
         accepted.push(dto);
     }
-    let written = upsert_items_in_tx(&tx, accepted, None, true)?;
+    let mut written = upsert_items_in_tx(&tx, accepted, None, true, titles.is_some())?;
     let mut moved = Vec::new();
     for id in &written {
         let changed = match before.get(id) {
@@ -1073,6 +1297,11 @@ pub(crate) fn apply_user_state(
         if changed {
             moved.push(id.clone());
         }
+    }
+    if let Some(titles) = titles {
+        let spots = write_version_spots(&tx, list, kind, titles, since_ms, skip)?;
+        moved.extend(spots.iter().cloned());
+        written.extend(spots);
     }
     tx.commit()?;
     Ok(UserStateWrite { written, moved })
@@ -1334,14 +1563,34 @@ pub(crate) fn apply_set_favorite_ids(
 }
 
 /// `UserDataChanged` application: patches only the columns present in the event (
-/// §2), leaving everything else, including the blob, as is.
+/// §2), leaving everything else, including the blob, as is. A title with several versions (`multi`)
+/// keeps its spot, since the event carries only the title's own, until `played` flips and ends it.
 pub(crate) fn apply_user_data(
     conn: &mut Connection,
     updates: &[(String, UserItemDataDto)],
+    multi: bool,
 ) -> rusqlite::Result<Vec<String>> {
     let tx = conn.transaction()?;
     let mut touched = Vec::with_capacity(updates.len());
     for (item_id, data) in updates {
+        let mut spot = data.playback_position_ticks;
+        if multi {
+            let flips: Option<bool> = tx
+                .prepare_cached(
+                    "SELECT played != COALESCE(?2, played) FROM items
+                     WHERE id = ?1 AND version_count IS NOT NULL",
+                )?
+                .query_row(params![item_id, data.played], |row| row.get(0))
+                .optional()?;
+            if let Some(flips) = flips {
+                spot = flips.then_some(0);
+            }
+            if flips == Some(true) {
+                let clear = "UPDATE items SET active_version_id = NULL,
+                    runtime_ticks = own_runtime_ticks WHERE id = ?1";
+                tx.execute(clear, [item_id])?;
+            }
+        }
         let changed = tx.execute(
             "UPDATE items SET
                 played = COALESCE(?1, played),
@@ -1355,7 +1604,7 @@ pub(crate) fn apply_user_data(
              WHERE id = ?8",
             params![
                 data.played,
-                data.playback_position_ticks,
+                spot,
                 data.play_count,
                 data.is_favorite,
                 data.unplayed_item_count,
@@ -1462,13 +1711,16 @@ fn clamp_local_last_played_date(
     }
 }
 
-/// Optimistic local application of a watch-state report; see `resolve_played_position`.
+/// Optimistic local application of a watch-state report; see `resolve_played_position`. The spot
+/// and its end belong to `version` when the title has several (`multi`, docs/07 Several versions).
 /// Returns `None` if the mirror doesn't have this item.
 pub(crate) fn apply_local_user_data(
     conn: &mut Connection,
     item_id: &str,
     position_ticks: i64,
     played_override: Option<bool>,
+    version: Option<&PlayedVersion>,
+    multi: bool,
 ) -> rusqlite::Result<Option<String>> {
     let tx = conn.transaction()?;
     let existing: Option<(Option<i64>, bool, Option<String>)> = tx
@@ -1489,7 +1741,7 @@ pub(crate) fn apply_local_user_data(
     let (position_ticks, played) = resolve_played_position(
         position_ticks,
         played_override,
-        runtime_ticks,
+        version.map_or(runtime_ticks, |version| version.runtime_ticks),
         current_played,
     );
 
@@ -1503,6 +1755,20 @@ pub(crate) fn apply_local_user_data(
         "UPDATE items SET playback_position_ticks = ?1, played = ?2, last_played_date = ?3, updated_at = ?4 WHERE id = ?5",
         params![position_ticks, played, last_played_date, now_millis(), item_id],
     )?;
+    if multi {
+        // A finish and an own mark leave no version active.
+        let active = version.filter(|_| position_ticks > 0 || !played);
+        let length = active.and_then(|version| version.runtime_ticks);
+        tx.execute(
+            "UPDATE items SET active_version_id = ?2,
+                runtime_ticks = COALESCE(?3, own_runtime_ticks)
+             WHERE id = ?1 AND version_count IS NOT NULL",
+            params![item_id, active.map(|version| &version.id), length],
+        )?;
+        if let Some(PlayedVersion { id, name, .. }) = active.cloned() {
+            apply_set_versions(&tx, item_id, &[(id, name)])?;
+        }
+    }
     tx.commit()?;
     Ok(Some(item_id.to_string()))
 }
@@ -1543,10 +1809,11 @@ mod tests {
     async fn barrier_returns_only_after_earlier_commands_have_committed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
-        let (conn, _) = open_and_prepare(&path).expect("open");
+        let (conn, _) = open_and_prepare(&path, false).expect("open");
 
         let (changes, _changes_rx) = broadcast::channel(64);
-        let handle = WriterHandle::spawn(conn, changes).expect("spawn writer");
+        let handle = WriterHandle::spawn(conn, changes, false, <_>::default(), <_>::default())
+            .expect("spawn writer");
 
         let id = "e2f5a5f1-1a0b-4b3a-9c2e-000000000001";
         // A batch ahead of the position write, so the barrier has something to wait behind.
@@ -1556,7 +1823,7 @@ mod tests {
                 .await;
         }
         handle
-            .apply_local_user_data(id.to_string(), 4_200, None)
+            .apply_local_user_data(id.to_string(), 4_200, None, None)
             .await;
         handle.barrier().await;
 
@@ -1577,9 +1844,10 @@ mod tests {
     async fn a_stale_favorites_snapshot_never_undoes_a_newer_write() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
-        let (conn, _) = open_and_prepare(&path).expect("open");
+        let (conn, _) = open_and_prepare(&path, false).expect("open");
         let (changes, _changes_rx) = broadcast::channel(64);
-        let handle = WriterHandle::spawn(conn, changes).expect("spawn writer");
+        let handle = WriterHandle::spawn(conn, changes, false, <_>::default(), <_>::default())
+            .expect("spawn writer");
         let toggled = "e2f5a5f1-1a0b-4b3a-9c2e-000000000001";
         let upserted = "e2f5a5f1-1a0b-4b3a-9c2e-000000000002";
         handle
@@ -1633,11 +1901,12 @@ mod tests {
     async fn barrier_reports_a_failed_sqlite_transaction() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mirror.db");
-        let (conn, _) = open_and_prepare(&path).expect("open");
+        let (conn, _) = open_and_prepare(&path, false).expect("open");
         conn.execute("DROP TABLE meta", [])
             .expect("break meta writes");
         let (changes, _changes_rx) = broadcast::channel(8);
-        let handle = WriterHandle::spawn(conn, changes).expect("spawn writer");
+        let handle = WriterHandle::spawn(conn, changes, false, <_>::default(), <_>::default())
+            .expect("spawn writer");
 
         handle.set_meta("cursor", "advanced".into()).await;
         assert!(
@@ -1714,9 +1983,17 @@ mod tests {
             with_state(&old, BaseItemKind::Movie, true, 0, false),
             with_state(&new, BaseItemKind::Movie, true, 0, false),
         ];
-        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
-            .expect("test op")
-            .moved;
+        let changed = apply_user_state(
+            &mut conn,
+            &fetched,
+            &[],
+            ListKind::NextUp,
+            None,
+            SINCE,
+            &HashSet::new(),
+        )
+        .expect("test op")
+        .moved;
         assert_eq!(changed, vec![old.clone()]);
         assert!(played_of(&conn, &old));
         assert!(
@@ -1742,9 +2019,17 @@ mod tests {
             with_state(&b, BaseItemKind::Movie, true, 0, false),
         ];
         let skip: HashSet<String> = [a.clone()].into();
-        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &skip)
-            .expect("test op")
-            .moved;
+        let changed = apply_user_state(
+            &mut conn,
+            &fetched,
+            &[],
+            ListKind::NextUp,
+            None,
+            SINCE,
+            &skip,
+        )
+        .expect("test op")
+        .moved;
         assert_eq!(changed, vec![b.clone()]);
         assert!(
             !played_of(&conn, &a),
@@ -1758,9 +2043,17 @@ mod tests {
         let (_dir, mut conn) = open_test_db();
         let gone = uid(3);
         let fetched = [with_state(&gone, BaseItemKind::Movie, true, 0, false)];
-        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
-            .expect("test op")
-            .moved;
+        let changed = apply_user_state(
+            &mut conn,
+            &fetched,
+            &[],
+            ListKind::NextUp,
+            None,
+            SINCE,
+            &HashSet::new(),
+        )
+        .expect("test op")
+        .moved;
         assert!(changed.is_empty());
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM items WHERE id = ?1", [&gone], |r| {
@@ -1788,9 +2081,17 @@ mod tests {
             with_state(&ids[3], BaseItemKind::Movie, false, 4_200, false), // position
             with_state(&ids[4], BaseItemKind::Movie, false, 0, true),      // favorite
         ];
-        let mut changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
-            .expect("test op")
-            .moved;
+        let mut changed = apply_user_state(
+            &mut conn,
+            &fetched,
+            &[],
+            ListKind::NextUp,
+            None,
+            SINCE,
+            &HashSet::new(),
+        )
+        .expect("test op")
+        .moved;
         changed.sort();
         assert_eq!(changed, ids[2..].to_vec());
         let name: String = conn
@@ -1823,9 +2124,17 @@ mod tests {
             .expect("test op")
             .unplayed_item_count = Some(2);
         ep.user_data.as_mut().expect("test op").played = Some(true);
-        let mut changed = apply_user_state(&mut conn, &[parent, ep], &[], SINCE, &HashSet::new())
-            .expect("test op")
-            .moved;
+        let mut changed = apply_user_state(
+            &mut conn,
+            &[parent, ep],
+            &[],
+            ListKind::NextUp,
+            None,
+            SINCE,
+            &HashSet::new(),
+        )
+        .expect("test op")
+        .moved;
         changed.sort();
         assert_eq!(changed, vec![series.clone(), episode]);
         let count: Option<i64> = conn
@@ -1853,9 +2162,17 @@ mod tests {
             0,
         );
         let fetched = [with_state(&refetched, BaseItemKind::Movie, true, 0, true)];
-        let changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
-            .expect("test op")
-            .moved;
+        let changed = apply_user_state(
+            &mut conn,
+            &fetched,
+            &[],
+            ListKind::NextUp,
+            None,
+            SINCE,
+            &HashSet::new(),
+        )
+        .expect("test op")
+        .moved;
         assert_eq!(changed, vec![refetched.clone()]);
         let fav = |id: &str| -> bool {
             conn.query_row("SELECT is_favorite FROM items WHERE id = ?1", [id], |r| {
@@ -1895,9 +2212,17 @@ mod tests {
             watched(&dated, 1, &day(2)),
             watched(&same, 1, &day(1)),
         ];
-        let mut changed = apply_user_state(&mut conn, &fetched, &[], SINCE, &HashSet::new())
-            .expect("test op")
-            .moved;
+        let mut changed = apply_user_state(
+            &mut conn,
+            &fetched,
+            &[],
+            ListKind::NextUp,
+            None,
+            SINCE,
+            &HashSet::new(),
+        )
+        .expect("test op")
+        .moved;
         changed.sort();
         assert_eq!(changed, vec![counted, dated]);
     }
@@ -1933,6 +2258,8 @@ mod tests {
             &mut conn,
             &[partway(&refetched_only)],
             &resume,
+            ListKind::Resume { complete: false },
+            None,
             SINCE,
             &skip,
         )
@@ -1968,9 +2295,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn apply_user_state_command_replies_and_broadcasts() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (conn, _) = open_and_prepare(&dir.path().join("mirror.db")).expect("open");
+        let (conn, _) = open_and_prepare(&dir.path().join("mirror.db"), false).expect("open");
         let (changes, mut changes_rx) = broadcast::channel(64);
-        let handle = WriterHandle::spawn(conn, changes).expect("spawn writer");
+        let handle = WriterHandle::spawn(conn, changes, false, <_>::default(), <_>::default())
+            .expect("spawn writer");
         let id = uid(1);
         handle
             .upsert_items(vec![with_state(&id, BaseItemKind::Movie, false, 0, false)])
@@ -1982,6 +2310,8 @@ mod tests {
             .apply_user_state(
                 vec![with_state(&id, BaseItemKind::Movie, true, 0, false)],
                 Vec::new(),
+                ListKind::NextUp,
+                HashMap::new(),
                 since,
                 HashSet::new(),
             )
@@ -2111,9 +2441,9 @@ mod tests {
             ],
         )
         .expect("seed views");
-        apply_upsert_items_scoped(&mut conn, &[item(movie_id, "Movie")], Some("movies"))
+        apply_upsert_items_scoped(&mut conn, &[item(movie_id, "Movie")], Some("movies"), false)
             .expect("seed movie");
-        apply_upsert_items_scoped(&mut conn, &[item(show_id, "Show")], Some("shows"))
+        apply_upsert_items_scoped(&mut conn, &[item(show_id, "Show")], Some("shows"), false)
             .expect("seed show");
         assert_eq!(
             conn.query_row(
@@ -2186,7 +2516,8 @@ mod tests {
         let mut episode = item("e2f5a5f1-1a0b-4b3a-9c2e-000000000012", "Episode Gamma");
         episode.type_ = Some(BaseItemKind::Episode);
         episode.parent_id = Some(folder_uuid);
-        apply_upsert_items_scoped(&mut conn, &[ok, misfiled, episode], Some(view)).expect("upsert");
+        apply_upsert_items_scoped(&mut conn, &[ok, misfiled, episode], Some(view), false)
+            .expect("upsert");
 
         let healed = apply_flatten_root_parents(&mut conn, view, "Series").expect("heal");
         assert_eq!(
@@ -2246,7 +2577,8 @@ mod tests {
 
         let mut movie = item(id, "A Movie");
         movie.parent_id = Some(uuid::Uuid::parse_str(view).expect("uuid"));
-        apply_upsert_items_scoped(&mut conn, &[movie], Some(view)).expect("breadth-sync seed");
+        apply_upsert_items_scoped(&mut conn, &[movie], Some(view), false)
+            .expect("breadth-sync seed");
         assert_eq!(parent_of(&conn, id), view);
 
         // Simulates refresh_resume/refresh_next_up/BoxSet: plain upsert with the raw folder id.
@@ -2280,9 +2612,10 @@ mod tests {
         // before being handed to the writer (see `flatten_root_parents_in_place`).
         let mut movie = item(id, "A Movie");
         movie.parent_id = Some(uuid::Uuid::parse_str(view).expect("uuid"));
-        apply_upsert_items_scoped(&mut conn, &[movie], Some(view)).expect("breadth-sync seed");
+        apply_upsert_items_scoped(&mut conn, &[movie], Some(view), false)
+            .expect("breadth-sync seed");
 
-        // Simulates `sync_resume`/`refresh_next_up`: same item, server's raw un-flattened
+        // Simulates `sync_resume_guarded`/`refresh_next_up`: same item, server's raw un-flattened
         // folder id, no `library_id` attribution.
         let resume_shaped = || {
             let mut resumed = item(id, "A Movie");
@@ -2375,9 +2708,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn remove_items_broadcasts_only_ids_whose_row_was_actually_deleted() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (conn, _) = open_and_prepare(&dir.path().join("mirror.db")).expect("open");
+        let (conn, _) = open_and_prepare(&dir.path().join("mirror.db"), false).expect("open");
         let (changes, mut changes_rx) = broadcast::channel(8);
-        let handle = WriterHandle::spawn(conn, changes).expect("spawn writer");
+        let handle = WriterHandle::spawn(conn, changes, false, <_>::default(), <_>::default())
+            .expect("spawn writer");
 
         let phantom_id = "e2f5a5f1-1a0b-4b3a-9c2e-000000000030".to_string();
         handle.remove_items(vec![phantom_id]).await;
@@ -2426,12 +2760,13 @@ mod tests {
 
         let mut movie = item(id, "A Movie");
         movie.parent_id = Some(uuid::Uuid::parse_str(old_view).expect("uuid"));
-        apply_upsert_items_scoped(&mut conn, &[movie], Some(old_view)).expect("seed");
+        apply_upsert_items_scoped(&mut conn, &[movie], Some(old_view), false).expect("seed");
         assert_eq!(parent_of(&conn, id), old_view);
 
         let mut moved = item(id, "A Movie");
         moved.parent_id = Some(uuid::Uuid::parse_str(new_view).expect("uuid"));
-        apply_upsert_items_scoped(&mut conn, &[moved], Some(new_view)).expect("re-breadth-sync");
+        apply_upsert_items_scoped(&mut conn, &[moved], Some(new_view), false)
+            .expect("re-breadth-sync");
 
         assert_eq!(
             parent_of(&conn, id),
@@ -2454,7 +2789,7 @@ mod tests {
         let mut episode = item(id, "Episode 1");
         episode.type_ = Some(BaseItemKind::Episode);
         episode.parent_id = Some(uuid::Uuid::parse_str(season_a).expect("uuid"));
-        apply_upsert_items_scoped(&mut conn, &[episode], Some(view)).expect("seed");
+        apply_upsert_items_scoped(&mut conn, &[episode], Some(view), false).expect("seed");
         assert_eq!(parent_of(&conn, id), season_a);
 
         let mut re_seasoned = item(id, "Episode 1");
@@ -2597,11 +2932,12 @@ mod tests {
     fn identical_dto_with_a_new_library_id_still_reports() {
         let (_dir, mut conn) = open_test_db();
         let id = "e2f5a5f1-1a0b-4b3a-9c2e-000000000001";
-        apply_upsert_items_scoped(&mut conn, &[item(id, "A Movie")], Some("library-a"))
+        apply_upsert_items_scoped(&mut conn, &[item(id, "A Movie")], Some("library-a"), false)
             .expect("insert");
 
-        let ids = apply_upsert_items_scoped(&mut conn, &[item(id, "A Movie")], Some("library-b"))
-            .expect("re-upsert into a different library");
+        let ids =
+            apply_upsert_items_scoped(&mut conn, &[item(id, "A Movie")], Some("library-b"), false)
+                .expect("re-upsert into a different library");
 
         assert_eq!(
             ids,
@@ -2796,6 +3132,7 @@ mod tests {
                 item_in_library(&stale_id, "Orphaned virtual placeholder"),
             ],
             Some(library_id),
+            false,
         )
         .expect("seed items");
 
@@ -2834,6 +3171,7 @@ mod tests {
             &mut conn,
             &[item_in_library(&stale_id, "Stale")],
             Some(library_id),
+            false,
         )
         .expect("seed stale");
 
@@ -2849,6 +3187,7 @@ mod tests {
             &mut conn,
             &[item_in_library(&new_id, "New")],
             Some(library_id),
+            false,
         )
         .expect("seed a mid-sweep insert");
 
@@ -2881,13 +3220,18 @@ mod tests {
 
         let mut virtual_ep = item(&old_virtual_id, "S01E01");
         virtual_ep.location_type = Some(jellyfin_api::models::LocationType::Virtual);
-        apply_upsert_items_scoped(&mut conn, &[virtual_ep], Some(library_id))
+        apply_upsert_items_scoped(&mut conn, &[virtual_ep], Some(library_id), false)
             .expect("seed virtual placeholder");
 
         // The breadth fetch lands the new real item (different id, doesn't overwrite the old
         // row), then prunes with its complete id set, which excludes the dead virtual id.
-        apply_upsert_items_scoped(&mut conn, &[item(&new_real_id, "S01E01")], Some(library_id))
-            .expect("upsert real item");
+        apply_upsert_items_scoped(
+            &mut conn,
+            &[item(&new_real_id, "S01E01")],
+            Some(library_id),
+            false,
+        )
+        .expect("upsert real item");
         let removed = apply_prune_library(
             &mut conn,
             library_id,
@@ -2923,10 +3267,20 @@ mod tests {
         let item_a = "e2f5a5f1-1a0b-4b3a-9c2e-0000000000c2".to_string();
         let item_b = "e2f5a5f1-1a0b-4b3a-9c2e-0000000000c3".to_string();
 
-        apply_upsert_items_scoped(&mut conn, &[item_in_library(&item_a, "A")], Some(library_a))
-            .expect("seed a");
-        apply_upsert_items_scoped(&mut conn, &[item_in_library(&item_b, "B")], Some(library_b))
-            .expect("seed b");
+        apply_upsert_items_scoped(
+            &mut conn,
+            &[item_in_library(&item_a, "A")],
+            Some(library_a),
+            false,
+        )
+        .expect("seed a");
+        apply_upsert_items_scoped(
+            &mut conn,
+            &[item_in_library(&item_b, "B")],
+            Some(library_b),
+            false,
+        )
+        .expect("seed b");
 
         // Pruning library A must delete item_a but never touch library B's row.
         let removed = apply_prune_library(&mut conn, library_a, &[], i64::MAX).expect("prune a");
@@ -2956,6 +3310,7 @@ mod tests {
             &mut conn,
             &[item_in_library(&stale_id, "Quantum Static")],
             Some(library_id),
+            false,
         )
         .expect("seed");
         apply_set_collection_members(&mut conn, "some-boxset", &[(stale_id.clone(), 0)])
@@ -2988,6 +3343,7 @@ mod tests {
             &mut conn,
             &[item_in_library(&id, "Still There")],
             Some(library_id),
+            false,
         )
         .expect("seed");
 
@@ -3096,7 +3452,7 @@ mod tests {
         });
         apply_upsert_items(&mut conn, &[with_pos]).expect("seed position");
 
-        let touched = apply_user_data(&mut conn, &[(id.clone(), update)]).expect("apply");
+        let touched = apply_user_data(&mut conn, &[(id.clone(), update)], false).expect("apply");
         assert_eq!(touched, vec![id.clone()]);
 
         let (played, pos, play_count): (bool, i64, i64) = conn
@@ -3127,8 +3483,8 @@ mod tests {
             played_percentage: None,
             rating: None,
         };
-        let touched =
-            apply_user_data(&mut conn, &[("nonexistent".to_string(), update)]).expect("apply");
+        let touched = apply_user_data(&mut conn, &[("nonexistent".to_string(), update)], false)
+            .expect("apply");
         assert!(touched.is_empty());
     }
 
@@ -3432,7 +3788,7 @@ mod tests {
         let id = "e2f5a5f1-1a0b-4b3a-9c2e-000000000001".to_string();
         apply_upsert_items(&mut conn, &[item_with_runtime(&id, "Movie", 1_000)]).expect("insert");
 
-        let touched = apply_local_user_data(&mut conn, &id, 500, None).expect("apply");
+        let touched = apply_local_user_data(&mut conn, &id, 500, None, None, false).expect("apply");
         assert_eq!(touched, Some(id.clone()));
 
         let (pos, played): (i64, bool) = conn
@@ -3452,7 +3808,7 @@ mod tests {
         let id = "e2f5a5f1-1a0b-4b3a-9c2e-000000000002".to_string();
         apply_upsert_items(&mut conn, &[item_with_runtime(&id, "Movie", 1_000)]).expect("insert");
 
-        apply_local_user_data(&mut conn, &id, 950, None).expect("apply");
+        apply_local_user_data(&mut conn, &id, 950, None, None, false).expect("apply");
 
         let (pos, played): (i64, bool) = conn
             .query_row(
@@ -3471,7 +3827,7 @@ mod tests {
         let id = "e2f5a5f1-1a0b-4b3a-9c2e-000000000003".to_string();
         apply_upsert_items(&mut conn, &[item_with_runtime(&id, "Movie", 1_000)]).expect("insert");
 
-        apply_local_user_data(&mut conn, &id, 1_000, Some(true)).expect("apply");
+        apply_local_user_data(&mut conn, &id, 1_000, Some(true), None, false).expect("apply");
 
         let (pos, played): (i64, bool) = conn
             .query_row(
@@ -3496,7 +3852,8 @@ mod tests {
         apply_upsert_items(&mut conn, &[dto]).expect("insert");
 
         // A position belonging to a 25-minute watch of some other, longer item.
-        apply_local_user_data(&mut conn, &id, 25 * 60 * 10_000_000, None).expect("apply");
+        apply_local_user_data(&mut conn, &id, 25 * 60 * 10_000_000, None, None, false)
+            .expect("apply");
 
         let (pos, played): (i64, bool) = conn
             .query_row(
@@ -3522,7 +3879,7 @@ mod tests {
         let id = "e2f5a5f1-1a0b-4b3a-9c2e-000000000702".to_string();
         let dto = item_with_runtime(&id, "Unwatched Episode", 24 * 60 * 10_000_000);
         apply_upsert_items(&mut conn, &[dto]).expect("insert");
-        apply_local_user_data(&mut conn, &id, 0, None).expect("apply");
+        apply_local_user_data(&mut conn, &id, 0, None, None, false).expect("apply");
 
         let (pos, played): (i64, bool) = conn
             .query_row(
@@ -3573,7 +3930,8 @@ mod tests {
     #[test]
     fn apply_local_user_data_on_unknown_item_is_a_noop() {
         let (_dir, mut conn) = open_test_db();
-        let touched = apply_local_user_data(&mut conn, "nonexistent", 100, None).expect("apply");
+        let touched =
+            apply_local_user_data(&mut conn, "nonexistent", 100, None, None, false).expect("apply");
         assert_eq!(touched, None);
     }
 
@@ -3640,7 +3998,7 @@ mod tests {
         )
         .expect("seed with a future last_played_date");
 
-        apply_local_user_data(&mut conn, id, 500, None).expect("apply local report");
+        apply_local_user_data(&mut conn, id, 500, None, None, false).expect("apply local report");
 
         let (_, _, stored_date) = stored_watch_state(&conn, id);
         assert_eq!(
@@ -3750,6 +4108,7 @@ mod tests {
             &mut conn,
             &[item_with_genres(&id, "Movie", &["Drama"])],
             Some(library_id),
+            false,
         )
         .expect("seed");
         apply_prune_library(&mut conn, library_id, &[], i64::MAX).expect("prune");
@@ -3775,6 +4134,7 @@ mod tests {
             &mut conn,
             &[item_with_genres(&id, "Movie", &["Drama"])],
             Some("movies"),
+            false,
         )
         .expect("seed item");
 
@@ -3807,5 +4167,101 @@ mod tests {
             })
             .expect("row");
         assert_eq!(stored.as_deref(), Some("Ended"));
+    }
+
+    /// docs/07 Several versions: until such a title turns up, every watch-state write and page runs
+    /// 0.1.33's statements. Literals are masked, so a hash stands for a statement's text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_one_version_library_runs_the_same_statements_as_before() {
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn masked(sql: &str) -> String {
+            let mut out = String::new();
+            let mut chars = sql.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\'' => {
+                        while chars.next().is_some_and(|c| c != '\'') {}
+                        out.push('?');
+                    }
+                    '0'..='9' => {
+                        while chars.next_if(|c| c.is_ascii_digit()).is_some() {}
+                        out.push('?');
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.replace("x?", "?").replace("NULL", "?")
+        }
+        fn hash(sql: &str) -> u64 {
+            sql.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            })
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mirror.db");
+        let (mut conn, _) = open_and_prepare(&path, true).expect("open");
+        conn.trace(Some(|sql| {
+            SEEN.lock().expect("seen").push(masked(sql));
+        }));
+        let (movie, episode) = (uid(1), uid(2));
+        let (changes, _) = broadcast::channel(64);
+        crate::query::any_episode(&conn, &[movie.clone(), episode.clone()]);
+        let handle = WriterHandle::spawn(conn, changes, true, <_>::default(), <_>::default())
+            .expect("spawn");
+        SEEN.lock()
+            .expect("seen")
+            .retain(|sql| !sql.contains("meta"));
+        let page = |ticks| {
+            vec![
+                with_state(&movie, BaseItemKind::Movie, false, ticks, false),
+                with_state(&episode, BaseItemKind::Episode, false, ticks, false),
+            ]
+        };
+        handle.upsert_items(page(0)).await;
+        let patch = with_state(&movie, BaseItemKind::Movie, true, 0, false);
+        let patch = patch.user_data.expect("user data");
+        handle.apply_user_data(vec![(movie.clone(), patch)]).await;
+        let since = i64::MAX;
+        for kind in [ListKind::Resume { complete: true }, ListKind::NextUp] {
+            let ticks = if kind == ListKind::NextUp { 7 } else { 5 };
+            handle
+                .apply_user_state(
+                    page(ticks),
+                    page(9),
+                    kind,
+                    <_>::default(),
+                    since,
+                    <_>::default(),
+                )
+                .await;
+        }
+        handle
+            .apply_local_user_data(movie.clone(), 6, None, None)
+            .await;
+        handle.barrier().await;
+        let mut seen = std::mem::take(&mut *SEEN.lock().expect("seen"));
+        // The search table's own bookkeeping.
+        seen.retain(|sql| !sql.starts_with("--"));
+        seen.sort();
+        seen.dedup();
+        let hashes: Vec<u64> = seen.iter().map(|sql| hash(sql)).collect();
+        let before: [u64; 15] = [
+            0x0d713474d091c7e9,
+            0x92389d1ea869911c,
+            0x029e702ad91ea292,
+            0x28d7d6fa7f9bd1d6,
+            0x81ac18759c491489,
+            0xd18bf1997534436b,
+            0xc2dc43fc7040430c,
+            0x3930f7712a8c5e62,
+            0xff0f7bddac10a3c4,
+            0xb66c183a95dbe457,
+            0x5a1c1ae46644870a,
+            0xe7a5f348623a6d16,
+            0x8ab4d798838ea28d,
+            0xf7fec7571eb49492,
+            0xbbdfa3825cf22c0d,
+        ];
+        assert_eq!(hashes, before, "{seen:#?}");
     }
 }

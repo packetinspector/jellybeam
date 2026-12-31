@@ -105,7 +105,7 @@ private fun ReadoutBody(card: Card, modifier: Modifier) {
     val locale = AppLocale.format
     val now = Instant.ofEpochMilli(nowMillis)
 
-    val meta = CardFormatting.detailMetaLine(strings, card.productionYear, card.runtimeTicks)
+    val meta = CardFormatting.withVersions(strings, CardFormatting.detailMetaLine(strings, card.productionYear, card.runtimeTicks), card)
     val endsAt = endsAtLabel(card.runtimeTicks, card.positionTicks, nowMillis, zone) { timeFormat.format(Date(it)) }
     val endsSub = endsSub(strings, card.runtimeTicks, card.positionTicks)
     val lastPlayed = lastPlayedValue(strings, card.lastPlayedDate, card.played, now, zone)

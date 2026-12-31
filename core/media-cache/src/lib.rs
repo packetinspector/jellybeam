@@ -2,6 +2,8 @@
 //! mismatch drops and rebuilds. Single-writer; readers never block on network.
 
 use jellyfin_api::models::{BaseItemDto, UserItemDataDto};
+use jellyfin_core::PlayedVersion;
+use std::sync::atomic::Ordering;
 
 #[cfg(test)]
 mod mock_server;
@@ -73,7 +75,29 @@ pub(crate) fn item_types_for_collection(collection_type: &str) -> &'static [&'st
 /// - 17 -> 18 (docs/feature-dev/music-design-brief.md §1): adds the music columns, the
 ///   `item_artists` join and the music indexes; forces a resync to backfill.
 /// - 18 -> 19: adds `items.media_type` (an audio playlist opens the music page); forces a resync.
-pub const SCHEMA_VERSION: u32 = 19;
+/// - 19 -> 22 (docs/07 Several versions): adds the `versions` table, the items' active-version
+///   columns and `meta.grouped`; forces a resync.
+pub const SCHEMA_VERSION: u32 = 22;
+
+/// docs/07 Several versions: an item id in the form the server names a version by (32 lowercase
+/// hex), the only conversion between the two.
+pub fn version_id(item_id: &str) -> String {
+    item_id.replace('-', "").to_lowercase()
+}
+
+/// Whether the server counts several versions on this title (docs/07 Several versions).
+pub fn has_versions(dto: &BaseItemDto) -> bool {
+    dto.media_source_count.is_some_and(|count| count > 1)
+}
+
+/// What a start reads of its title (docs/07 Several versions).
+#[derive(Debug, Clone)]
+pub struct PlayItem {
+    /// `run_time_ticks` is the active version's when one is set.
+    pub dto: BaseItemDto,
+    /// The version the stored spot belongs to; `None` leaves the choice to the server.
+    pub active_version_id: Option<String>,
+}
 
 /// docs/16 §2.7: the reserved `view_id` that scopes the library grid queries to every
 /// favorite across libraries. Server ids are 32-hex, so it can never collide with one.
@@ -213,9 +237,15 @@ pub(crate) struct MirrorState {
     pub(crate) startup_pass_active: std::sync::atomic::AtomicBool,
     /// docs/07 §1: wakes `sync::next_up_refresher`, the one place Next Up is fetched from;
     /// `Notify` keeps at most one pending wake, which is what coalesces a burst of triggers.
-    pub(crate) next_up_requested: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) next_up_requested: WakeOnDrop,
     /// docs/07 Watch state: wakes the user-state refresher; `Notify` coalesces a burst to one run.
     pub(crate) user_state_requested: std::sync::Arc<tokio::sync::Notify>,
+    /// docs/07 Several versions: wakes the Continue Watching pass a multi-version write or event needs.
+    pub(crate) resume_requested: WakeOnDrop,
+    /// docs/07 Several versions: the server lists a title once however many versions it has.
+    pub(crate) grouped: bool,
+    /// Set once any title with several versions was seen; until then every write is a one-version one.
+    pub(crate) versions: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// [`UserStateReason::bit`]s requested since the refresher last took them.
     pub(crate) user_state_reasons: std::sync::atomic::AtomicU8,
     /// Handed to [`Mirror::open`], so it exists before any sync task starts.
@@ -279,8 +309,9 @@ pub(crate) struct MirrorState {
     pub(crate) next_up_written_ms: std::sync::atomic::AtomicI64,
 }
 
-/// The builder's wake: a plain `Notify` that also wakes once on drop, so
-/// `sync::index_group_builder` (which waits with no timer, zero idle cost) ends with its mirror.
+/// A background loop's wake: a plain `Notify` that also wakes once on drop, so a loop that waits
+/// with no timer (zero idle cost) ends with its mirror.
+#[derive(Default)]
 pub(crate) struct WakeOnDrop(pub(crate) std::sync::Arc<tokio::sync::Notify>);
 
 impl Drop for WakeOnDrop {
@@ -312,7 +343,10 @@ impl MirrorState {
             changes_tx,
             initial_sync_in_progress: std::sync::atomic::AtomicBool::new(false),
             startup_pass_active: std::sync::atomic::AtomicBool::new(false),
-            next_up_requested: std::sync::Arc::new(tokio::sync::Notify::new()),
+            next_up_requested: WakeOnDrop::default(),
+            resume_requested: WakeOnDrop::default(),
+            grouped: false,
+            versions: std::sync::Arc::default(),
             user_state_requested: std::sync::Arc::new(tokio::sync::Notify::new()),
             user_state_reasons: std::sync::atomic::AtomicU8::new(0),
             local_pending,
@@ -330,7 +364,7 @@ impl MirrorState {
             next_up_options: std::sync::Mutex::new(NextUpOptions::default()),
             artist_lists: std::sync::Mutex::default(),
             ready_index_groups: std::sync::atomic::AtomicU8::new(0),
-            index_group_requested: WakeOnDrop(std::sync::Arc::new(tokio::sync::Notify::new())),
+            index_group_requested: WakeOnDrop::default(),
             failed_index_groups: std::sync::atomic::AtomicU8::new(0),
             next_up_written_ms: std::sync::atomic::AtomicI64::new(0),
         }
@@ -338,7 +372,16 @@ impl MirrorState {
 
     /// Asks for a Next Up re-fetch; see `sync::next_up_refresher` for the cooldown.
     pub(crate) fn request_next_up_refresh(&self) {
-        self.next_up_requested.notify_one();
+        self.next_up_requested.0.notify_one();
+    }
+
+    /// After a library change: Next Up shifts, and a version may have moved to another title
+    /// (docs/07 Several versions).
+    pub(crate) fn request_lists_refresh(&self) {
+        if self.grouped && self.versions.load(Ordering::Acquire) {
+            self.resume_requested.0.notify_one();
+        }
+        self.request_next_up_refresh();
     }
 
     /// docs/07 Watch state: records `reason`, then wakes the refresher; never runs inline.
@@ -516,6 +559,9 @@ pub struct CardRow {
     pub album_artist_id: Option<String>,
     /// `MediaType` verbatim ("Audio" on a music playlist); `None` when the server sent none.
     pub media_type: Option<String>,
+    /// docs/07 Several versions: `None` with only one, and the active version's name once learned.
+    pub version_count: Option<i32>,
+    pub version_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -543,6 +589,9 @@ impl Mirror {
     /// into it by the caller (one directory per server), and this just creates `mirror.db`
     /// inside it. While `playback_active` is set, its bulk sync yields to playback; while
     /// `presence` reads `Background`, its reconcile timer is dormant.
+    ///
+    /// `grouped` and `versions`: see [`MirrorState::grouped`] and [`MirrorState::versions`].
+    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         dir: std::path::PathBuf,
         client: jellyfin_api::JellyfinClient,
@@ -550,6 +599,8 @@ impl Mirror {
         playback_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
         presence: tokio::sync::watch::Receiver<AppPresence>,
         local_pending: LocalPendingProvider,
+        grouped: bool,
+        versions: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, CacheError> {
         tokio::fs::create_dir_all(&dir)
             .await
@@ -558,7 +609,7 @@ impl Mirror {
 
         let open_path = db_path.clone();
         let (conn, is_empty, built_index_groups) = tokio::task::spawn_blocking(move || {
-            schema::open_and_prepare(&open_path).map(|(conn, is_empty)| {
+            schema::open_and_prepare(&open_path, grouped).map(|(conn, is_empty)| {
                 let built = schema::built_index_groups(&conn);
                 (conn, is_empty, built)
             })
@@ -574,11 +625,21 @@ impl Mirror {
         .map_err(|e| CacheError::Db(e.to_string()))??;
 
         let (changes_tx, _) = tokio::sync::broadcast::channel(256);
-        let writer = writer::WriterHandle::spawn(conn, changes_tx.clone())
-            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let resume_requested = WakeOnDrop::default();
+        let writer = writer::WriterHandle::spawn(
+            conn,
+            changes_tx.clone(),
+            grouped,
+            versions.clone(),
+            resume_requested.0.clone(),
+        )
+        .map_err(|e| CacheError::Db(e.to_string()))?;
 
         let state = std::sync::Arc::new_cyclic(|weak| MirrorState {
             playback_active,
+            resume_requested,
+            grouped,
+            versions,
             ..MirrorState::new(
                 client,
                 writer,
@@ -840,7 +901,9 @@ impl Mirror {
     /// The same `CardRow` shape every other browse query returns, for one id; see
     /// `query::card_by_id`.
     pub fn card_by_id(&self, id: &str) -> Option<CardRow> {
-        query::card_by_id(&self.inner.read_pool.acquire(), id)
+        let conn = self.inner.read_pool.acquire();
+        query::card_by_id(&conn, id)
+            .or_else(|| query::card_by_id(&conn, &self.title_of(&conn, id)?))
     }
 
     /// [`Self::card_by_id`] for many ids in one statement, in the order asked; unknown ids are absent.
@@ -850,13 +913,33 @@ impl Mirror {
 
     /// Full DTO for Detail view (blob parse allowed here).
     pub fn item(&self, id: &str) -> Option<BaseItemDto> {
-        query::item(&self.inner.read_pool.acquire(), id)
+        let conn = self.inner.read_pool.acquire();
+        query::item(&conn, id).or_else(|| query::item(&conn, &self.title_of(&conn, id)?))
+    }
+
+    /// [`Self::item`] as a start needs it; see [`PlayItem`].
+    pub fn play_item(&self, id: &str) -> Option<PlayItem> {
+        let conn = self.inner.read_pool.acquire();
+        query::play_item(&conn, id).or_else(|| query::play_item(&conn, &self.title_of(&conn, id)?))
     }
 
     /// Batched detail metadata for a browse result, avoiding one read-pool checkout and SQL
     /// statement per card.
     pub fn items(&self, ids: &[String]) -> std::collections::HashMap<String, BaseItemDto> {
-        query::items(&self.inner.read_pool.acquire(), ids)
+        let mut found = query::items(&self.inner.read_pool.acquire(), ids);
+        let several = self.inner.versions.load(Ordering::Acquire);
+        for id in ids {
+            if several && !found.contains_key(id) {
+                found.extend(self.item(id).map(|title| (id.clone(), title)));
+            }
+        }
+        found
+    }
+
+    /// docs/07 Several versions: the title of a version's own id, asked only when `id` has no row.
+    fn title_of(&self, conn: &rusqlite::Connection, id: &str) -> Option<String> {
+        let several = self.inner.versions.load(Ordering::Acquire);
+        several.then(|| query::title_of(conn, id))?
     }
 
     /// Optimistically applies a watch-state update this client just reported to the server,
@@ -875,10 +958,11 @@ impl Mirror {
         item_id: &str,
         position_ticks: i64,
         played: Option<bool>,
+        version: Option<PlayedVersion>,
     ) {
         self.inner
             .writer
-            .apply_local_user_data(item_id.to_string(), position_ticks, played)
+            .apply_local_user_data(item_id.to_string(), position_ticks, played, version)
             .await;
     }
 
@@ -891,8 +975,9 @@ impl Mirror {
         item_id: &str,
         position_ticks: i64,
         played: Option<bool>,
+        version: Option<PlayedVersion>,
     ) -> bool {
-        self.apply_local_user_data(item_id, position_ticks, played)
+        self.apply_local_user_data(item_id, position_ticks, played, version)
             .await;
         self.inner.writer.barrier().await
     }
@@ -1495,7 +1580,7 @@ mod tests {
 
     #[test]
     fn schema_version_is_stable_constant() {
-        assert_eq!(SCHEMA_VERSION, 19);
+        assert_eq!(SCHEMA_VERSION, 22);
     }
 
     /// docs/feature-dev/music-design-brief.md §1: a music view syncs through today's requests
@@ -1690,9 +1775,16 @@ mod tests {
         use crate::pool::ReadPool;
         use crate::writer::WriterHandle;
 
-        let (conn, _empty) = schema::open_and_prepare(path).expect("open");
+        let (conn, _empty) = schema::open_and_prepare(path, false).expect("open");
         let (changes_tx, _) = tokio::sync::broadcast::channel(64);
-        let writer = WriterHandle::spawn(conn, changes_tx.clone()).expect("writer thread");
+        let writer = WriterHandle::spawn(
+            conn,
+            changes_tx.clone(),
+            false,
+            <_>::default(),
+            <_>::default(),
+        )
+        .expect("writer thread");
         let read_pool = std::sync::Arc::new(ReadPool::open(path, 2).expect("read pool"));
         let state = std::sync::Arc::new_cyclic(|weak| {
             MirrorState::new(
@@ -1730,7 +1822,7 @@ mod tests {
                 "tok",
             );
             let mirror = test_mirror(client, &dir.path().join("mirror.db"));
-            mirror.apply_local_user_data("item-a", 1, None).await;
+            mirror.apply_local_user_data("item-a", 1, None, None).await;
             mirror
         });
         let started = std::time::Instant::now();

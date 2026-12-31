@@ -277,7 +277,7 @@ Session threading rules shared by every path above:
   so a slow or failed open never tells the server 0:00.
   The mirror write stays synchronous: it is the barrier a same-item
   resume reads through (docs/17 §6).
-- The synchronous `fetch_item_dto` reads the mirror on the caller's thread
+- The synchronous `fetch_play_item` reads the mirror on the caller's thread
   and only `block_on`s the network fallback (no runtime hop on a
   mirror-hit Play); the preload worker's async variant moves the mirror
   read to `spawn_blocking`.
@@ -842,10 +842,10 @@ Play will do on this TV, so a file the TV can't play is visible before Play is p
 
 | Cell | When | Tier |
 |---|---|---|
-| `DIRECT PLAY` | Some version passes this TV's device profile, or Auto would attempt Direct Play despite a miss (§1.1 row 4: Tolerate on, not a missing decoder) | notable (Panna) |
-| `WILL TRANSCODE (X)` | No version passes and Auto transcodes up front (no decoder for the codec, or any miss with Tolerate off); transcoding allowed or unknown | baseline (Grigio) |
+| `DIRECT PLAY` | The version judged passes this TV's device profile, or Auto would attempt Direct Play despite a miss (§1.1 row 4: Tolerate on, not a missing decoder) | notable (Panna) |
+| `WILL TRANSCODE (X)` | It does not pass and Auto transcodes up front (no decoder for the codec, or any miss with Tolerate off); transcoding allowed or unknown | baseline (Grigio) |
 | `WILL TRANSCODE` | Any bitrate cap (every file transcodes), transcoding allowed or unknown | baseline (Grigio) |
-| `WON'T PLAY (X)` | No version passes and nothing will convert it: Direct Play mode, or Auto transcoding up front where the server forbids video transcoding for this user | warning (Ambra) |
+| `WON'T PLAY (X)` | It does not pass and nothing will convert it: Direct Play mode, or Auto transcoding up front where the server forbids video transcoding for this user | warning (Ambra) |
 | none | No stream facts (the mirror's first paint, a Series) | — |
 
 **One rule set.** The verdict evaluates each `MediaSource` against the same `DeviceProfile`
@@ -858,10 +858,12 @@ track: `DefaultAudioStreamIndex`, else the stream flagged default, else the firs
 up-front transcode (§1.1 rows 2-3) and this cell ask one predicate
 (`auto_transcodes_up_front`), so they can't disagree for any miss.
 
-**Versions.** Playback takes the first version the server can play direct, so the cell says
-`DIRECT PLAY` when any version passes; the reason otherwise comes from the first version. A
-version with no video codec to judge may be the one playback picks, so with no pass and any
-such version the cell is absent rather than `WON'T PLAY`; a bitrate cap ignores misses.
+**Versions.** The cell judges the version the capsule's other cells describe: the active one
+(docs/07), else the title's own, the one whose id is the item's, wherever the server lists it. An
+active version the server no longer lists counts as none. Only when the title's own version is not
+listed either do all count: `DIRECT PLAY` when any passes, the reason otherwise from the first, and
+no cell rather than `WON'T PLAY` when none passes and one has no video codec to judge. A bitrate cap
+ignores misses. The picker's rows are each judged alone.
 
 **`X`** names the failing property in the capsule's own vocabulary: the video or audio codec,
 the video profile, the HDR label, the resolution or the bitrate; it is the judged version's own

@@ -168,12 +168,21 @@ pub fn capabilities(mode: RemoteControl) -> ClientCapabilitiesDto {
     }
 }
 
+/// docs/07 Several versions: the version a session plays, for a title that has several.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayedVersion {
+    pub id: String,
+    pub name: String,
+    pub runtime_ticks: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReportContext {
     /// Where the session opens (docs/18 §2): what every report says until a position arrives.
     pub start_ticks: i64,
     pub item_id: String,
     pub media_source_id: String,
+    pub played: Option<PlayedVersion>,
     pub play_session_id: String,
     /// docs/18-playback-quality.md §2: threaded onto every Start/Progress
     /// report; ignored for Stopped (no `PlayMethod` field). Set once at

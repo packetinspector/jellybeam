@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +29,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +47,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -58,6 +62,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -67,6 +73,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -77,14 +84,20 @@ import tv.jellybeam.LocalAccent
 import tv.jellybeam.R
 import tv.jellybeam.i18n.UiStrings
 import tv.jellybeam.i18n.uppercaseUi
+import tv.jellybeam.player.VersionPrompt
 import tv.jellybeam.ui.cards.focusRing
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.monoStyle
 import tv.jellybeam.ui.focus.LocalFocusGate
 import tv.jellybeam.ui.focus.FocusMemory
 import tv.jellybeam.ui.focus.focusKey
 import tv.jellybeam.ui.focus.requestFocusUntilSuccess
 import tv.jellybeam.ui.music.BlocksAmbient
+import tv.jellybeam.ui.music.CurrentDot
 import tv.jellybeam.ui.music.LoadingDots
+import tv.jellybeam.ui.music.MonoLine
 import uniffi.jellybeam_core.CollectionInfo
+import uniffi.jellybeam_core.VersionRow
 
 // docs/19 §1.5/§3.4: the door, panel, and toast -- rendered from a root Box in [DetailScreen].
 
@@ -104,6 +117,10 @@ private val PANEL_SHADOW_WIDTH = 70.dp
 /** docs/29 §8.7: the 28 px ✓ gutter. */
 private val PANEL_GUTTER = 14.dp
 private const val PANEL_ANIMATION_MS = 250
+
+/** docs/07 Several versions: a picker row's text line, then the row's padding and the gap under it; 32 dp at font scale 1. */
+private val VERSION_ROW_TEXT = 16.sp
+private val VERSION_ROW_SPACE = 16.dp
 
 /** `#6B6157` -- unfocused row/heading-label state text. */
 private val PanelMuted = Color(0xFF6B6157)
@@ -424,6 +441,123 @@ private fun SecondLevelColumn(heading: String, anchor: FocusRequester?, rows: @C
     }
 }
 
+/**
+ * docs/07 Several versions: the picker: the versions, four rows at most, then what the focused one holds.
+ * [onDismiss] is Back or Left. Its heading tells the load's state and, until rows land, holds the focus.
+ */
+@Composable
+internal fun VersionPickerPanel(prompt: VersionPrompt.Prompt, strings: UiStrings, onPick: (VersionRow) -> Unit, onDismiss: () -> Unit, modifier: Modifier) {
+    BlocksAmbient()
+    val rows = prompt.rows
+    val start = remember(rows) { FocusRequester() }
+    LaunchedEffect(start) { requestFocusUntilSuccess { start.requestFocus() } }
+    BackHandler(onBack = onDismiss)
+    ActionPanelFrame(
+        modifier = modifier,
+        onPreviewKey = { event ->
+            if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionLeft) onDismiss()
+            event.key == Key.DirectionLeft || event.key == Key.DirectionRight
+        },
+    ) {
+        PanelTitle(AnnotatedString(strings.get(R.string.version_picker_kicker).uppercaseUi(), SpanStyle(color = LocalAccent.current.accentInk)), prompt.title)
+        Box(Modifier.height(15.dp))
+        val heading = when {
+            prompt.failed -> strings.get(R.string.version_picker_failed)
+            rows.isEmpty() -> strings.get(R.string.detail_menu_extras_loading)
+            else -> DetailFormatting.versionHeading(strings, rows, prompt.fromStart)
+        }
+        HeadingBand(heading.uppercaseUi(), isFirst = true)
+        if (rows.isEmpty()) {
+            Box(Modifier.size(1.dp).focusRequester(start).focusable())
+            return@ActionPanelFrame
+        }
+        val opening = rows.indexOfFirst { it.active }.coerceAtLeast(0)
+        var focused by remember(rows) { mutableIntStateOf(opening) }
+        var top by remember(rows) { mutableIntStateOf(0) }
+        val (above, below) = DetailFormatting.versionWindow(top, focused, rows.size)
+        val lines = remember(rows, strings) { DetailFormatting.versionLines(strings, rows) }
+        val scrolls = rows.size > DetailFormatting.VERSION_WINDOW
+        if (scrolls) VersionsOutOfView("▲", above, strings)
+        val step = with(LocalDensity.current) { VERSION_ROW_TEXT.toDp() } + VERSION_ROW_SPACE
+        Box(Modifier.height(step * minOf(rows.size, DetailFormatting.VERSION_WINDOW)).clipToBounds()) {
+            Column(Modifier.wrapContentHeight(Alignment.Top, unbounded = true).offset { IntOffset(0, -(step * above).roundToPx()) }) {
+                lines.forEachIndexed { index, line ->
+                    VersionPickerRow(
+                        line = line,
+                        active = rows[index].active,
+                        step = step,
+                        modifier = (if (index == opening) Modifier.focusRequester(start) else Modifier).onFocusChanged {
+                            if (it.isFocused) {
+                                top = above
+                                focused = index
+                            }
+                        },
+                        onSelect = { onPick(rows[index]) },
+                    )
+                }
+            }
+        }
+        if (scrolls) VersionsOutOfView("▼", below, strings)
+        Box(Modifier.fillMaxWidth().padding(top = 4.dp).height(0.5.dp).background(JellybeamTheme.Hairline))
+        VersionDetails(rows[focused], prompt.fromStart, strings)
+    }
+}
+
+/** `▲ 2 MORE`; its line stays when nothing is out of view, so the rows and details never move. */
+@Composable
+private fun VersionsOutOfView(arrow: String, count: Int, strings: UiStrings) {
+    val text = if (count == 0) "" else "$arrow ${strings.get(R.string.version_picker_more, count)}"
+    MonoLine(text, JellybeamTheme.Panna2, 8, Modifier.fillMaxWidth().padding(horizontal = PANEL_SIDE_PADDING, vertical = 2.dp).wrapContentWidth(Alignment.End))
+}
+
+/** A picker row; the dot of the [active] version hangs left of the text, so every row's text lines up. */
+@Composable
+private fun VersionPickerRow(line: DetailFormatting.VersionLine, active: Boolean, step: Dp, modifier: Modifier, onSelect: () -> Unit) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isFocused by interactionSource.collectIsFocusedAsState()
+    val accent = LocalAccent.current
+    Box(modifier.padding(bottom = 3.dp).height(step - 3.dp).panelPill(isFocused, interactionSource, onSelect), contentAlignment = Alignment.CenterStart) {
+        if (active) CurrentDot(if (isFocused) accent.onAccent else accent.accentInk, Modifier.offset(x = (-11).dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val ink = if (isFocused) accent.onAccent else JellybeamTheme.Panna
+            BasicText(line.headline, maxLines = 1, style = archivo(ink, 13.sp))
+            val style = archivo(if (isFocused) ink else JellybeamTheme.Panna2, 11.5.sp, FontWeight.Normal)
+            BasicText(line.sound, Modifier.padding(start = 7.dp).weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis, style = style)
+            line.fact?.let { BasicText(if (line.sound.isEmpty()) it else " · $it", maxLines = 1, style = style) }
+        }
+    }
+}
+
+/** A line that does not fit is left out whole, and so is every line after it. */
+private fun Modifier.wholeOrNothing() = layout { measurable, constraints ->
+    val line = measurable.measure(constraints.copy(maxHeight = Constraints.Infinity))
+    layout(line.width, minOf(line.height, constraints.maxHeight)) { if (line.height <= constraints.maxHeight) line.place(0, 0) }
+}
+
+/** What the focused version holds, its server name last and verbatim, then what Play does with it, which always shows. */
+@Composable
+private fun ColumnScope.VersionDetails(version: VersionRow, fromStart: Boolean, strings: UiStrings) {
+    val sections = remember(version, strings) { DetailFormatting.versionDetails(strings, version) }
+    val body = archivo(JellybeamTheme.Panna2, 11.5.sp, FontWeight.Normal)
+    @Composable
+    fun line(text: String, style: TextStyle) = BasicText(text, Modifier.wholeOrNothing().padding(top = 2.dp), maxLines = 1, overflow = TextOverflow.Ellipsis, style = style)
+    Column(Modifier.weight(1f, fill = false).padding(horizontal = PANEL_SIDE_PADDING)) {
+        sections.forEach { section ->
+            MonoLine(section.label, JellybeamTheme.Grigio, 8, Modifier.wholeOrNothing().padding(top = 7.dp))
+            section.lines.forEach { line(it, body) }
+            section.more?.let { line(it, body.copy(color = JellybeamTheme.Grigio)) }
+        }
+        line(version.name, monoStyle(JellybeamTheme.Grigio, 8))
+    }
+    val ink = LocalAccent.current.accentInk
+    FlowRow(Modifier.padding(horizontal = PANEL_SIDE_PADDING).padding(top = 8.dp)) {
+        DetailFormatting.versionStatus(strings, version, fromStart).forEachIndexed { index, (value, weight) ->
+            val color = if (weight == DetailFormatting.SpecWeight.WARNING) specWeightColor(weight, ink) else ink
+            MonoLine(if (index == 0) value else DetailFormatting.THIN_SEPARATOR + value, color, 8)
+        }
+    }
+}
+
 /** §1.5's header: `ACTIONS [│ SEASON N]` kicker (or `◂ ADD TO COLLECTION` / `◂ TRAILERS & EXTRAS` on a second level), then
  * the item name -- 2 lines max, always the item's own name (never the season's).
  */
@@ -476,6 +610,8 @@ internal fun HeadingBand(label: String, isFirst: Boolean) {
         Box(Modifier.height(11.dp))
         BasicText(
             text = label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = PANEL_SIDE_PADDING),
             style = TextStyle(fontFamily = JellybeamTheme.MartianMono, fontSize = 8.sp, color = PanelMuted, letterSpacing = (-0.02).em),
         )
@@ -483,8 +619,18 @@ internal fun HeadingBand(label: String, isFirst: Boolean) {
     }
 }
 
-/** §1.5's action row: unfocused inset [PANEL_SIDE_PADDING]; focused is a pill inset
- * [PANEL_FOCUSED_INSET] + [PANEL_FOCUSED_HPADDING] (10+18=28dp either way). [dimmed]/[focusable]
+/** §1.5: a panel row's shape: unfocused inset [PANEL_SIDE_PADDING]; focused is a pill inset
+ * [PANEL_FOCUSED_INSET] + [PANEL_FOCUSED_HPADDING] (10+18=28dp either way). A null [onSelect] takes no focus.
+ */
+@Composable
+private fun Modifier.panelPill(isFocused: Boolean, interactionSource: MutableInteractionSource, onSelect: (() -> Unit)?): Modifier {
+    var pill = fillMaxWidth().padding(horizontal = if (isFocused) PANEL_FOCUSED_INSET else PANEL_SIDE_PADDING)
+    if (isFocused) pill = pill.clip(RoundedCornerShape(50)).background(LocalAccent.current.accent)
+    if (onSelect != null) pill = pill.clickable(interactionSource = interactionSource, indication = null, onClick = onSelect)
+    return pill.padding(horizontal = if (isFocused) PANEL_FOCUSED_HPADDING else 0.dp, vertical = 7.dp)
+}
+
+/** §1.5's action row, a [panelPill]. [dimmed]/[focusable]
  * come from bulk-confirm (docs/19 §1.3); [drillIn] draws `▸` instead of [subtext]. docs/29 §8.7 adds
  * the [gutter] that holds ✓ when [checked], and [busy] loading dots in place of the subtext (I2).
  */
@@ -509,13 +655,7 @@ internal fun PanelActionRow(
     var rowModifier: Modifier = Modifier
     if (focusable && focusRequester != null) rowModifier = rowModifier.focusRequester(focusRequester)
     if (focusable) rowModifier = rowModifier.onFocusChanged { onFocusChanged(it.isFocused) }
-    rowModifier = rowModifier
-        .fillMaxWidth()
-        .padding(horizontal = if (isFocused) PANEL_FOCUSED_INSET else PANEL_SIDE_PADDING)
-        .alpha(if (dimmed) 0.4f else 1f)
-    if (isFocused) rowModifier = rowModifier.clip(RoundedCornerShape(50)).background(accent.accent)
-    if (focusable) rowModifier = rowModifier.clickable(interactionSource = interactionSource, indication = null, onClick = onSelect)
-    rowModifier = rowModifier.padding(horizontal = if (isFocused) PANEL_FOCUSED_HPADDING else 0.dp, vertical = 7.dp)
+    rowModifier = rowModifier.alpha(if (dimmed) 0.4f else 1f).panelPill(isFocused, interactionSource, onSelect.takeIf { focusable })
 
     Row(modifier = rowModifier, verticalAlignment = Alignment.CenterVertically) {
         if (gutter) {

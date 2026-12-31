@@ -208,6 +208,15 @@ class DetailMenuModelTest {
         assertTrue(resumed.rowsOf(MenuGroup.PLAYBACK).any { it.action is MenuAction.PlayFromBeginning })
     }
 
+    @Test
+    fun `Play another version is there only for a title with several`() {
+        listOf(movieInput(), episodeInput()).forEach { input ->
+            fun has(input: MenuInput) = buildMenu(strings, input).rowsOf(MenuGroup.PLAYBACK).any { it.action == MenuAction.PlayAnotherVersion }
+            assertFalse(has(input))
+            assertTrue(has(input.copy(severalVersions = true)))
+        }
+    }
+
     // -- §1.1 Series (whole-series scope): mark rows -------------------------
 
     @Test

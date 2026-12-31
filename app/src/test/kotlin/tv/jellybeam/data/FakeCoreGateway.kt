@@ -771,6 +771,20 @@ class FakeCoreGateway(
         return searchResultsByQuery[query].orEmpty()
     }
 
+    var severalVersionsSeenResult = false
+    override fun severalVersionsSeen(): Boolean = severalVersionsSeenResult
+
+    val versionChoiceNeeded = mutableSetOf<String>()
+    val versionChoiceCalls = mutableListOf<String>()
+
+    /** Holds the check of a title in [versionChoiceNeeded] until it completes. */
+    var versionChoiceGate: CompletableDeferred<Unit>? = null
+    override suspend fun needsVersionChoice(itemId: String): Boolean {
+        versionChoiceCalls += itemId
+        if (itemId in versionChoiceNeeded) versionChoiceGate?.await()
+        return itemId in versionChoiceNeeded
+    }
+
     override suspend fun getItemDetail(itemId: String, accountEpoch: ULong?): ItemDetail {
         accountBoundCalls.add("getItemDetail" to accountEpoch)
         _getItemDetailCalls.add(itemId)

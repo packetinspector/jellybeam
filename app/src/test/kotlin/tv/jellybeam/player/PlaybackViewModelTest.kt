@@ -1079,6 +1079,29 @@ class PlaybackViewModelTest {
         }
     }
 
+    /** docs/07 Several versions: a pick of a version that is not the one playing is a new play, not an expand. */
+    @Test
+    fun `another version of the playing item does not count as already playing`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan(itemId = "item-1")
+        val gateway = FakeCoreGateway(preparePlaybackResultsByItemId = mapOf("item-1" to Result.success(plan)))
+        val viewModel = buildViewModel(gateway, FakePlaybackPlayer(), plan.itemId)
+        withSession(viewModel) {
+            assertEquals("item-1", viewModel.liveItemIdFor(null))
+            assertEquals("item-1", viewModel.liveItemIdFor(plan.mediaSourceId))
+            assertNull(viewModel.liveItemIdFor("another-version"))
+        }
+
+        // A remote may spell the playing version with dashes or in upper case (docs/31 §4.1).
+        val hex = "0123abcd456789ef".repeat(2)
+        val dashed = ExternalPlaybackContract.canonicalItemId(hex)
+        val real = plan.copy(mediaSourceId = hex)
+        val other = buildViewModel(FakeCoreGateway(preparePlaybackResultsByItemId = mapOf("item-1" to Result.success(real))), FakePlaybackPlayer(), "item-1")
+        withSession(other) {
+            listOf(hex, dashed, hex.uppercase(), dashed.uppercase()).forEach { assertEquals(it, "item-1", other.liveItemIdFor(it)) }
+            assertNull(other.liveItemIdFor(dashed.replace('0', '1')))
+        }
+    }
+
     /** docs/05 external: a session parked on another account is not "already playing" for the browsed one, so its PLAY replaces. */
     @Test
     fun `liveItemId is null while the session plays on a parked account`() = runTest(timeout = TEST_TIMEOUT) {

@@ -242,6 +242,7 @@ impl JellybeamCore {
             start_ticks: 0,
             item_id: track.item_id.clone(),
             media_source_id: track.media_source_id,
+            played: None,
             play_session_id: track.play_session_id.clone(),
             play_method,
             media: ReportMedia::Audio {

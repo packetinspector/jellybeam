@@ -87,6 +87,8 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
         std::sync::Arc::default(),
         tokio::sync::watch::channel(media_cache::AppPresence::Foreground).1,
         std::sync::Arc::new(std::collections::HashSet::new),
+        false,
+        std::sync::Arc::default(),
     )
     .await
     .expect("open mirror");

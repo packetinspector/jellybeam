@@ -561,6 +561,8 @@ struct PreloadRequest {
     /// `Settings::playback_quality` at the moment this negotiation started;
     /// see [`Self::build_preload_cache`]'s use of `resolve_plan`.
     quality: PlaybackQuality,
+    /// [`State::followed_version`] while a video plays: a dwell with none never negotiates by it.
+    followed: Option<(String, String)>,
 }
 
 impl PreloadCache {
@@ -722,6 +724,9 @@ pub(crate) struct State {
     preload_cache: Option<PreloadCache>,
     /// docs/18 §2.1: which playback request may install the next reporting session.
     playback_owner: PlaybackOwner,
+    /// docs/07 Several versions: the series and version name last chosen, which its next episode
+    /// keeps; an account switch leaves it, as the playback goes on.
+    followed_version: Option<(String, String)>,
     /// docs/18 §2.1: the sync-yield flag every mirror this core opens shares, kept equal to
     /// [`JellybeamCore::playback_live_locked`] by [`StateGuard`].
     playback_active: Arc<std::sync::atomic::AtomicBool>,
@@ -945,6 +950,8 @@ pub struct JellybeamCore {
     /// this lock before releasing state, so the final write can never be
     /// overwritten by that older in-flight checkpoint.
     pub(crate) playback_write: Mutex<()>,
+    /// docs/07 Several versions: whether any mirror this core opened holds a title with several.
+    versions: Arc<std::sync::atomic::AtomicBool>,
     /// Last revision of `State::library_grid_prefs` actually written to disk
     /// by [`Self::persist_library_grid_prefs`]. A dedicated lock, never held
     /// with `state`, so a save in flight never blocks `image_url`/
@@ -1037,6 +1044,7 @@ impl JellybeamCore {
             state,
             session_lock,
             playback_write: Mutex::new(()),
+            versions: Arc::default(),
             library_grid_prefs_save: crate::persistence::RevisionWriter::default(),
             settings_save: crate::persistence::RevisionWriter::default(),
             track_prefs_save: crate::persistence::RevisionWriter::default(),
@@ -1587,8 +1595,8 @@ impl JellybeamCore {
     /// The bus's capped-backoff supervisor reconnects a closed socket, and every reconnect
     /// emits `NeedsReconcile`, which `media_cache::sync` turns into a full heal.
     pub fn open_mirror(&self) -> Result<(), CoreError> {
-        let (epoch, client, dir) = self.open_begin()?;
-        let built = self.build_bundle(&client, dir)?;
+        let (epoch, client, dir, grouped) = self.open_begin()?;
+        let built = self.build_bundle(&client, dir, grouped)?;
         self.open_finish(epoch, &client, built)
     }
 
@@ -1844,9 +1852,8 @@ impl JellybeamCore {
     /// sync, not an actionable outcome.
     ///
     /// `width`/`image_index` come from [`PlaybackPlan::trickplay`] and
-    /// [`crate::trickplay_locate`]'s result. `media_source_id` is not
-    /// threaded through: the server resolves the tile sheet from `item_id` +
-    /// `width` alone for the common single-source case.
+    /// [`crate::trickplay_locate`]'s result. The source is named only while a version of `item_id`
+    /// plays (docs/07 Several versions); alone, `item_id` + `width` find the sheet.
     /// `account_epoch` names the player's account (docs/18 §2.1); `None` is the current one.
     pub fn trickplay_tile_url(
         &self,
@@ -1856,7 +1863,12 @@ impl JellybeamCore {
         account_epoch: Option<u64>,
     ) -> Option<String> {
         let client = self.read_account(account_epoch).ok()?.client?;
-        Some(client.trickplay_tile_url(&item_id, width, image_index, None))
+        let state = self.lock_state();
+        let playing = state.reporting.as_ref().map(|session| session.context());
+        let version = playing
+            .filter(|playing| playing.item_id == item_id && playing.played.is_some())
+            .map(|playing| playing.media_source_id.as_str());
+        Some(client.trickplay_tile_url(&item_id, width, image_index, version))
     }
 
     /// Playback's one enrichment fetch (docs/18 §3): the chapter/stream metadata the OSD uses, the
@@ -1877,7 +1889,7 @@ impl JellybeamCore {
             .client
             .ok_or(CoreError::NotSignedIn)?;
 
-        let dto = self.runtime.block_on(async {
+        let mut dto = self.runtime.block_on(async {
             let result = client
                 .get_items(&jellyfin_api::ItemQuery {
                     ids: vec![item_id.clone()],
@@ -1900,20 +1912,34 @@ impl JellybeamCore {
                 })
         })?;
 
+        describe_version(&mut dto, &media_source_id);
         Ok(PlaybackOsdDetail::of(&dto, &media_source_id))
+    }
+
+    /// docs/07 Several versions: whether this library ever held a title with several; takes no lock.
+    pub fn several_versions_seen(&self) -> bool {
+        self.versions.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// docs/07 Several versions: whether a press on this title must ask which version to play.
+    pub fn needs_version_choice(&self, item_id: String) -> bool {
+        let mirror = self.require_mirror().ok();
+        let item = mirror.and_then(|mirror| mirror.play_item(&canonicalize_item_id(&item_id)));
+        item.is_some_and(|item| must_ask(&item))
     }
 
     /// An item's full detail record (docs/11, docs/12): a live per-visit fetch, never persisted, needing a signed-in
     /// client and no open mirror; errors ([`CoreError::Api`]) rather than degrading. `account_epoch` names the
-    /// player's account (docs/18 §2.1); `None` is the current one.
+    /// player's account (docs/18 §2.1) and asks for the version it plays; `None` is the current one.
     pub fn get_item_detail(
         &self,
         item_id: String,
         account_epoch: Option<u64>,
     ) -> Result<ItemDetail, CoreError> {
-        let (epoch, client, caps, tolerate_mislabeled_levels, quality) = {
+        let (epoch, client, playing, caps, tolerate_mislabeled_levels, quality) = {
             let state = self.lock_state();
             let epoch = account_epoch.unwrap_or(state.account.epoch);
+            let session = account_epoch.and(state.reporting.as_ref());
             let client = Self::account_for_epoch_locked(&state, epoch)?
                 .client
                 .ok_or(CoreError::NotSignedIn)?;
@@ -1921,13 +1947,14 @@ impl JellybeamCore {
             (
                 epoch,
                 client,
+                session.map(|session| session.context().media_source_id.clone()),
                 state.caps.clone(),
                 settings.tolerate_mislabeled_levels,
                 settings.playback_quality,
             )
         };
 
-        let dto = self.runtime.block_on(async {
+        let mut dto = self.runtime.block_on(async {
             let result = client
                 .get_items(&jellyfin_api::ItemQuery {
                     ids: vec![item_id.clone()],
@@ -1966,13 +1993,26 @@ impl JellybeamCore {
                 })
         })?;
 
+        let several = dto.media_sources.len() > 1;
+        let mirror = self.require_mirror().ok().filter(|_| several);
+        let stored = mirror.and_then(|mirror| mirror.play_item(&canonicalize_item_id(&item_id)));
+        let active = playing.or_else(|| stored.as_ref()?.active_version_id.clone());
+        // docs/18 §6: one version of several is judged and described, the title's own with none active.
+        let own = media_cache::version_id(&item_id);
+        let listed = |id: &str| {
+            let mut sources = dto.media_sources.iter().filter(|_| several);
+            sources.find(|source| source.id.as_deref() == Some(id))
+        };
+        let alone = active.as_deref().and_then(listed).or_else(|| listed(&own));
+        let judged = alone.map_or(&dto.media_sources[..], std::slice::from_ref);
+
         // docs/18 §6: the permission is fetched only when the verdict depends on it and no
         // `/Users/Me` reply has stated it yet; unknown (a failed fetch too) never forbids.
         let profile = jellyfin_core::android_tv_profile(&caps, tolerate_mislabeled_levels);
-        let judge = |transcoding| {
+        let judge = |sources: &[jellyfin_api::models::MediaSourceInfo], transcoding| {
             crate::types::playability(
                 &profile,
-                &dto.media_sources,
+                sources,
                 &quality,
                 transcoding,
                 tolerate_mislabeled_levels,
@@ -1981,13 +2021,35 @@ impl JellybeamCore {
         let mut transcoding = self
             .read_if_epoch(epoch, |caches| caches.video_transcoding)
             .flatten();
-        if transcoding.is_none() && judge(Some(true)) != judge(Some(false)) {
+        if transcoding.is_none() && judge(judged, Some(true)) != judge(judged, Some(false)) {
             if let Ok(user) = self.runtime.block_on(client.current_user()) {
                 transcoding = self.cache_user_policy(epoch, &user);
             }
         }
+        let playability = judge(judged, transcoding);
+        let version = |source: &jellyfin_api::models::MediaSourceInfo| {
+            let start = |source| starts_at(false, stored.as_ref()?, source);
+            crate::types::VersionRow {
+                id: source.id.clone().unwrap_or_default(),
+                name: source.name.clone().unwrap_or_default(),
+                streams: source.media_streams.iter().map(Into::into).collect(),
+                container: source.container.clone(),
+                bitrate: source.bitrate,
+                runtime_ticks: source.run_time_ticks,
+                size_bytes: source.size,
+                playability: judge(std::slice::from_ref(source), transcoding),
+                active: active.is_some() && source.id == active,
+                resume_ticks: start(None).map(|_| start(Some(source)).unwrap_or(0)),
+            }
+        };
+        let sources = dto.media_sources.iter().filter(|_| several);
+        let versions = sources.map(version).collect();
+        if let Some(id) = alone.and_then(|source| source.id.clone()) {
+            describe_version(&mut dto, &id);
+        }
         Ok(ItemDetail {
-            playability: judge(transcoding),
+            versions,
+            playability,
             ..ItemDetail::from(&dto)
         })
     }
@@ -2413,7 +2475,11 @@ impl JellybeamCore {
             return;
         }
         state.preload_generation += 1;
+        let video = |session: &&jellyfin_core::ReportingSession| {
+            matches!(session.context().media, jellyfin_core::ReportMedia::Video)
+        };
         let request = PreloadRequest {
+            followed: (state.reporting.as_ref().filter(video)).and(state.followed_version.clone()),
             generation: state.preload_generation,
             item_id,
             client,
@@ -2610,7 +2676,7 @@ impl JellybeamCore {
             )
         };
         let result = (|| -> Result<PlaybackPlan, CoreError> {
-            let dto = self.fetch_item_dto(&client, &mirror, &item_id)?;
+            let dto = self.fetch_play_item(&client, &mirror, &item_id)?.dto;
             let item_name = dto.name.clone().unwrap_or_default();
             let item_type = dto
                 .type_
@@ -2637,6 +2703,8 @@ impl JellybeamCore {
                     &profile,
                     Some(position_ticks),
                     fallback_options(media_source_id.clone(), failed, subtitle, audio),
+                    false,
+                    None,
                 )?;
                 // See [`transcode_url_from_decision`]'s own doc comment for exactly
                 // which two decision shapes this accepts (a codec-blind source's
@@ -2676,6 +2744,7 @@ impl JellybeamCore {
                 start_ticks: position_ticks,
                 item_id: item_id.clone(),
                 media_source_id: media_source_id.clone(),
+                played: played_version(&dto, &source),
                 play_session_id: play_session_id.clone(),
                 play_method: jellyfin_api::ReportPlayMethod::Transcode,
                 media: jellyfin_core::ReportMedia::Video,
@@ -3196,7 +3265,9 @@ impl JellybeamCore {
 
         self.runtime.block_on(async {
             for id in &episode_ids {
-                mirror.apply_local_user_data(id, 0, Some(played)).await;
+                mirror
+                    .apply_local_user_data(id, 0, Some(played), None)
+                    .await;
             }
         });
 
@@ -3220,7 +3291,7 @@ impl JellybeamCore {
         self.runtime.spawn(async move {
             if let Some(last_id) = last_id {
                 mirror
-                    .apply_local_user_data_and_wait(&last_id, 0, Some(played))
+                    .apply_local_user_data_and_wait(&last_id, 0, Some(played), None)
                     .await;
             }
             mirror.refresh_items(refresh_ids).await;
@@ -3418,6 +3489,7 @@ impl JellybeamCore {
             };
             send(session);
             let item_id = session.context().item_id.clone();
+            let played = session.context().played.clone();
             // docs/feature-dev/music-design-brief.md §1.2: a song keeps no resume position.
             let keeps_resume = session.context().media.keeps_resume_position();
 
@@ -3434,17 +3506,17 @@ impl JellybeamCore {
                         .playback_write
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    (write_guard, mirror, item_id)
+                    (write_guard, mirror, item_id, played)
                 })
             } else {
                 None
             }
         };
 
-        if let Some((_write_guard, mirror, item_id)) = checkpoint {
+        if let Some((_write_guard, mirror, item_id, played)) = checkpoint {
             let committed = self
                 .runtime
-                .block_on(mirror.apply_local_user_data_and_wait(&item_id, ticks, None));
+                .block_on(mirror.apply_local_user_data_and_wait(&item_id, ticks, None, played));
             if !committed {
                 tracing::error!(
                     item_id,
@@ -3806,14 +3878,28 @@ impl JellybeamCore {
             cached
         };
 
-        let dto = self.fetch_item_dto(&client, &mirror, &item_id)?;
-        refuse_if_virtual(&item_id, &dto)?;
+        let item = self.fetch_play_item(&client, &mirror, &item_id)?;
+        let dto = &item.dto;
+        refuse_if_virtual(&item_id, dto)?;
+        // docs/07 Several versions: a version's own id plays that version of its title; the stored
+        // spot belongs to the active one.
+        let title_id = dto.id.map_or(item_id.clone(), |id| id.to_string());
+        let asked = media_cache::version_id(&item_id);
+        let launched = (media_cache::version_id(&title_id) != asked).then_some(asked);
+        let named = media_source_id.or(launched);
+        let stored = named.is_none() && item.active_version_id.is_some();
+        let media_source_id = named.or(item.active_version_id.clone());
+        let item_id = title_id;
         // docs/31 §4.1: a preload of another version never stands in for the named one.
         let cached = cached.filter(|c| {
             media_source_id
                 .as_deref()
                 .is_none_or(|id| c.source.id.as_deref() == Some(id))
         });
+
+        let followed = followed_name(&self.lock_state().followed_version, dto)
+            .filter(|_| media_source_id.is_none())
+            .map(str::to_string);
 
         let item_name = dto.name.clone().unwrap_or_default();
         let item_type = dto
@@ -3826,7 +3912,7 @@ impl JellybeamCore {
         let series_name = dto.series_name.clone();
         let parent_index_number = dto.parent_index_number;
         let index_number = dto.index_number;
-        let start_ticks = resolved_start_ticks(start_from_beginning, &dto);
+        let start = |source: Option<&_>| starts_at(start_from_beginning, &item, source);
 
         let profile =
             build_android_profile_for_quality(&caps, tolerate_mislabeled_levels, &quality, true);
@@ -3853,13 +3939,16 @@ impl JellybeamCore {
             tolerate_mislabeled_levels,
             quality,
             &profile,
-            start_ticks,
+            start,
             cached,
             &track_memory_subject,
             media_source_id.as_deref(),
+            stored,
+            followed.as_deref(),
             hints,
         )?;
 
+        let start_ticks = start(Some(&source));
         let media_source_id = source.id.clone().unwrap_or_default();
         let report_play_method = match play_method {
             PlayMethodFfi::DirectPlay => jellyfin_api::ReportPlayMethod::DirectPlay,
@@ -3869,14 +3958,21 @@ impl JellybeamCore {
             start_ticks: start_ticks.unwrap_or(0),
             item_id: item_id.clone(),
             media_source_id: media_source_id.clone(),
+            played: played_version(dto, &source),
             play_session_id: play_session_id.clone(),
             play_method: report_play_method,
             media: jellyfin_core::ReportMedia::Video,
             volume: self.report_volume(),
         };
+        // The server's choice for an episode without the followed name does not replace it.
+        let chosen = ctx.played.as_ref().filter(|_| followed.is_none());
+        let follow = series_id.clone().zip(chosen.map(|v| v.name.clone()));
         // Started fresh every call, cache hit or not -- a preload never starts a reporting session.
         let (sidecars, sidecar_tracks) = Self::session_sidecars(&client, &source, &play_session_id);
         self.install_claimed_session(claim, &client, ctx, sidecars)?;
+        if follow.is_some() {
+            self.lock_state().followed_version = follow;
+        }
         let burned_subtitle_index = crate::types::burned_subtitle_index(&url);
         let delivered_audio_index =
             crate::types::delivered_audio_index(play_method, &url, requested_audio, &source);
@@ -4024,16 +4120,19 @@ impl JellybeamCore {
             None => {}
         }
         self.stop_event_bus(reset.bundle);
-        if let Some((epoch, client)) = reset.refresh {
-            self.runtime.spawn(Self::refresh_server_version_once(
-                epoch,
-                client,
-                self.data_dir.clone(),
-                self.state.clone(),
-                self.session_lock.clone(),
-            ));
+        if let Some(refresh) = reset.refresh {
+            self.runtime.spawn(self.server_version_refresh(refresh));
         }
         pending
+    }
+
+    /// [`Self::refresh_server_version_once`] for an [`AccountReset::refresh`].
+    fn server_version_refresh(
+        &self,
+        (epoch, client): (u64, jellyfin_api::JellyfinClient),
+    ) -> impl std::future::Future<Output = ()> {
+        let (state, session_lock) = (self.state.clone(), self.session_lock.clone());
+        Self::refresh_server_version_once(epoch, client, self.data_dir.clone(), state, session_lock)
     }
 
     fn abort_task(task: Option<tokio::task::JoinHandle<()>>) {
@@ -4073,13 +4172,17 @@ impl JellybeamCore {
     /// [`JellybeamCore::prepare_playback`] uses and caches what it resolves to; an error
     /// (`DirectPlay` mode's refused transcode) discards.
     async fn build_preload_cache(request: &PreloadRequest) -> Option<PreloadCache> {
-        let dto =
-            Self::fetch_item_dto_async(&request.client, &request.mirror, &request.item_id, &[])
+        let item =
+            Self::fetch_play_item_async(&request.client, &request.mirror, &request.item_id, &[])
                 .await
                 .ok()?;
-        refuse_if_virtual(&request.item_id, &dto).ok()?;
+        let followed = followed_name(&request.followed, &item.dto);
+        if must_ask(&item) && followed.is_none() {
+            return None;
+        }
+        refuse_if_virtual(&request.item_id, &item.dto).ok()?;
 
-        let start_ticks = resolved_start_ticks(false, &dto);
+        let start_ticks = starts_at(false, &item, None);
         let profile = build_android_profile_for_quality(
             &request.caps,
             request.tolerate_mislabeled_levels,
@@ -4091,7 +4194,12 @@ impl JellybeamCore {
             &request.item_id,
             &profile,
             start_ticks,
-            jellyfin_api::PlaybackInfoOptions::default(),
+            jellyfin_api::PlaybackInfoOptions {
+                media_source_id: item.active_version_id,
+                ..Default::default()
+            },
+            false,
+            followed,
         )
         .await
         .ok()?;
@@ -4397,6 +4505,7 @@ impl JellybeamCore {
         let SessionAccount { mirror, .. } = account;
         let mirror = mirror.filter(|_| session.context().media.keeps_resume_position());
         let item_id = session.context().item_id.clone();
+        let played = session.context().played.clone();
         // The server recounts an episode's season/series only once the
         // Stopped report lands, and its `UserDataChanged` event omits the
         // series, so the scope is re-fetched after that report, never before.
@@ -4404,15 +4513,15 @@ impl JellybeamCore {
             .as_ref()
             .map(|mirror| episode_scope_ids(mirror, &item_id))
             .unwrap_or_default();
+        let mut row = mirror
+            .as_ref()
+            .and_then(|mirror| mirror.card_by_id(&item_id));
+        if let (Some(row), Some(version)) = (&mut row, &played) {
+            row.runtime_ticks = version.runtime_ticks;
+        }
         // docs/07 §1: stopping in the credits is a finished watch; reporting the runtime as the
         // Stopped position makes the server mark it played, so no separate mark is sent.
-        let (report_ticks, finished) = final_report(
-            mirror
-                .as_ref()
-                .and_then(|mirror| mirror.card_by_id(&item_id))
-                .as_ref(),
-            position_ticks,
-        );
+        let (report_ticks, finished) = final_report(row.as_ref(), position_ticks);
         let stop = session.stop(report_ticks);
         let scope_mirror = mirror.clone();
         runtime.spawn(async move {
@@ -4438,6 +4547,7 @@ impl JellybeamCore {
                 &item_id,
                 position_ticks,
                 finished.then_some(true),
+                played,
             ));
             if !committed {
                 tracing::error!(item_id, "final playback state did not commit to the mirror");
@@ -4456,51 +4566,52 @@ impl JellybeamCore {
     /// whichever thread the caller is already blocking on (never a Tokio
     /// worker directly). Only a cache miss pays a `block_on`, and only for
     /// the network fallback.
-    fn fetch_item_dto(
+    fn fetch_play_item(
         &self,
         client: &jellyfin_api::JellyfinClient,
         mirror: &media_cache::Mirror,
         item_id: &str,
-    ) -> Result<jellyfin_api::models::BaseItemDto, CoreError> {
-        if let Some(dto) = mirror.item(item_id) {
-            return Ok(dto);
+    ) -> Result<media_cache::PlayItem, CoreError> {
+        if let Some(item) = mirror.play_item(item_id) {
+            return Ok(item);
         }
         self.runtime
             .block_on(Self::fetch_from_network(client, item_id, &[]))
     }
 
     /// The async half of that same rule, used only by
-    /// [`Self::build_preload_cache`]. Unlike [`Self::fetch_item_dto`], runs
+    /// [`Self::build_preload_cache`]. Unlike [`Self::fetch_play_item`], runs
     /// *on* a Tokio worker, so the mirror's blocking SQLite read moves to
     /// `spawn_blocking` -- with only two workers total, blocking one
     /// directly could starve the other preload/negotiation task.
     /// `run_preload_worker`'s own generation re-check still discards a
     /// result that arrives after its caller stopped caring.
-    pub(crate) async fn fetch_item_dto_async(
+    pub(crate) async fn fetch_play_item_async(
         client: &jellyfin_api::JellyfinClient,
         mirror: &media_cache::Mirror,
         item_id: &str,
         fields: &[String],
-    ) -> Result<jellyfin_api::models::BaseItemDto, CoreError> {
+    ) -> Result<media_cache::PlayItem, CoreError> {
         let owned_mirror = mirror.clone();
         let owned_item_id = item_id.to_string();
-        let mirror_hit = tokio::task::spawn_blocking(move || owned_mirror.item(&owned_item_id))
-            .await
-            .unwrap_or(None);
-        if let Some(dto) = mirror_hit {
-            return Ok(dto);
+        let mirror_hit =
+            tokio::task::spawn_blocking(move || owned_mirror.play_item(&owned_item_id))
+                .await
+                .unwrap_or(None);
+        if let Some(item) = mirror_hit {
+            return Ok(item);
         }
         Self::fetch_from_network(client, item_id, fields).await
     }
 
-    /// Network fallback shared by [`Self::fetch_item_dto`] and
-    /// [`Self::fetch_item_dto_async`]: the one targeted `/Items?ids=...`
+    /// Network fallback shared by [`Self::fetch_play_item`] and
+    /// [`Self::fetch_play_item_async`]: the one targeted `/Items?ids=...`
     /// request either pays on a mirror miss.
     async fn fetch_from_network(
         client: &jellyfin_api::JellyfinClient,
         item_id: &str,
         fields: &[String],
-    ) -> Result<jellyfin_api::models::BaseItemDto, CoreError> {
+    ) -> Result<media_cache::PlayItem, CoreError> {
         let result = client
             .get_items(&jellyfin_api::ItemQuery {
                 ids: vec![item_id.to_string()],
@@ -4514,6 +4625,10 @@ impl JellybeamCore {
             .items
             .into_iter()
             .next()
+            .map(|dto| media_cache::PlayItem {
+                dto,
+                active_version_id: None,
+            })
             .ok_or_else(|| CoreError::Api {
                 detail: format!("item {item_id} not found on the active server"),
             })
@@ -4534,10 +4649,12 @@ impl JellybeamCore {
         tolerate_mislabeled_levels: bool,
         quality: PlaybackQuality,
         profile: &jellyfin_api::models::DeviceProfile,
-        start_ticks: Option<i64>,
+        start: impl Fn(Option<&jellyfin_api::models::MediaSourceInfo>) -> Option<i64>,
         cached: Option<PreloadCache>,
         subject_id: &str,
         named_source: Option<&str>,
+        stored: bool,
+        followed: Option<&str>,
         hints: StreamHints,
     ) -> Result<NegotiatedSource, CoreError> {
         // docs/31 §4.1: the first negotiation asks for the named version; the rest follow its
@@ -4575,22 +4692,35 @@ impl JellybeamCore {
         // itself, nothing for `resolve_plan` to resolve.
         match quality {
             PlaybackQuality::Cap { max_bps } => {
-                let negotiate = |named: Option<NamedStreams>| -> Result<_, CoreError> {
-                    let (play_session_id, decision) = self.negotiate_playback_info(
-                        client,
-                        item_id,
-                        profile,
-                        start_ticks,
-                        jellyfin_api::PlaybackInfoOptions {
-                            force_transcode: true,
-                            ..stream_options(named)
-                        },
-                    )?;
-                    let (source, url) = transcode_url_from_decision(client, item_id, decision)
-                        .ok_or(jellyfin_core::CoreError::NoPlayableSource)?;
-                    Ok((play_session_id, source, url))
-                };
-                let (mut play_session_id, mut source, mut url) = negotiate(first(hints))?;
+                let negotiate =
+                    |named: Option<NamedStreams>, start_ticks| -> Result<_, CoreError> {
+                        let (play_session_id, decision) = self.negotiate_playback_info(
+                            client,
+                            item_id,
+                            profile,
+                            start_ticks,
+                            jellyfin_api::PlaybackInfoOptions {
+                                force_transcode: true,
+                                ..stream_options(named)
+                            },
+                            stored,
+                            followed,
+                        )?;
+                        let (source, url) = transcode_url_from_decision(client, item_id, decision)
+                            .ok_or(jellyfin_core::CoreError::NoPlayableSource)?;
+                        Ok((play_session_id, source, url))
+                    };
+                let (mut play_session_id, mut source, mut url) =
+                    negotiate(first(hints), start(None))?;
+                // docs/07 Several versions: the URL carries the start, so another length asks again.
+                let start_ticks = start(Some(&source));
+                if start_ticks != start(None) {
+                    let answered = first(hints).map(|named| NamedStreams {
+                        media_source_id: source.id.clone(),
+                        ..named
+                    });
+                    (play_session_id, source, url) = negotiate(answered, start_ticks)?;
+                }
                 let run = self.negotiate_with_policy(
                     client,
                     subject_id,
@@ -4598,7 +4728,7 @@ impl JellybeamCore {
                     &url,
                     SecondNegotiation::IfNamed,
                     hints,
-                    negotiate,
+                    |named| negotiate(named, start_ticks),
                 )?;
                 if let Some(renegotiated) = run.renegotiated {
                     (play_session_id, source, url) = renegotiated;
@@ -4617,7 +4747,8 @@ impl JellybeamCore {
             PlaybackQuality::DirectPlay | PlaybackQuality::Auto => {
                 let raw = jellyfin_core::android_tv_profile(caps, tolerate_mislabeled_levels);
                 let negotiate = |profile: &jellyfin_api::models::DeviceProfile,
-                                 named|
+                                 named,
+                                 start_ticks|
                  -> Result<_, CoreError> {
                     let (play_session_id, decision) = self.negotiate_playback_info(
                         client,
@@ -4625,6 +4756,8 @@ impl JellybeamCore {
                         profile,
                         start_ticks,
                         stream_options(named),
+                        stored,
+                        followed,
                     )?;
                     let miss = jellyfin_core::profile_miss(&raw, decision_source(&decision)).miss();
                     let plan = resolve_plan(
@@ -4652,7 +4785,7 @@ impl JellybeamCore {
                         url,
                         SecondNegotiation::Always,
                         hints,
-                        |named| negotiate(&profile, named),
+                        |named| negotiate(&profile, named, start(Some(source))),
                     )?;
                     // `Always` renegotiates, so the first answer never stands.
                     let (play_session_id, plan) = run
@@ -4663,7 +4796,7 @@ impl JellybeamCore {
                 let (play_session_id, plan, policy) = match cached_transcode {
                     // The cached answer's URL, rebuilt as `decide_playback` built it.
                     Some(source) => second(&source, &client.stream_url(item_id, &source))?,
-                    None => match negotiate(profile, first(StreamHints::default()))? {
+                    None => match negotiate(profile, first(StreamHints::default()), start(None))? {
                         (_, Ok(ResolvedPlan::Transcode { source, url, .. })) => {
                             second(&source, &url)?
                         }
@@ -4744,7 +4877,7 @@ impl JellybeamCore {
             hints,
         );
         let audio = named.as_ref().and_then(|n| n.audio);
-        let renegotiated = if named.is_some() || second == SecondNegotiation::Always {
+        let renegotiated = if named.is_some() {
             Some(renegotiate(named)?)
         } else {
             None
@@ -4763,6 +4896,7 @@ impl JellybeamCore {
     /// `get_playback_info` + `jellyfin_core::decide_playback`. Extracted so
     /// callers can't drift on what "negotiate playback" means; `options` is
     /// the one axis that legitimately differs per caller.
+    #[allow(clippy::too_many_arguments)]
     fn negotiate_playback_info(
         &self,
         client: &jellyfin_api::JellyfinClient,
@@ -4770,6 +4904,8 @@ impl JellybeamCore {
         profile: &jellyfin_api::models::DeviceProfile,
         start_ticks: Option<i64>,
         options: jellyfin_api::PlaybackInfoOptions,
+        or_unnamed: bool,
+        followed: Option<&str>,
     ) -> Result<(String, jellyfin_core::PlaybackDecision), CoreError> {
         self.runtime.block_on(Self::negotiate_playback_info_async(
             client,
@@ -4777,22 +4913,47 @@ impl JellybeamCore {
             profile,
             start_ticks,
             options,
+            or_unnamed,
+            followed,
         ))
     }
 
+    /// docs/07 Several versions: `or_unnamed` asks once more, for the server's choice, when the
+    /// named version is gone. A probed source named `followed` is taken over the server's choice,
+    /// unless only that choice plays directly and nothing forced a transcode.
     async fn negotiate_playback_info_async(
         client: &jellyfin_api::JellyfinClient,
         item_id: &str,
         profile: &jellyfin_api::models::DeviceProfile,
         start_ticks: Option<i64>,
         options: jellyfin_api::PlaybackInfoOptions,
+        or_unnamed: bool,
+        followed: Option<&str>,
     ) -> Result<(String, jellyfin_core::PlaybackDecision), CoreError> {
-        let info = client
-            .get_playback_info(item_id, profile, start_ticks, options)
-            .await?;
+        let force_transcode = options.force_transcode;
+        let ask = |options| client.get_playback_info(item_id, profile, start_ticks, options);
+        let mut info = ask(options).await?;
+        if or_unnamed && info.media_sources.is_empty() {
+            let unnamed = jellyfin_api::PlaybackInfoOptions {
+                force_transcode,
+                ..Default::default()
+            };
+            info = ask(unnamed).await?;
+        }
         let play_session_id = info.play_session_id.clone().unwrap_or_default();
-        let decision = jellyfin_core::decide_playback(client, item_id, &info)?;
-        Ok((play_session_id, decision))
+        let mut decision = jellyfin_core::decide_playback(client, item_id, &info);
+        if followed.is_some() {
+            let sources = &mut info.media_sources;
+            sources.retain(|s| s.name.as_deref() == followed && !s.media_streams.is_empty());
+            let kept = jellyfin_core::decide_playback(client, item_id, &info);
+            let direct = |d: &Result<_, _>| {
+                matches!(d, Ok(jellyfin_core::PlaybackDecision::DirectPlay { .. }))
+            };
+            if direct(&kept) || (kept.is_ok() && (force_transcode || !direct(&decision))) {
+                decision = kept;
+            }
+        }
+        Ok((play_session_id, decision?))
     }
 
     fn saved_session_at(&self, index: u32) -> Result<session::SessionFile, CoreError> {
@@ -4926,7 +5087,19 @@ impl JellybeamCore {
             )
         })?;
 
-        self.install_account(Installed::of(&persisted, client));
+        let mut reset = Self::reset_account_state_locked(
+            &mut self.lock_state(),
+            Some(Installed::of(&persisted, client)),
+            AccountChange::Replace,
+        );
+        // docs/07 Several versions: the mirror opened next is built for the server's version, so a
+        // first sign-in waits for it; a restored session has it saved and never waits.
+        let unknown = persisted.server_version.is_none();
+        let refresh = reset.refresh.take_if(|_| unknown);
+        self.dispose_account_reset(reset);
+        if let Some(refresh) = refresh {
+            self.runtime.block_on(self.server_version_refresh(refresh));
+        }
         Ok(AccountInfo::of(&persisted))
     }
 
@@ -5014,9 +5187,10 @@ impl JellybeamCore {
         Installed::of(saved, client)
     }
 
-    /// [`Self::open_mirror`]'s first step: the epoch, client and directory it opens for, read
+    /// [`Self::open_mirror`]'s first step: the epoch, client and directory it opens for, and whether
+    /// the server lists a title once however many versions it has (docs/07 Several versions), read
     /// under one lock, with an already open bundle (re-entry) taken and torn down here.
-    fn open_begin(&self) -> Result<(u64, jellyfin_api::JellyfinClient, PathBuf), CoreError> {
+    fn open_begin(&self) -> Result<(u64, jellyfin_api::JellyfinClient, PathBuf, bool), CoreError> {
         let (opened, taken, stepped) = {
             let mut state = self.lock_state();
             let epoch = state.account.epoch;
@@ -5034,7 +5208,9 @@ impl JellybeamCore {
                     .syncplay
                     .step_locked(&ctx, SyncPlayIn::BusDisconnected)
             });
-            ((epoch, installed.client.clone(), dir), taken, stepped)
+            let grouped = installed.server_version.is_some_and(|v| v.at_least(12, 0));
+            let opened = (epoch, installed.client.clone(), dir, grouped);
+            (opened, taken, stepped)
         };
         drop(stepped);
         self.stop_event_bus(taken);
@@ -5061,6 +5237,7 @@ impl JellybeamCore {
         &self,
         client: &jellyfin_api::JellyfinClient,
         dir: PathBuf,
+        grouped: bool,
     ) -> Result<
         (
             BusBundle,
@@ -5102,6 +5279,8 @@ impl JellybeamCore {
             self.presence.subscribe(),
             // docs/07 Watch state: read from the session registry, never the state lock.
             Arc::new(jellyfin_core::pending_local_item_ids),
+            grouped,
+            self.versions.clone(),
         ));
         let (handle, real_bus_rx) = real_bus.unzip();
         let mirror = match opened {
@@ -5878,6 +6057,19 @@ fn filter_all_virtual_seasons(
         .collect()
 }
 
+/// docs/07 Several versions: what a session keeps of its `source` when the title has several.
+fn played_version(
+    dto: &jellyfin_api::models::BaseItemDto,
+    source: &jellyfin_api::models::MediaSourceInfo,
+) -> Option<jellyfin_core::PlayedVersion> {
+    let id = source.id.clone()?;
+    media_cache::has_versions(dto).then(|| jellyfin_core::PlayedVersion {
+        id,
+        name: source.name.clone().unwrap_or_default(),
+        runtime_ticks: source.run_time_ticks,
+    })
+}
+
 /// docs/07 §1: the position to put in the final Stopped report and whether the stop finished the
 /// item; in the end grace the runtime is reported so the server marks it played itself, and an
 /// item the mirror doesn't know is never finished early.
@@ -5915,6 +6107,55 @@ fn resolved_start_ticks(
         false,
     );
     (position > 0).then_some(position)
+}
+
+/// docs/07 Several versions: where a start of `item` begins, in `source` once it is known: the stored
+/// spot holds for the active version and any not known to differ from its length by over 5 s.
+fn starts_at(
+    from_beginning: bool,
+    item: &media_cache::PlayItem,
+    source: Option<&jellyfin_api::models::MediaSourceInfo>,
+) -> Option<i64> {
+    let spot = resolved_start_ticks(from_beginning, &item.dto)?;
+    let length = item.dto.run_time_ticks;
+    let carries = |source: &jellyfin_api::models::MediaSourceInfo| {
+        let lengths = length.zip(source.run_time_ticks);
+        source.id == item.active_version_id
+            || lengths.is_none_or(|(a, b)| (a - b).abs() <= 50_000_000)
+    };
+    let source = source.filter(|_| media_cache::has_versions(&item.dto));
+    source.is_none_or(carries).then_some(spot)
+}
+
+/// docs/07 Several versions: makes a title's reply describe its version `id`, listed first; one the
+/// server never probed has no streams, so the title's stay. Nothing when `id` is not one of several.
+fn describe_version(dto: &mut jellyfin_api::models::BaseItemDto, id: &str) {
+    let sources = &mut dto.media_sources;
+    let found = sources.iter().position(|s| s.id.as_deref() == Some(id));
+    let Some(at) = found.filter(|_| sources.len() > 1) else {
+        return;
+    };
+    sources[..=at].rotate_right(1);
+    let version = &sources[0];
+    dto.run_time_ticks = version.run_time_ticks.or(dto.run_time_ticks);
+    dto.container.clone_from(&version.container);
+    if !version.media_streams.is_empty() {
+        dto.media_streams.clone_from(&version.media_streams);
+    }
+}
+
+/// docs/07 Several versions: the version name an episode of the followed series plays by default.
+fn followed_name<'a>(
+    followed: &'a Option<(String, String)>,
+    dto: &jellyfin_api::models::BaseItemDto,
+) -> Option<&'a str> {
+    let (series, name) = followed.as_ref()?;
+    (dto.series_id?.to_string() == *series).then_some(name)
+}
+
+/// docs/07 Several versions: whether a start with no version named must ask for one first.
+fn must_ask(item: &media_cache::PlayItem) -> bool {
+    media_cache::has_versions(&item.dto) && item.active_version_id.is_none()
 }
 
 /// Builds Jellybeam TV's device profile from stored
@@ -6446,7 +6687,7 @@ pub(crate) mod tests {
         let mirror = core.require_mirror().expect("mirror open");
         let write = |ticks: i64| {
             core.runtime
-                .block_on(mirror.apply_local_user_data_and_wait("item-a", ticks, None));
+                .block_on(mirror.apply_local_user_data_and_wait("item-a", ticks, None, None));
         };
         // The listener task subscribes asynchronously: write until the throwing call lands.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -8139,9 +8380,9 @@ pub(crate) mod tests {
         seed_session(dir.path(), "http://server-a.test", "u1");
         let b = seed_session(dir.path(), "http://server-b.test", "u2");
         core.switch_session(0).expect("A is installed");
-        let (epoch, client, mirror_dir) = core.open_begin().expect("A's open begins");
+        let (epoch, client, mirror_dir, grouped) = core.open_begin().expect("A's open begins");
         let built = core
-            .build_bundle(&client, mirror_dir)
+            .build_bundle(&client, mirror_dir, grouped)
             .expect("A's mirror builds");
         let spanned = built.0.connection.clone();
         core.switch_session(1).expect("B is installed meanwhile");
@@ -8171,13 +8412,15 @@ pub(crate) mod tests {
         let (dir, core) = core_in_tempdir();
         seed_session(dir.path(), "http://server-a.test", "u1");
         assert!(core.restore_session().is_some());
-        let (first_epoch, first_client, first_dir) = core.open_begin().expect("first begins");
+        let (first_epoch, first_client, first_dir, grouped) =
+            core.open_begin().expect("first begins");
         let first = core
-            .build_bundle(&first_client, first_dir)
+            .build_bundle(&first_client, first_dir, grouped)
             .expect("first builds");
-        let (second_epoch, second_client, second_dir) = core.open_begin().expect("second begins");
+        let (second_epoch, second_client, second_dir, _) =
+            core.open_begin().expect("second begins");
         let second = core
-            .build_bundle(&second_client, second_dir)
+            .build_bundle(&second_client, second_dir, grouped)
             .expect("second builds");
         let first_connection = first.0.connection.clone();
         let second_connection = second.0.connection.clone();
@@ -10582,6 +10825,7 @@ pub(crate) mod tests {
     fn quiet_preload_request(state: &State, item: &str, generation: u64) -> PreloadRequest {
         PreloadRequest {
             generation,
+            followed: None,
             item_id: item.to_string(),
             client: state
                 .account
@@ -12483,6 +12727,7 @@ pub(crate) mod tests {
             start_ticks: 0,
             item_id: "item-1".to_string(),
             media_source_id: "ms-1".to_string(),
+            played: None,
             play_session_id: "attempt-a".to_string(),
             play_method: jellyfin_api::ReportPlayMethod::DirectPlay,
             media: jellyfin_core::ReportMedia::Video,
@@ -12522,6 +12767,7 @@ pub(crate) mod tests {
             start_ticks: 0,
             item_id: "item-1".to_string(),
             media_source_id: "ms-1".to_string(),
+            played: None,
             play_session_id: "attempt-a".to_string(),
             play_method: jellyfin_api::ReportPlayMethod::DirectPlay,
             media: jellyfin_core::ReportMedia::Video,
@@ -14505,6 +14751,7 @@ pub(crate) mod tests {
                 start_ticks: 0,
                 item_id: "item-1".to_string(),
                 media_source_id: "ms-1".to_string(),
+                played: None,
                 play_session_id: "attempt-a".to_string(),
                 play_method: jellyfin_api::ReportPlayMethod::DirectPlay,
                 media: jellyfin_core::ReportMedia::Video,
@@ -14806,6 +15053,22 @@ pub(crate) mod tests {
             .map_or(needle.is_empty(), |(_, query)| query.contains(needle))
     }
 
+    /// A PlaybackInfo answer as the server gives it: the version the latest request to `key` names,
+    /// alone, when the routed answer holds it.
+    fn only_the_named_version(shared: &MockShared, key: &str, body: String) -> String {
+        let named = unlock(&shared.bodies)
+            .iter()
+            .rfind(|(k, _)| k == key)
+            .map(|(_, request)| request["MediaSourceId"].clone());
+        let mut info: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let held = |source: &serde_json::Value| Some(&source["Id"]) == named.as_ref();
+        match info["MediaSources"].as_array_mut() {
+            Some(sources) if sources.iter().any(held) => sources.retain(held),
+            _ => return body,
+        }
+        info.to_string()
+    }
+
     /// One accepted connection's worth of [`RouteMockServer`] logic: parses
     /// the request line, resolves it against `shared` (a query-scoped route,
     /// then a scripted one, then a plain one, then a harmless default), and
@@ -14914,13 +15177,16 @@ pub(crate) mod tests {
             .or(query_configured)
             .or_else(|| scripted_configured.map(|(_, response)| response))
             .or_else(|| unlock(&shared.routes).get(&key).cloned());
-        let (status, body) = configured.unwrap_or_else(|| {
+        let (status, mut body) = configured.unwrap_or_else(|| {
             if method == "GET" {
                 (200, r#"{"Items":[],"TotalRecordCount":0}"#.to_string())
             } else {
                 (204, String::new())
             }
         });
+        if path.ends_with("/PlaybackInfo") {
+            body = only_the_named_version(&shared, &key, body);
+        }
         // Every HTTP/1.1 status line requires a reason phrase; only the
         // numeric `status` is ever asserted on, never this text.
         let reason = match status {
@@ -16898,6 +17164,8 @@ pub(crate) mod tests {
             play_count: 0,
             album_artist_id: None,
             media_type: None,
+            version_count: None,
+            version_name: None,
         }
     }
 
@@ -17042,8 +17310,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Sign-in fetches `/System/Info/Public` in the background; once it
-    /// settles both the live gate and the on-disk record reflect it.
+    /// A first sign-in fetches `/System/Info/Public` before it answers; both the live gate and the
+    /// on-disk record reflect it.
     #[test]
     fn sign_in_refreshes_server_version_and_persists_it() {
         // A real AuthenticationResult response's User.Id must parse as a
@@ -17077,11 +17345,11 @@ pub(crate) mod tests {
             .expect("sign_in against mock server");
         assert_eq!(account.user_id, REAL_USER_ID);
 
-        wait_until(
-            || core.server_at_least(12, 0),
-            "server_at_least(12, 0) once the background version refresh settles",
-        );
+        // docs/07 Several versions: known before the sign-in answers, since the mirror opens next.
+        assert!(core.server_at_least(12, 0));
         assert_eq!(core.server_version(), Some("12.0.0".to_string()));
+        let (_, _, _, grouped) = core.open_begin().expect("signed in");
+        assert!(grouped);
 
         let sessions = session::load_list(dir.path());
         let record = sessions
@@ -17090,6 +17358,949 @@ pub(crate) mod tests {
             .find(|s| s.user_id == REAL_USER_ID)
             .expect("session was persisted");
         assert_eq!(record.server_version.as_deref(), Some("12.0.0"));
+    }
+
+    const TITLE: &str = "00000000-0000-0000-0000-000000000011";
+    const SINGLE: &str = "00000000-0000-0000-0000-000000000012";
+    const OTHER_ITEM: &str = "00000000-0000-0000-0000-000000000022";
+
+    /// The version whose spot the mirror holds for [`TITLE`].
+    fn active_version(core: &JellybeamCore) -> Option<String> {
+        let mirror = core.require_mirror().expect("open");
+        mirror.play_item(TITLE)?.active_version_id
+    }
+
+    /// Signed in to a server that groups versions: [`TITLE`] has two, last watched in
+    /// [`OTHER_ITEM`] at 15 minutes, and [`SINGLE`] has one.
+    fn core_with_two_versions() -> (tempfile::TempDir, Arc<JellybeamCore>, RouteMockServer) {
+        // One test at a time: the reports still in flight are known by item id, process-wide, and
+        // hold back every refresh of [`TITLE`].
+        static TURN: Mutex<()> = Mutex::new(());
+        thread_local!(static MINE: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) });
+        MINE.with_borrow_mut(|mine| {
+            mine.get_or_insert_with(|| {
+                TURN.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+        });
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        let (dir, core, mock) = core_signed_in_against_routes();
+        let mut saved = session::load_list(dir.path()).sessions.remove(0);
+        saved.server_version = Some("12.0.0".to_string());
+        core.install_account(JellybeamCore::installed_from_saved(&saved));
+        let row = |id: &str, count: i32, spot: i64| {
+            serde_json::json!({
+                "Id": id, "Name": "Sample Movie", "Type": "Movie", "MediaSourceCount": count,
+                "RunTimeTicks": 72_000_000_000i64,
+                "UserData": {"Key": "k", "Played": false, "PlaybackPositionTicks": spot}
+            })
+        };
+        let list = |items: &[serde_json::Value]| serde_json::json!({ "Items": items, "TotalRecordCount": items.len() });
+        let page = list(&[row(TITLE, 2, 0), row(SINGLE, 1, 0)]);
+        let view = "00000000-0000-0000-0000-000000000010";
+        mock.route("GET", "/UserViews", 200, user_views_json(view, "movies"));
+        mock.route("GET", "/Items", 200, page);
+        let watched = list(&[row(OTHER_ITEM, 2, 9_000_000_000)]);
+        mock.route("GET", "/UserItems/Resume", 200, watched);
+        let sources = serde_json::json!([
+            { "Id": own, "Name": "One" }, { "Id": other, "Name": "Other" }
+        ]);
+        let looked_up = serde_json::json!({ "Id": OTHER_ITEM, "MediaSources": sources });
+        mock.route(
+            "GET",
+            &format!("/Users/u1/Items/{OTHER_ITEM}"),
+            200,
+            looked_up,
+        );
+        core.open_mirror().expect("opens against the mock");
+        wait_until_for(
+            Duration::from_secs(10), // Placed by a later pass of the 1.5 s refresh.
+            || active_version(&core).as_deref() == Some(other.as_str()),
+            "the version to be placed",
+        );
+        (dir, core, mock)
+    }
+
+    /// docs/07 Several versions: a start and its preload name the version the stored spot belongs to,
+    /// a named one wins, and a one-version title's request names none.
+    #[test]
+    fn a_start_names_the_active_version_and_uses_only_its_preload() {
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        let (_dir, core, mock) = core_with_two_versions();
+        let answers = |id: &str, source: &str| {
+            let (_, info) = playback_fixture(
+                "Sample Movie",
+                source,
+                Some("mkv"),
+                true,
+                None,
+                None,
+                "session",
+            );
+            mock.route("POST", &format!("/Items/{id}/PlaybackInfo"), 200, info);
+        };
+        let named = |id: &str| -> Vec<serde_json::Value> {
+            let path = format!("/Items/{id}/PlaybackInfo");
+            let bodies = mock.request_bodies_containing("POST", &path);
+            bodies
+                .iter()
+                .map(|body| body["MediaSourceId"].clone())
+                .collect()
+        };
+
+        answers(TITLE, &other);
+        core.preload_playback(TITLE.to_string(), None);
+        wait_for_preload_idle(&core);
+        assert_eq!(named(TITLE), [other.as_str()], "the preload names it");
+        let plan = core
+            .prepare_playback_now(TITLE.to_string(), false)
+            .expect("a plan");
+        assert_eq!(
+            named(TITLE),
+            [other.as_str()],
+            "the start asks nothing more"
+        );
+        assert_eq!(plan.media_source_id, other);
+        assert_eq!(plan.start_position_ticks, 9_000_000_000);
+
+        core.preload_playback(TITLE.to_string(), None);
+        wait_for_preload_idle(&core);
+        answers(TITLE, &own);
+        let request = core.next_request();
+        let picked = Some(own.clone());
+        let plan = core
+            .prepare_playback(TITLE.to_string(), false, request, picked, None, None)
+            .expect("a plan");
+        assert_eq!(
+            named(TITLE),
+            [&other, &other, &own].map(String::as_str),
+            "a named version wins"
+        );
+        assert_eq!(plan.media_source_id, own);
+
+        answers(TITLE, &other);
+        core.prepare_playback_now(own.clone(), false)
+            .expect("a plan");
+        assert_eq!(
+            named(TITLE).last(),
+            Some(&other.as_str().into()),
+            "the title's id in another format is no pick"
+        );
+
+        answers(SINGLE, "ms-1");
+        core.prepare_playback_now(SINGLE.to_string(), false)
+            .expect("a plan");
+        assert_eq!(named(SINGLE), [serde_json::Value::Null]);
+    }
+
+    /// Every `PlaybackInfo` body sent for [`TITLE`]: the version it names and its start.
+    fn asked_for_title(mock: &RouteMockServer) -> Vec<(serde_json::Value, serde_json::Value)> {
+        let path = format!("/Items/{TITLE}/PlaybackInfo");
+        let bodies = mock.request_bodies_containing("POST", &path);
+        let field = |body: &serde_json::Value, name: &str| body[name].clone();
+        let asked = bodies.iter();
+        asked
+            .map(|body| (field(body, "MediaSourceId"), field(body, "StartTimeTicks")))
+            .collect()
+    }
+
+    /// docs/07 Several versions: a press asks only for a title with several and none active, which
+    /// is also not preloaded.
+    #[test]
+    fn only_a_title_with_no_active_version_needs_a_choice() {
+        let (_dir, core, mock) = core_with_two_versions();
+        assert!(core.several_versions_seen());
+        let needs = |id: &str| core.needs_version_choice(id.to_string());
+        assert!(!needs(TITLE), "one is active");
+        assert!(!needs(SINGLE));
+        assert!(!needs("00000000-0000-0000-0000-000000000099"), "not here");
+
+        let mirror = core.require_mirror().expect("open");
+        core.runtime
+            .block_on(mirror.apply_local_user_data_and_wait(TITLE, 0, Some(true), None));
+        assert!(needs(TITLE), "a finished title asks again");
+        assert!(needs(&TITLE.replace('-', "")));
+        core.preload_playback(TITLE.to_string(), None);
+        wait_for_preload_idle(&core);
+        assert!(asked_for_title(&mock).is_empty(), "nothing to preload yet");
+    }
+
+    /// docs/07 Several versions: a server before 12 keeps no active version, so each press asks.
+    #[test]
+    fn an_older_server_always_asks_for_a_title_with_several_versions() {
+        for (count, asks) in [(1, false), (2, true)] {
+            let (_dir, core, mock) = core_signed_in_against_routes();
+            let view = "00000000-0000-0000-0000-000000000010";
+            mock.route("GET", "/UserViews", 200, user_views_json(view, "movies"));
+            let item = serde_json::json!({
+                "Id": TITLE, "Name": "Sample Movie", "Type": "Movie", "MediaSourceCount": count,
+                "RunTimeTicks": 72_000_000_000i64,
+                "UserData": {"Key": "k", "Played": false, "PlaybackPositionTicks": 9_000_000_000i64}
+            });
+            let page = serde_json::json!({ "Items": [item], "TotalRecordCount": 1 });
+            mock.route("GET", "/Items", 200, page);
+            core.open_mirror().expect("opens against the mock");
+            let mirror = core.require_mirror().expect("open");
+            wait_until(|| mirror.play_item(TITLE).is_some(), "the title to land");
+            assert_eq!(core.several_versions_seen(), asks);
+            assert_eq!(core.needs_version_choice(TITLE.to_string()), asks);
+        }
+    }
+
+    /// docs/07 Several versions: the stored spot carries over to a version of the same length, and
+    /// any other starts over, also in the URL of a transcode.
+    #[test]
+    fn a_version_of_another_length_starts_over() {
+        const LENGTH: i64 = 72_000_000_000;
+        const SPOT: i64 = 9_000_000_000;
+        const SECOND: i64 = 10_000_000;
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        let (_dir, core, mock) = core_with_two_versions();
+        let path = format!("/Items/{TITLE}/PlaybackInfo");
+        let start = |quality: PlaybackQuality, source: &str, length: Option<i64>| {
+            let mut settings = core.get_settings();
+            settings.playback_quality = quality;
+            core.set_settings(settings);
+            let direct = quality == PlaybackQuality::DirectPlay;
+            let url = (!direct).then_some("/videos/x/master.m3u8?VideoCodec=h264");
+            let codecs = Some((Some("hevc"), Some("aac")));
+            let (_, mut info) = playback_fixture(
+                "Sample",
+                source,
+                Some("mkv"),
+                direct,
+                url,
+                codecs,
+                "session",
+            );
+            info["MediaSources"][0]["RunTimeTicks"] = length.into();
+            mock.route("POST", &path, 200, info);
+            let before = asked_for_title(&mock).len();
+            let (request, picked) = (core.next_request(), Some(source.to_string()));
+            let plan = core
+                .prepare_playback(TITLE.to_string(), false, request, picked, None, None)
+                .expect("a plan");
+            let asked = asked_for_title(&mock).split_off(before);
+            let starts: Vec<_> = asked
+                .iter()
+                .map(|(_, at)| at.as_i64().unwrap_or(0))
+                .collect();
+            (plan.start_position_ticks, starts)
+        };
+        let direct = PlaybackQuality::DirectPlay;
+        for (source, length, at) in [
+            (&own, Some(LENGTH + 5 * SECOND), SPOT),
+            (&own, Some(LENGTH - 6 * SECOND), 0),
+            (&own, None, SPOT),
+            (&other, None, SPOT),
+        ] {
+            let started = start(direct, source, length);
+            assert_eq!(started, (at, vec![SPOT]), "{source} {length:?}");
+        }
+        let cap = PlaybackQuality::Cap { max_bps: 8_000_000 };
+        for (quality, same) in [(PlaybackQuality::Auto, 2), (cap, 1)] {
+            let (at, asked) = start(quality, &own, Some(LENGTH));
+            assert_eq!((at, asked), (SPOT, vec![SPOT; same]), "{quality:?}");
+            let (at, asked) = start(quality, &own, Some(LENGTH / 2));
+            assert_eq!((at, asked), (0, vec![SPOT, 0]), "{quality:?}");
+        }
+    }
+
+    /// docs/07 Several versions: a stored version that is gone gives way to the server's choice, once;
+    /// one the caller named does not.
+    #[test]
+    fn a_deleted_active_version_falls_back_to_the_servers_choice() {
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        let null = serde_json::Value::Null;
+        for (picked, preloaded) in [(None, false), (None, true), (Some(other.clone()), false)] {
+            let (_dir, core, mock) = core_with_two_versions();
+            let gone = serde_json::json!({ "MediaSources": [], "PlaySessionId": "gone" });
+            let (_, mut info) =
+                playback_fixture("Sample", &own, Some("mkv"), true, None, None, "session");
+            info["MediaSources"][0]["RunTimeTicks"] = 72_000_000_000i64.into();
+            let mut answers = vec![gone; 1 + usize::from(preloaded)];
+            answers.push(info);
+            let path = format!("/Items/{TITLE}/PlaybackInfo");
+            mock.route_script("POST", &path, answers, vec![]);
+            if preloaded {
+                core.preload_playback(TITLE.to_string(), None);
+                wait_for_preload_idle(&core);
+            }
+            let before = asked_for_title(&mock).len();
+            let (request, named) = (core.next_request(), picked.is_some());
+            let plan = core.prepare_playback(TITLE.to_string(), false, request, picked, None, None);
+            let asked = asked_for_title(&mock).split_off(before);
+            let asked: Vec<_> = asked.into_iter().map(|(id, _)| id).collect();
+            let other = serde_json::Value::from(other.as_str());
+            if named {
+                assert!(plan.is_err());
+                assert_eq!(asked, [other]);
+            } else {
+                assert_eq!(plan.expect("a plan").media_source_id, own);
+                assert_eq!(asked, [other, null.clone()]);
+            }
+        }
+
+        // Under a cap another length asks once more: of the version that answered, not the gone one.
+        let (_dir, core, mock) = core_with_two_versions();
+        let mut settings = core.get_settings();
+        settings.playback_quality = PlaybackQuality::Cap { max_bps: 8_000_000 };
+        core.set_settings(settings);
+        let gone = serde_json::json!({ "MediaSources": [], "PlaySessionId": "gone" });
+        let url = Some("/videos/x/master.m3u8?VideoCodec=h264");
+        let codecs = Some((Some("hevc"), Some("aac")));
+        let (_, mut info) =
+            playback_fixture("Sample", &own, Some("mkv"), false, url, codecs, "session");
+        info["MediaSources"][0]["RunTimeTicks"] = 36_000_000_000i64.into();
+        let path = format!("/Items/{TITLE}/PlaybackInfo");
+        mock.route_script("POST", &path, vec![gone, info.clone(), info], vec![]);
+        let request = core.next_request();
+        let plan = core.prepare_playback(TITLE.to_string(), false, request, None, None, None);
+        assert_eq!(plan.expect("a plan").start_position_ticks, 0);
+        let asked: Vec<_> = asked_for_title(&mock).into_iter().map(|a| a.0).collect();
+        assert_eq!(asked, [other.into(), null, own.into()]);
+    }
+
+    /// docs/07 Several versions: the picker's rows, each saying where a resume of it starts.
+    #[test]
+    fn detail_lists_the_versions_and_where_each_starts() {
+        const LENGTH: i64 = 72_000_000_000;
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        let (_dir, core, mock) = core_with_two_versions();
+        let source = |id: &str, name: &str, length: i64| {
+            serde_json::json!({
+                "Id": id, "Name": name, "RunTimeTicks": length, "Size": 1000,
+                "Container": "mkv", "Bitrate": 4_700_000,
+                "MediaStreams": [
+                    { "Type": "Video", "Width": 1920, "Height": 1080 },
+                    { "Type": "Audio", "Title": "Commentary" },
+                    { "Type": "Subtitle", "IsTextSubtitleStream": true },
+                    { "Type": "Subtitle", "IsTextSubtitleStream": false }
+                ]
+            })
+        };
+        let mut sources = vec![
+            source(&own, "Theatrical", LENGTH),
+            source(&other, "Remux", LENGTH),
+            source("cut", "Extended", LENGTH * 2),
+        ];
+        let versions = |sources: &[serde_json::Value]| {
+            let item = serde_json::json!({ "Id": TITLE, "Type": "Movie", "MediaSources": sources });
+            let page = serde_json::json!({ "Items": [item], "TotalRecordCount": 1 });
+            mock.route("GET", "/Items", 200, page);
+            let detail = core.get_item_detail(TITLE.to_string(), None);
+            let versions = detail.expect("detail").versions.into_iter();
+            let facts = versions.map(|v| {
+                let streams = v.streams.into_iter();
+                let streams: Vec<_> = streams.map(|s| (s.title, s.is_text_subtitle)).collect();
+                let file = (v.container, v.bitrate, v.runtime_ticks);
+                (
+                    (v.id, v.name, streams, file),
+                    (v.size_bytes, v.active, v.resume_ticks),
+                )
+            });
+            facts.collect::<Vec<_>>()
+        };
+        let row = |id: &str, name: &str, length, resume_ticks: Option<i64>| {
+            let of = |title: Option<&str>, text| (title.map(str::to_string), text);
+            let streams = vec![
+                of(None, false),
+                of(Some("Commentary"), false),
+                of(None, true),
+                of(None, false),
+            ];
+            let file = (Some("mkv".to_string()), Some(4_700_000), Some(length));
+            let active = resume_ticks.is_some() && id == other;
+            (
+                (id.to_string(), name.to_string(), streams, file),
+                (Some(1000), active, resume_ticks),
+            )
+        };
+        let rows = |spot: Option<i64>| {
+            [
+                row(&own, "Theatrical", LENGTH, spot),
+                row(&other, "Remux", LENGTH, spot),
+                row("cut", "Extended", LENGTH * 2, spot.map(|_| 0)),
+            ]
+        };
+        assert_eq!(versions(&sources), rows(Some(9_000_000_000)));
+
+        let mirror = core.require_mirror().expect("open");
+        core.runtime
+            .block_on(mirror.apply_local_user_data_and_wait(TITLE, 0, Some(true), None));
+        assert_eq!(versions(&sources), rows(None));
+        sources.truncate(1);
+        assert_eq!(versions(&sources), []);
+    }
+
+    /// docs/07 Several versions: the page and the playing file's facts describe the active version, not
+    /// the title's own file; a version the server never probed leaves the title's tracks.
+    #[test]
+    fn detail_describes_the_active_version() {
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        let (_dir, core, mock) = core_with_two_versions();
+        let streams = |width: i32| serde_json::json!([{ "Type": "Video", "Width": width }]);
+        let route = |others: serde_json::Value| {
+            let item = serde_json::json!({
+                "Id": TITLE, "Type": "Movie", "RunTimeTicks": 100, "Container": "mkv",
+                "MediaStreams": streams(1920),
+                "MediaSources": [
+                    { "Id": own, "RunTimeTicks": 100, "Container": "mkv", "Size": 1, "MediaStreams": streams(1920) },
+                    { "Id": other, "RunTimeTicks": 200, "Container": "mp4", "Size": 2, "MediaStreams": others }
+                ]
+            });
+            let page = serde_json::json!({ "Items": [item], "TotalRecordCount": 1 });
+            mock.route("GET", "/Items", 200, page);
+        };
+        let page = || {
+            let detail = core.get_item_detail(TITLE.to_string(), None);
+            let d = detail.expect("detail");
+            let order: Vec<_> = d.versions.iter().map(|v| v.id.clone()).collect();
+            assert_eq!(order, [own.clone(), other.clone()], "server order");
+            let facts = (d.run_time_ticks, d.container, d.size_bytes);
+            (d.media_streams[0].width, facts)
+        };
+        let active = (Some(200), Some("mp4".to_string()), Some(2));
+        route(streams(3840));
+        assert_eq!(page(), (Some(3840), active.clone()));
+        let osd = |id: &str| {
+            let detail = core.get_playback_osd_detail(TITLE.to_string(), id.to_string(), None);
+            let d = detail.expect("detail");
+            (d.media_streams[0].width, d.container, d.size_bytes)
+        };
+        assert_eq!(osd(&own), (Some(1920), Some("mkv".to_string()), Some(1)));
+        assert_eq!(osd(&other), (Some(3840), Some("mp4".to_string()), Some(2)));
+        route(serde_json::json!([]));
+        assert_eq!(page(), (Some(1920), active));
+    }
+
+    /// docs/07 Several versions: the page's verdict is the active version's alone, the title's
+    /// without one; the player's own request describes the version it plays.
+    #[test]
+    fn detail_judges_the_active_version_and_the_player_sees_its_own() {
+        use crate::types::Playability::{DirectPlay, WontPlay};
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        let (_dir, core, mock) = core_with_two_versions();
+        core.set_settings(Settings {
+            playback_quality: PlaybackQuality::DirectPlay,
+            ..core.get_settings()
+        });
+        let source = |id: &str, length: i64, codec: &str| {
+            serde_json::json!({
+                "Id": id, "Name": id, "Container": "mkv", "RunTimeTicks": length, "SupportsDirectPlay": true,
+                "MediaStreams": [{ "Type": "Video", "Codec": codec }]
+            })
+        };
+        let sources = [source(&own, 100, "h264"), source(&other, 200, "vc1")];
+        let item = serde_json::json!({
+            "Id": TITLE, "Type": "Movie", "RunTimeTicks": 100, "MediaSources": sources
+        });
+        let page = serde_json::json!({ "Items": [item], "TotalRecordCount": 1 });
+        mock.route("GET", "/Items", 200, page);
+        let detail = |epoch: Option<u64>| {
+            let detail = core.get_item_detail(TITLE.to_string(), epoch);
+            let d = detail.expect("detail");
+            let rows: Vec<_> = d.versions.iter().map(|v| (&v.id, &v.playability)).collect();
+            assert!(
+                matches!(rows[..], [(a, DirectPlay), (b, WontPlay { .. })] if *a == own && *b == other),
+                "server order, each version judged alone: {rows:?}"
+            );
+            (d.playability, d.run_time_ticks)
+        };
+        let epoch = Some(core.account_epoch());
+        assert!(matches!(detail(None), (WontPlay { .. }, Some(200))));
+        assert_eq!(detail(epoch).1, Some(200), "nothing plays");
+
+        let info = serde_json::json!({ "MediaSources": [source(&own, 100, "h264")], "PlaySessionId": "s" });
+        mock.route("POST", &format!("/Items/{TITLE}/PlaybackInfo"), 200, info);
+        let (request, version) = (core.next_request(), Some(own.clone()));
+        core.prepare_playback(TITLE.to_string(), true, request, version, None, None)
+            .expect("a plan");
+        assert_eq!(
+            active_version(&core),
+            Some(other.clone()),
+            "no checkpoint yet"
+        );
+        assert_eq!(detail(epoch), (DirectPlay, Some(100)));
+        assert_eq!(detail(None).1, Some(200), "the page");
+
+        let mirror = core.require_mirror().expect("open");
+        core.runtime
+            .block_on(mirror.apply_local_user_data_and_wait(TITLE, 0, Some(true), None));
+        assert_eq!(active_version(&core), None);
+        assert_eq!(detail(None), (DirectPlay, Some(100)), "no active version");
+    }
+
+    /// docs/18 §6: the page's verdict and size are those of the version its other facts describe: the
+    /// active one, else the title's own wherever the server lists it, else any (own not listed).
+    #[test]
+    fn detail_judges_the_version_it_describes() {
+        use crate::types::Playability::{DirectPlay, WillTranscode};
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        let (_dir, core, mock) = core_with_two_versions();
+        core.set_settings(Settings {
+            playback_quality: PlaybackQuality::Auto,
+            ..core.get_settings()
+        });
+        let page = |sources: &[(&str, &str, i64)]| {
+            let sources: Vec<_> = sources
+                .iter()
+                .map(|(id, codec, size)| {
+                    serde_json::json!({
+                        "Id": id, "Container": "mkv", "Size": size,
+                        "MediaStreams": [{ "Type": "Video", "Codec": codec }]
+                    })
+                })
+                .collect();
+            let item = serde_json::json!({ "Id": TITLE, "Type": "Movie", "MediaSources": sources });
+            let page = serde_json::json!({ "Items": [item], "TotalRecordCount": 1 });
+            mock.route("GET", "/Items", 200, page);
+            let before = mock.hit_count("GET", "/Users/Me");
+            let d = core
+                .get_item_detail(TITLE.to_string(), None)
+                .expect("detail");
+            let direct = match d.playability {
+                DirectPlay => true,
+                WillTranscode { .. } => false,
+                verdict => panic!("{verdict:?}"),
+            };
+            let asked = mock.hit_count("GET", "/Users/Me") - before;
+            (direct, d.size_bytes, asked)
+        };
+        let (own, other) = (own.as_str(), other.as_str());
+        assert_eq!(
+            page(&[(own, "vc1", 1), (other, "h264", 2)]),
+            (true, Some(2), 0),
+            "active"
+        );
+        assert_eq!(
+            page(&[("new", "h264", 3), (own, "vc1", 1)]),
+            (false, Some(1), 1),
+            "the active version is gone"
+        );
+
+        let mirror = core.require_mirror().expect("open");
+        core.runtime
+            .block_on(mirror.apply_local_user_data_and_wait(TITLE, 0, Some(true), None));
+        assert_eq!(active_version(&core), None);
+        for (sources, shown) in [
+            (
+                vec![(other, "h264", 2), (own, "vc1", 1)],
+                (false, Some(1), 1),
+            ),
+            (
+                vec![(other, "vc1", 2), (own, "h264", 1)],
+                (true, Some(1), 0),
+            ),
+            (
+                vec![(other, "vc1", 2), ("new", "h264", 3)],
+                (true, Some(2), 0),
+            ),
+            (vec![(own, "vc1", 1)], (false, Some(1), 1)),
+        ] {
+            assert_eq!(page(&sources), shown, "{sources:?}");
+        }
+    }
+
+    const SERIES: &str = "00000000-0000-0000-0000-000000000030";
+    const EPISODES: [&str; 4] = [
+        "00000000-0000-0000-0000-000000000031",
+        "00000000-0000-0000-0000-000000000032",
+        "00000000-0000-0000-0000-000000000033",
+        "00000000-0000-0000-0000-000000000034",
+    ];
+
+    /// Signed in to a server that groups versions: the episodes of [`SERIES`], two versions each,
+    /// none watched.
+    fn core_with_episodes() -> (tempfile::TempDir, Arc<JellybeamCore>, RouteMockServer) {
+        let (dir, core, mock) = core_signed_in_against_routes();
+        let mut saved = session::load_list(dir.path()).sessions.remove(0);
+        saved.server_version = Some("12.0.0".to_string());
+        core.install_account(JellybeamCore::installed_from_saved(&saved));
+        let rows = EPISODES.map(|id| {
+            serde_json::json!({
+                "Id": id, "Name": "Sample", "Type": "Episode", "SeriesId": SERIES,
+                "MediaSourceCount": 2, "RunTimeTicks": 36_000_000_000i64,
+                "UserData": {"Key": "k", "Played": false, "PlaybackPositionTicks": 0}
+            })
+        });
+        let view = "00000000-0000-0000-0000-000000000010";
+        mock.route("GET", "/UserViews", 200, user_views_json(view, "tvshows"));
+        let page = serde_json::json!({ "Items": rows, "TotalRecordCount": 4 });
+        mock.route("GET", "/Items", 200, page);
+        let none = serde_json::json!({ "Items": [], "TotalRecordCount": 0 });
+        mock.route("GET", "/UserItems/Resume", 200, none);
+        core.open_mirror().expect("opens against the mock");
+        wait_until(
+            || {
+                EPISODES
+                    .iter()
+                    .all(|id| core.needs_version_choice(id.to_string()))
+            },
+            "the episodes to land",
+        );
+        (dir, core, mock)
+    }
+
+    /// Answers `episode`'s PlaybackInfo with `versions`: id, name, and how the
+    /// server judged it: "direct", "transcode", "blind" (no codecs) or "unprobed" (no tracks).
+    fn answer_versions(mock: &RouteMockServer, episode: &str, versions: &[(&str, &str, &str)]) {
+        let sources: Vec<_> = versions
+            .iter()
+            .map(|(id, name, verdict)| {
+                let codec = (*verdict != "blind").then_some("h264");
+                let video = serde_json::json!({ "Type": "Video", "Codec": codec });
+                let (direct, probed) = (*verdict == "direct", *verdict != "unprobed");
+                serde_json::json!({
+                    "Id": id, "Name": name, "Container": "mkv", "RunTimeTicks": 36_000_000_000i64,
+                    "SupportsDirectPlay": direct, "MediaStreams": probed.then_some(vec![video]).unwrap_or_default(),
+                    "TranscodingUrl": (!direct).then_some("/videos/x/master.m3u8")
+                })
+            })
+            .collect();
+        let info =
+            serde_json::json!({ "MediaSources": sources, "PlaySessionId": format!("s-{episode}") });
+        mock.route("POST", &format!("/Items/{episode}/PlaybackInfo"), 200, info);
+    }
+
+    /// The version each PlaybackInfo of `episode` named.
+    fn versions_named(mock: &RouteMockServer, episode: &str) -> Vec<serde_json::Value> {
+        let path = format!("/Items/{episode}/PlaybackInfo");
+        let bodies = mock.request_bodies_containing("POST", &path);
+        bodies.iter().map(|b| b["MediaSourceId"].clone()).collect()
+    }
+
+    /// docs/07 Several versions: the next episode keeps the version name last played in its series,
+    /// asking nothing more; a stored version, a version without tracks and another series don't follow it.
+    #[test]
+    fn the_next_episode_keeps_the_version_name() {
+        let (dir, core, mock) = core_with_episodes();
+        let [first, next, third, fourth] = EPISODES;
+        let null = serde_json::Value::Null;
+        let start = |id: &str, version: Option<&str>| {
+            let (request, version) = (core.next_request(), version.map(str::to_string));
+            let plan = core.prepare_playback(id.to_string(), false, request, version, None, None);
+            plan.expect("a plan")
+        };
+        let dwell = |id: &str| {
+            core.preload_playback(id.to_string(), None);
+            wait_for_preload_idle(&core);
+        };
+        answer_versions(&mock, first, &[("b", "Two", "direct")]);
+        for id in [next, fourth] {
+            answer_versions(&mock, id, &[("c", "One", "direct"), ("d", "Two", "direct")]);
+        }
+        answer_versions(
+            &mock,
+            third,
+            &[("c", "One", "direct"), ("d", "Two", "unprobed")],
+        );
+
+        dwell(next);
+        assert!(versions_named(&mock, next).is_empty(), "nothing plays yet");
+        start(first, Some("b"));
+        dwell(next);
+        assert_eq!(versions_named(&mock, next), [null.clone()]);
+        let plan = start(next, None);
+        assert_eq!(plan.media_source_id, "d");
+        assert_eq!(
+            versions_named(&mock, next).len(),
+            1,
+            "the preload served it"
+        );
+
+        core.stop_playback(plan.play_session_id, 0);
+        dwell(third);
+        assert!(versions_named(&mock, third).is_empty(), "nothing plays");
+        assert_eq!(start(third, None).media_source_id, "c", "no tracks");
+        assert_eq!(versions_named(&mock, third), [null]);
+
+        // A pick makes the name "One", but this episode's own version is stored.
+        start(third, Some("c"));
+        answer_versions(
+            &mock,
+            next,
+            &[("d", "Two", "direct"), ("c", "One", "direct")],
+        );
+        assert_eq!(start(next, None).media_source_id, "d", "stored");
+        assert_eq!(versions_named(&mock, next).last(), Some(&"d".into()));
+
+        let of = |series: &str| Some((series.to_string(), "Two".to_string()));
+        core.lock_state().followed_version = of(TITLE);
+        assert_eq!(start(fourth, None).media_source_id, "c", "another series");
+        core.lock_state().followed_version = of(SERIES);
+        let saved = session::load_list(dir.path()).sessions.remove(0);
+        core.install_account(JellybeamCore::installed_from_saved(&saved));
+        assert_eq!(
+            core.lock_state().followed_version,
+            of(SERIES),
+            "a playback goes on through an account switch"
+        );
+    }
+
+    /// docs/07 Several versions: only a playback that installed changes the name, and an episode
+    /// without it leaves it for the next one that has it.
+    #[test]
+    fn the_followed_name_changes_only_with_a_chosen_version_that_plays() {
+        let (_dir, core, mock) = core_with_episodes();
+        let [first, next, third, fourth] = EPISODES;
+        let play = |core: &JellybeamCore, id: &str, version: Option<&str>| {
+            let (request, version) = (core.next_request(), version.map(str::to_string));
+            core.prepare_playback(id.to_string(), false, request, version, None, None)
+                .map(|plan| plan.media_source_id)
+        };
+        let name = || core.lock_state().followed_version.clone().map(|f| f.1);
+        answer_versions(&mock, first, &[("b", "Two", "direct")]);
+        answer_versions(&mock, third, &[("c", "One", "direct")]);
+        let held = mock.gate("POST", &format!("/Items/{third}/PlaybackInfo"), 0);
+        let slow = {
+            let core = core.clone();
+            std::thread::spawn(move || play(&core, third, Some("c")))
+        };
+        wait_until(
+            || !versions_named(&mock, third).is_empty(),
+            "the slow start",
+        );
+        play(&core, first, Some("b")).expect("the newer start");
+        held.open();
+        let result = slow.join().expect("thread");
+        assert!(matches!(result, Err(CoreError::StalePlaybackSession)));
+        assert_eq!(name().as_deref(), Some("Two"), "the abandoned start");
+
+        let others = [("c", "One", "direct"), ("e", "Three", "direct")];
+        answer_versions(&mock, next, &others);
+        assert_eq!(play(&core, next, None).expect("a plan"), "c");
+        assert_eq!(name().as_deref(), Some("Two"), "the server's choice");
+        let both = [("c", "One", "direct"), ("d", "Two", "direct")];
+        answer_versions(&mock, fourth, &both);
+        assert_eq!(play(&core, fourth, None).expect("a plan"), "d");
+        play(&core, third, Some("c")).expect("a pick");
+        assert_eq!(name().as_deref(), Some("One"), "a pick replaces it");
+    }
+
+    /// docs/07 Several versions: the name never turns a direct play into a transcode, or into
+    /// Direct Play's refusal; when both versions transcode, it keeps the name.
+    #[test]
+    fn a_followed_version_that_needs_a_transcode_loses_to_a_direct_one() {
+        let cap = PlaybackQuality::Cap { max_bps: 8_000_000 };
+        for (quality, one, two, plays) in [
+            (PlaybackQuality::Auto, "direct", "transcode", "c"),
+            (PlaybackQuality::DirectPlay, "direct", "transcode", "c"),
+            (PlaybackQuality::DirectPlay, "direct", "blind", "d"),
+            (cap, "transcode", "transcode", "d"),
+            (PlaybackQuality::Auto, "transcode", "transcode", "d"),
+        ] {
+            let (_dir, core, mock) = core_with_episodes();
+            let [first, next, ..] = EPISODES;
+            core.set_settings(Settings {
+                playback_quality: quality,
+                ..core.get_settings()
+            });
+            answer_versions(&mock, first, &[("b", "Two", "direct")]);
+            answer_versions(&mock, next, &[("c", "One", one), ("d", "Two", two)]);
+            let start = |id: &str, version: Option<&str>| {
+                let (request, version) = (core.next_request(), version.map(str::to_string));
+                core.prepare_playback(id.to_string(), false, request, version, None, None)
+                    .map(|plan| plan.media_source_id)
+            };
+            if quality == cap {
+                answer_versions(&mock, first, &[("b", "Two", "transcode")]);
+            }
+            start(first, Some("b")).expect("a plan");
+            let played = start(next, None).expect("never refused");
+            assert_eq!(played, plays, "{quality:?}, {two}");
+        }
+    }
+
+    /// docs/18 §3.1: Auto's second request names the version the first one answered with, even with
+    /// no stream to name, so the server can't answer it with another.
+    #[test]
+    fn autos_second_request_names_the_version_it_plays() {
+        let auto = |core: &JellybeamCore| {
+            core.set_settings(Settings {
+                playback_quality: PlaybackQuality::Auto,
+                tolerate_mislabeled_levels: false, // A transcode verdict transcodes up front.
+                ..core.get_settings()
+            });
+        };
+        let start = |core: &JellybeamCore, id: &str, version: Option<&str>| {
+            let (request, version) = (core.next_request(), version.map(str::to_string));
+            let plan = core.prepare_playback(id.to_string(), false, request, version, None, None);
+            plan.expect("a plan").media_source_id
+        };
+        let null = serde_json::Value::Null;
+        let mut wrong = Vec::new();
+        let mut check = |case: &str,
+                         plays: String,
+                         asked: Vec<serde_json::Value>,
+                         first: serde_json::Value,
+                         version: &str| {
+            if plays != version || asked != [first, version.into()] {
+                wrong.push(format!("{case}: plays {plays}, asked {asked:?}"));
+            }
+        };
+
+        let (_dir, core, mock) = core_with_episodes();
+        auto(&core);
+        let [picked, followed, ..] = EPISODES;
+        for id in [picked, followed] {
+            answer_versions(
+                &mock,
+                id,
+                &[("c", "One", "direct"), ("d", "Two", "transcode")],
+            );
+        }
+        let plays = start(&core, picked, Some("d"));
+        check(
+            "picked",
+            plays,
+            versions_named(&mock, picked),
+            "d".into(),
+            "d",
+        );
+        answer_versions(
+            &mock,
+            followed,
+            &[("c", "One", "transcode"), ("d", "Two", "transcode")],
+        );
+        let plays = start(&core, followed, None);
+        check(
+            "followed",
+            plays,
+            versions_named(&mock, followed),
+            null.clone(),
+            "d",
+        );
+        drop((core, mock));
+
+        let (_dir, core, mock) = core_with_two_versions();
+        auto(&core);
+        let (own, other) = (TITLE.replace('-', ""), OTHER_ITEM.replace('-', ""));
+        answer_versions(
+            &mock,
+            TITLE,
+            &[(&own, "One", "direct"), (&other, "Other", "transcode")],
+        );
+        let plays = start(&core, TITLE, None);
+        check(
+            "resumed",
+            plays,
+            versions_named(&mock, TITLE),
+            other.as_str().into(),
+            &other,
+        );
+        answer_versions(&mock, SINGLE, &[("ms-1", "Only", "transcode")]);
+        let plays = start(&core, SINGLE, None);
+        check(
+            "one version",
+            plays,
+            versions_named(&mock, SINGLE),
+            null,
+            "ms-1",
+        );
+
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// docs/07 Several versions: the scrub tiles are the playing version's, for its own title only.
+    #[test]
+    fn tiles_come_from_the_playing_version() {
+        let (_dir, core, mock) = core_with_episodes();
+        let [first, next, ..] = EPISODES;
+        answer_versions(&mock, first, &[("b", "Two", "direct")]);
+        let tile = |id: &str| {
+            core.trickplay_tile_url(id.to_string(), 320, 0, None)
+                .expect("signed in")
+                .contains("mediaSourceId=b")
+        };
+        assert!(!tile(first));
+        let request = core.next_request();
+        core.prepare_playback(
+            first.to_string(),
+            false,
+            request,
+            Some("b".into()),
+            None,
+            None,
+        )
+        .expect("a plan");
+        assert!(tile(first));
+        assert!(!tile(next));
+    }
+
+    /// docs/07 Several versions: a session reports and ends by the version it plays, launched by the
+    /// title or by a version's own id.
+    #[test]
+    fn a_session_keeps_the_spot_and_length_of_the_version_it_plays() {
+        const TITLE_LENGTH: i64 = 72_000_000_000;
+        let own = TITLE.replace('-', "");
+        let other = OTHER_ITEM.replace('-', "");
+        for (length, near_end, finished) in [
+            // A longer cut goes on past the title's own end, and ends at its own.
+            (TITLE_LENGTH * 3 / 2, TITLE_LENGTH, false),
+            (TITLE_LENGTH * 3 / 2, TITLE_LENGTH * 3 / 2 - 1, true),
+            // A shorter one is over halfway through the title.
+            (TITLE_LENGTH / 2, TITLE_LENGTH / 2 - 1, true),
+        ] {
+            let (_dir, core, mock) = core_with_two_versions();
+            let answers = |source: &str, session: &str| {
+                let (_, mut info) =
+                    playback_fixture("Sample", source, Some("mkv"), true, None, None, session);
+                info["MediaSources"][0]["RunTimeTicks"] = length.into();
+                info["MediaSources"][0]["Name"] = "Cut".into();
+                mock.route("POST", &format!("/Items/{TITLE}/PlaybackInfo"), 200, info);
+            };
+            let position = || {
+                let mirror = core.require_mirror().expect("open");
+                let data = mirror.play_item(TITLE).expect("title").dto.user_data;
+                data.expect("user data").playback_position_ticks
+            };
+
+            answers(&other, "known");
+            let plan = core
+                .prepare_playback_now(OTHER_ITEM.to_string(), false)
+                .expect("a version's own id starts its title");
+            assert_eq!(plan.item_id, TITLE);
+            assert_eq!(plan.media_source_id, other);
+            let path = format!("/Items/{TITLE}/PlaybackInfo");
+            let asked = mock.request_bodies_containing("POST", &path);
+            assert_eq!(asked[0]["MediaSourceId"], other.as_str());
+            core.abandon_playback("known".to_string());
+            assert_eq!(active_version(&core), Some(other.clone()));
+
+            answers(&own, "picked");
+            let (request, picked) = (core.next_request(), Some(own.clone()));
+            core.prepare_playback(TITLE.to_string(), true, request, picked, None, None)
+                .expect("a plan");
+            assert_eq!(
+                active_version(&core),
+                Some(other.clone()),
+                "a start writes nothing"
+            );
+            core.report_position("picked".to_string(), 3_000_000_000);
+            assert_eq!(active_version(&core), Some(own.clone()));
+            assert_eq!(position(), Some(3_000_000_000));
+
+            core.stop_playback("picked".to_string(), near_end);
+            let reports = || mock.request_bodies_containing("POST", "/Sessions/Playing/Stopped");
+            wait_until(|| !reports().is_empty(), "the final report");
+            let stopped = reports();
+            let (reported, active, spot) = match finished {
+                true => (length, None, 0),
+                false => (near_end, Some(own.clone()), near_end),
+            };
+            assert_eq!(stopped[0]["PositionTicks"], reported, "{length} {near_end}");
+            assert_eq!(active_version(&core), active);
+            assert_eq!(position(), Some(spot));
+        }
     }
 
     /// Two accounts on one install must never present the same `DeviceId`: Jellyfin revokes a
@@ -18334,6 +19545,8 @@ pub(crate) mod tests {
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 tokio::sync::watch::channel(media_cache::AppPresence::Foreground).1,
                 Arc::new(jellyfin_core::pending_local_item_ids),
+                false,
+                Arc::default(),
             ))
             .expect("opens local SQLite only")
     }
@@ -19364,6 +20577,7 @@ pub(crate) mod tests {
             start_ticks: 0,
             item_id: "item-1".to_string(),
             media_source_id: "ms-1".to_string(),
+            played: None,
             play_session_id: "attempt-a".to_string(),
             play_method: jellyfin_api::ReportPlayMethod::DirectPlay,
             media: jellyfin_core::ReportMedia::Video,
@@ -19405,6 +20619,7 @@ pub(crate) mod tests {
             start_ticks: 0,
             item_id: "item-1".to_string(),
             media_source_id: "ms-1".to_string(),
+            played: None,
             play_session_id: "attempt-a".to_string(),
             play_method: jellyfin_api::ReportPlayMethod::DirectPlay,
             media: jellyfin_core::ReportMedia::Video,
