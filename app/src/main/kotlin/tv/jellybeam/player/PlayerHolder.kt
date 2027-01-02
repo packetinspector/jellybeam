@@ -185,7 +185,7 @@ interface PlaybackPlayer {
     fun applyTrackDecision(decision: TrackDecisionFfi, tracks: Tracks)
 
     /**
-     * Retries playback after a [ReconnectPolicy.isRecoverable] player error: seeks to
+     * Retries playback after a player error [ReconnectPolicy] lets through: seeks to
      * [positionTicks] (the position [PlaybackViewModel] remembered when the error occurred, since
      * Media3's own reads aren't trustworthy again until retry succeeds), then calls `prepare()` to
      * retry from [Player.STATE_IDLE]. [playing] restores the play/pause intent from before the

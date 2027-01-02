@@ -1005,15 +1005,34 @@ pub enum Playability {
     Unknown,
 }
 
-/// docs/18 §1.1: whether Auto transcodes before trying Direct Play: with Tolerate off (the
-/// profile's level ceilings are honest) or when the TV has no decoder for the codec; any other
-/// miss is a Direct Play attempt. `resolve_plan` and [`playability`] both ask this.
-pub(crate) fn auto_transcodes_up_front(
+/// docs/18 §1: what Play does with a file before its first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpFront {
+    DirectPlay,
+    Transcode,
+    Refuse,
+}
+
+/// docs/18 §1.1: the one rule behind Play (`resolve_plan`) and the Detail cell ([`playability`]):
+/// only what this TV can't play (`miss`) keeps a file from Direct Play. With Tolerate on, Auto
+/// still tries any miss but a missing decoder.
+pub(crate) fn up_front(
+    quality: &crate::settings::PlaybackQuality,
     miss: Option<&jellyfin_core::ProfileMiss>,
     tolerate_mislabeled_levels: bool,
-) -> bool {
-    !tolerate_mislabeled_levels
-        || miss.is_some_and(|miss| miss.kind == jellyfin_core::MissKind::VideoCodec)
+) -> UpFront {
+    use crate::settings::PlaybackQuality;
+    match (quality, miss) {
+        (PlaybackQuality::Cap { .. }, _) => UpFront::Transcode,
+        (_, None) => UpFront::DirectPlay,
+        (PlaybackQuality::DirectPlay, Some(_)) => UpFront::Refuse,
+        (PlaybackQuality::Auto, Some(miss))
+            if tolerate_mislabeled_levels && miss.kind != jellyfin_core::MissKind::VideoCodec =>
+        {
+            UpFront::DirectPlay
+        }
+        (PlaybackQuality::Auto, Some(_)) => UpFront::Transcode,
+    }
 }
 
 /// docs/18 §6: playability of an item whose versions are `sources`, judged against the very
@@ -1026,7 +1045,6 @@ pub(crate) fn playability(
     video_transcoding: Option<bool>,
     tolerate_mislabeled_levels: bool,
 ) -> Playability {
-    use crate::settings::PlaybackQuality;
     use jellyfin_core::Verdict;
     let verdicts: Vec<_> = sources
         .iter()
@@ -1035,37 +1053,27 @@ pub(crate) fn playability(
     if verdicts.iter().all(Verdict::is_blind) {
         return Playability::Unknown;
     }
+    // A cap transcodes every file, so no miss matters to it.
+    let judged = !matches!(quality, crate::settings::PlaybackQuality::Cap { .. });
     let pass = verdicts.contains(&Verdict::Pass);
     // Playback may pick a version with no codec to judge, so no miss is certain.
-    let undecided = !pass && verdicts.iter().any(Verdict::is_blind);
+    if judged && !pass && verdicts.iter().any(Verdict::is_blind) {
+        return Playability::Unknown;
+    }
     let miss = verdicts.iter().find_map(|verdict| match verdict {
-        Verdict::Miss(miss) if !pass => Some(miss),
+        Verdict::Miss(miss) if judged && !pass => Some(miss),
         _ => None,
     });
-    let may_transcode = video_transcoding != Some(false);
-    match (quality, miss) {
-        (PlaybackQuality::Cap { .. }, _) if may_transcode => Playability::WillTranscode {
-            reason: None,
-            value: None,
-        },
-        (PlaybackQuality::Cap { .. }, _) => Playability::WontPlay {
-            reason: PlayabilityReason::NoServerTranscoding,
-            value: None,
-        },
-        _ if undecided => Playability::Unknown,
-        (_, None) => Playability::DirectPlay,
-        (PlaybackQuality::Auto, miss @ Some(_))
-            if !auto_transcodes_up_front(miss, tolerate_mislabeled_levels) =>
-        {
-            Playability::DirectPlay
+    let reason = miss.map(|miss| miss.kind.into());
+    let value = miss.map(|miss| miss.value.clone());
+    match up_front(quality, miss, tolerate_mislabeled_levels) {
+        UpFront::DirectPlay => Playability::DirectPlay,
+        UpFront::Transcode if video_transcoding != Some(false) => {
+            Playability::WillTranscode { reason, value }
         }
-        (PlaybackQuality::Auto, Some(miss)) if may_transcode => Playability::WillTranscode {
-            reason: Some(miss.kind.into()),
-            value: Some(miss.value.clone()),
-        },
-        (_, Some(miss)) => Playability::WontPlay {
-            reason: miss.kind.into(),
-            value: Some(miss.value.clone()),
+        UpFront::Transcode | UpFront::Refuse => Playability::WontPlay {
+            reason: reason.unwrap_or(PlayabilityReason::NoServerTranscoding),
+            value,
         },
     }
 }
@@ -1845,7 +1853,7 @@ impl From<playback_policy::trickplay::TrickplayTile> for TrickplayTileFfi {
 }
 
 /// docs/18-playback-quality.md §2: which endpoint [`PlaybackPlan::url`]
-/// actually is. `DirectPlay` covers both a genuine agreement and Auto's
+/// actually is. `DirectPlay` covers both a genuine agreement and an
 /// attempt-anyway plan ([`PlaybackPlan::server_verdict`] tells them apart).
 /// `Transcode` comes from Cap mode, Auto's codec corroboration, or
 /// `prepare_transcode_fallback` -- never from `DirectPlay` mode, which
@@ -5024,66 +5032,47 @@ mod tests {
         }
     }
 
-    /// The cell says what Play does: Auto transcodes up front only for a missing decoder, or
-    /// any miss with Tolerate off; any other miss is a Direct Play attempt (`resolve_plan`).
+    /// docs/18 §6: with the server refusing Direct Play, the cell and the Play button give one
+    /// answer for every mode, Tolerate setting and kind of miss.
     #[test]
-    fn playability_auto_matches_what_play_does_for_a_non_codec_miss() {
-        use crate::settings::PlaybackQuality::{Auto, DirectPlay as Direct};
-        use Playability::{DirectPlay, WillTranscode, WontPlay};
-        let profile = PlayabilityReason::VideoProfile;
-        // (label, quality, tolerate, video_transcoding, expected)
-        let rows = [
-            ("tolerate on", Auto, true, Some(true), DirectPlay),
-            (
-                "tolerate on, forbidden",
-                Auto,
-                true,
-                Some(false),
-                DirectPlay,
-            ),
-            (
-                "tolerate off",
-                Auto,
-                false,
-                Some(true),
-                WillTranscode {
-                    reason: Some(profile),
-                    value: Some("Main 10".to_string()),
-                },
-            ),
-            (
-                "tolerate off, forbidden",
-                Auto,
-                false,
-                Some(false),
-                WontPlay {
-                    reason: profile,
-                    value: Some("Main 10".to_string()),
-                },
-            ),
-            (
-                "direct play mode refuses any miss",
-                Direct,
-                true,
-                Some(true),
-                WontPlay {
-                    reason: profile,
-                    value: Some("Main 10".to_string()),
-                },
-            ),
-        ];
-        for (label, quality, tolerate, transcoding, expected) in rows {
-            assert_eq!(
-                playability(
-                    &playability_profile(tolerate),
-                    &[main10_version()],
-                    &quality,
-                    transcoding,
-                    tolerate
-                ),
-                expected,
-                "{label}"
-            );
+    fn the_detail_cell_and_play_never_disagree() {
+        use crate::object::{resolve_plan, ResolvedPlan};
+        use crate::settings::PlaybackQuality;
+        for quality in [PlaybackQuality::DirectPlay, PlaybackQuality::Auto] {
+            for tolerate in [true, false] {
+                for source in [version("h264"), version("av1"), main10_version()] {
+                    let profile = playability_profile(tolerate);
+                    let cell = playability(
+                        &profile,
+                        std::slice::from_ref(&source),
+                        &quality,
+                        Some(true),
+                        tolerate,
+                    );
+                    let miss = jellyfin_core::profile_miss(&profile, &source).miss();
+                    let refused = jellyfin_core::PlaybackDecision::Transcode {
+                        source,
+                        hls_url: "http://example.test/master.m3u8".to_string(),
+                        direct_url: "http://example.test/stream".to_string(),
+                        reasons: vec!["ContainerBitrateExceedsLimit".to_string()],
+                    };
+                    let play = resolve_plan(&quality, refused, miss.as_ref(), tolerate);
+                    let agree = match &cell {
+                        Playability::DirectPlay => {
+                            matches!(&play, Ok(ResolvedPlan::DirectPlay { server_verdict: Some(v), .. }) if v == "ContainerBitrateExceedsLimit")
+                        }
+                        Playability::WillTranscode { .. } => {
+                            matches!(&play, Ok(ResolvedPlan::Transcode { .. }))
+                        }
+                        Playability::WontPlay { .. } => play.is_err(),
+                        Playability::Unknown => false,
+                    };
+                    assert!(
+                        agree,
+                        "{quality:?}, tolerate {tolerate}, {miss:?}: cell {cell:?}, play {play:?}"
+                    );
+                }
+            }
         }
     }
 }

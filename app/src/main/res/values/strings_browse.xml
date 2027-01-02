@@ -13,6 +13,11 @@
         <item quantity="other">Syncing %1$s — %2$d items…</item>
     </plurals>
     <string name="home_continue_eyebrow">CONTINUE</string>
+    <string name="shelf_see_all">See all</string>
+    <plurals name="collection_title_count">
+        <item quantity="one">%d title</item>
+        <item quantity="other">%d titles</item>
+    </plurals>
 
     <!-- Card text. -->
     <string name="card_runtime_hours_minutes">%1$dh %2$dm</string>

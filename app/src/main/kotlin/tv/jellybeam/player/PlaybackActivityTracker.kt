@@ -306,7 +306,8 @@ private fun arrivalPolicy(state: PlayerFlow, req: Req<*>): PlayerFlow.Policy {
 
 /**
  * docs/31 §5: a remote request is never queued, so one still waiting while MainActivity is hidden is dropped; but a detail over a
- * mini player floating on another app (approved Q1) brings MainActivity forward as it arrives and waits for it while that player stays.
+ * mini player floating on another app (approved Q1) brings MainActivity forward as it arrives and waits for it while that player stays,
+ * and a Play waits out a closing player.
  */
 private fun settle(step: PlayerStep, liveItem: () -> String?, arrived: Boolean): PlayerStep {
     val settled = settleWaiting(step, liveItem, arrived)
@@ -314,6 +315,8 @@ private fun settle(step: PlayerStep, liveItem: () -> String?, arrived: Boolean):
     val req = (state.request as? Request.Waiting)?.req
     if (req?.origin != Req.Origin.Remote || state.main == Main.Shown) return settled
     if (req.kind is Req.Kind.OpenDetail && state.player is Player.Pip) return if (arrived) settled.then(state, PlayerEffect.ShowMain) else settled
+    // A Play behind a closing player (Stop then Play) waits for the MainActivity its exit shows; its destroy without one drops it.
+    if (req.kind is Req.Kind.Play && state.player is Player.Closing) return settled
     return settled.copy(state = state.copy(request = Request.None))
 }
 

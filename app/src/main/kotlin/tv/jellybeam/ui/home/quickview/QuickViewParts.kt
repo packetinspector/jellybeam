@@ -5,20 +5,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.ui.cards.ArtSource
 import tv.jellybeam.ui.cards.CardArtImage
@@ -26,29 +20,11 @@ import tv.jellybeam.ui.cards.CardFormatting
 import tv.jellybeam.ui.common.Glyph
 import tv.jellybeam.ui.common.Pill
 import tv.jellybeam.ui.common.PillMetrics
-import tv.jellybeam.ui.common.monoStyle
+import tv.jellybeam.ui.common.QvText
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.px
+import tv.jellybeam.ui.common.pxSp
 import uniffi.jellybeam_core.ImageKind
-
-// docs/32 §1: the canvas is 1920x1080 px and 1 dp = 2 px, so every size in this package is the drawn px value.
-internal val Int.px: Dp get() = (this / 2f).dp
-internal val Int.pxSp: TextUnit get() = (this / 2f).sp
-
-/** The house Archivo at a drawn [px] size, untracked as docs/32's specs draw it. */
-internal fun archivo(px: Int, color: Color, weight: FontWeight = FontWeight.Normal) =
-    tv.jellybeam.ui.common.archivo(color, px.pxSp, weight, letterSpacing = TextUnit.Unspecified)
-
-internal fun mono(px: Int, color: Color, weight: FontWeight = FontWeight.Normal) = monoStyle(color, px.pxSp, weight)
-
-@Composable
-internal fun QvText(text: String, style: TextStyle, modifier: Modifier = Modifier, maxLines: Int = 1) {
-    BasicText(text = text, modifier = modifier, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
-}
-
-/** Mono labels are written to fit their column, so they are never ellipsized (designer review S6). */
-@Composable
-internal fun QvLabel(text: String, style: TextStyle, modifier: Modifier = Modifier) {
-    BasicText(text = text, modifier = modifier, style = style, maxLines = 1, softWrap = false, overflow = TextOverflow.Visible)
-}
 
 /**
  * The shared pill at QuickView's 56 px height, sized in drawn px: every button, chip and top-bar item. [textPx]

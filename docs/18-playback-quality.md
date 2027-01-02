@@ -13,23 +13,24 @@ Settings › Playback › **Quality**, a chip row, first row of the section:
 
 | Chip | Stored | Behaviour |
 |---|---|---|
-| Direct Play (default) | `DirectPlay` | Never transcodes. Exactly the pre-feature behaviour: the server's `SupportsDirectPlay` verdict is honoured, and a "would transcode" verdict is refused up front with a message that quotes the server's reasons and points at this setting. |
+| Direct Play (default) | `DirectPlay` | Never transcodes. Plays every file this TV can play, whatever the server would rather do; a file it can't play (§6's rule) is refused up front with a message that quotes the server's reasons and points at this setting. |
 | Auto | `Auto` | Direct Play whenever this TV can decode the file; a transcode only when it cannot. "Cannot" is decided by local evidence, never by the server's opinion alone (§1.1). |
 | 20 Mbps · 8 Mbps · 3 Mbps | `Cap { max_bps }` | **Every file transcodes**, from the first frame, at that bitrate (the server is asked with `MaxStreamingBitrate` and Direct Play/DirectStream disabled). |
 
 ### 1.1 Auto's evidence
 
 Corrections after the first on-device pass: a bitrate preset means "always
-transcode"; Direct Play must refuse as it always did; and Auto's first cut
+transcode"; and Auto's first cut
 ("attempt everything, fall back on a player error") missed a file that
 plays *badly* without ever erroring (a DivX/MPEG-4 ASP AVI decoded in
 software) while it correctly played an HDR10 HEVC whose level the server
 distrusts. The evidence Auto uses, in order:
 
 1. **The server agrees Direct Play** → Direct Play.
-2. **The server says transcode and "Tolerate mislabeled levels" is off**
-   → the device profile carried honest per-profile level ceilings, so the
-   verdict is the TV's own declared limits talking. Transcode up front.
+2. **The server says transcode, "Tolerate mislabeled levels" is off and the
+   file misses the TV's profile in any way** (`profile_miss`, §6) → the
+   profile carried honest per-profile level ceilings, so the miss is the
+   TV's own declared limit. Transcode up front.
 3. **The server says transcode and the file's video codec is not one this
    TV's decoder probe advertises** (a `VideoCodec` miss from
    `profile_miss` against the profile itself, §6) → the
@@ -40,7 +41,7 @@ distrusts. The evidence Auto uses, in order:
    transcode from the same position, once per item, on any of three local
    signals from Media3:
    - a `PlaybackException` that `ReconnectPolicy` does not treat as a
-     network blip;
+     network blip (§7 first re-prepares a decoder that fails mid-video);
    - a `Tracks` snapshot where the video (or audio) type is present but
      every track of that type is `FORMAT_UNSUPPORTED_TYPE` /
      `FORMAT_UNSUPPORTED_SUBTYPE` / `FORMAT_UNSUPPORTED_DRM`
@@ -79,7 +80,8 @@ fields. Presets are a Kotlin concern (the chip row), the core accepts any
   failure text (Auto fallback), "no `<codec>` decoder on this TV" or the
   server's reasons (Auto, up front), or "quality cap N Mbps" (Cap).
 - `server_verdict: Option<String>` — for a DirectPlay plan the server
-  wanted to transcode: its synthesized reasons (`synthesize_reasons`),
+  wanted to transcode: its reasons (`TranscodingUrl`'s `TranscodeReasons`,
+  else synthesized from its flags: `synthesize_reasons`),
   joined with `"; "`. `None` when the server agreed.
 - `transcode_fallback_allowed: bool` — `playback_quality != DirectPlay`,
   so Kotlin needs no second settings read to know whether the fallback
@@ -108,18 +110,17 @@ fields. Presets are a Kotlin concern (the chip row), the core accepts any
 
 - `prepare_playback` resolves the server decision through one pure,
   unit-tested function `resolve_plan(...)` implementing §1/§1.1:
-  - mode DirectPlay: `DirectPlay` decision → plan; `Transcode` decision →
-    `Err(CoreError::WouldTranscode { reasons })` (pre-feature behaviour).
+  - a `DirectPlay` decision → plan with `server_verdict: None`; a
+    `Transcode` decision → whatever `up_front(quality, profile_miss, tolerate)`
+    says, the one rule the Detail cell (§6) also asks: an attempt-anyway
+    DirectPlay plan on `direct_url` with `server_verdict: Some(reasons)`; a
+    Transcode plan whose reason is "no `<codec>` decoder on this TV", or the
+    server's with `tolerate_mislabeled_levels` off; or
+    `Err(CoreError::WouldTranscode { reasons })`.
   - mode Cap: negotiation is made with `force_transcode: true` and the
     profile's `max_streaming_bitrate = Some(max_bps)`; the result is
     always a Transcode plan (`hls_url`, or a codec-blind source's own
     `TranscodingUrl`), reason "quality cap N Mbps".
-  - mode Auto: `DirectPlay` decision → plan with `server_verdict: None`;
-    `Transcode` decision → Transcode plan up front when
-    `tolerate_mislabeled_levels` is off (reason: the server's reasons) or
-    when `profile_miss` names the source's video codec (§6; reason "no `<codec>` decoder
-    on this TV"); otherwise an attempt-anyway DirectPlay plan on
-    `direct_url` with `server_verdict: Some(reasons)`.
 - `prepare_transcode_fallback(item_id, position_ticks, reason) ->
   Result<PlaybackPlan, CoreError>`: refuses with
   `CoreError::WouldTranscode { reasons: reason }` when the mode is
@@ -481,8 +482,8 @@ ASS/SSA too whenever the server may answer Direct Play, so the server hands
 back sidecar files as `MediaStream`s with `DeliveryUrl` (in a transcode an
 SRT or WebVTT sidecar is delivered by `Hls` instead, §3.1, so this fetch path
 serves Direct Play and TTML only); without it an ASS
-sidecar makes the server refuse Direct Play (Direct Play mode) or transcode to
-burn it in (Auto), though the player draws it itself. Offered ASS sidecars, a
+sidecar makes the server ask for a transcode to burn it in, though the player
+draws it itself. Offered ASS sidecars, a
 transcode would hand out even an embedded ASS track as a sidecar instead of
 burning it in (§3.1), so a forced transcode (Cap, the fallback) never offers
 them, and an Auto answer that transcodes anyway is asked for again without
@@ -550,8 +551,9 @@ It never changes the play method, so Direct Play stays Direct Play.
 
 ## 4. On-device test cases
 
-1. Default Direct Play: unchanged for every file the TV plays today; a
-   file the server would transcode is refused with the reasons message.
+1. Default Direct Play: every file the TV can play plays, also when the
+   server would transcode it; one it can't play is refused with the reasons
+   message.
 2. Auto, an MPEG-4 ASP AVI: transcodes from the first frame, OSD line
    `TRANSCODE`, stats headline "no mpeg4 decoder on this TV".
 3. Auto, an HDR10 HEVC whose level the server distrusts, tolerate on:
@@ -853,10 +855,11 @@ Play will do on this TV, so a file the TV can't play is visible before Play is p
 profile's codec lists, then every video `CodecProfile` that applies (its `ApplyConditions`
 hold), condition by condition. A stream fact the server didn't send passes here, though the
 server fails an `IsRequired` unknown: the cell never claims "won't play" without evidence. The
-container is not judged (a remux still plays direct). The audio judged is the server's default
-track: `DefaultAudioStreamIndex`, else the stream flagged default, else the first. Auto's
-up-front transcode (§1.1 rows 2-3) and this cell ask one predicate
-(`auto_transcodes_up_front`), so they can't disagree for any miss.
+container is not judged, nor what only the server objects to (its bitrate limit for remote
+viewers, a subtitle it would burn in): Play tries those files directly. The audio judged is the server's default
+track: `DefaultAudioStreamIndex`, else the stream flagged default, else the first. Play
+(`resolve_plan`) and this cell ask one function (`up_front`), so they can't disagree when the
+server refuses; `the_detail_cell_and_play_never_disagree` pins every mode and kind of miss.
 
 **Versions.** The cell judges the version the capsule's other cells describe: the active one
 (docs/07), else the title's own, the one whose id is the item's, wherever the server lists it. An
@@ -898,11 +901,12 @@ past its encode. The player bounds what it asks for:
 | A file whose streams end before its listed length | Two segments in a row with no video frame (no video PES; the server's past-the-end stub carries only tables and an audio packet, while every real segment starts with a keyframe, however black, silent or static) mean the server has no media from the first of them on. Counted on the loader thread as each whole read ends; a resumed read or bytes that aren't plain 188-byte TS prove nothing and break the run; a request the server holds past the 20 s read timeout counts as video-less only right after one that was (a held first post-end request stays a network error, bounded by the 90 s retry window); from then on that load never requests a segment at or past that point (a held load re-checks locally every 5 s, prepared or not, and never surfaces as an error; a back-skip, seek or retry never re-opens it). The gate keeps counting after a trip: a lower run trips again lower (a seek into the void, then back and playing forward), a higher one never raises the end. Buffered real media plays out; once tripped, a playing stall decides, outside a seek in flight (a seek's own stall belongs to the seek serializer until it lands or times out, then the buffering tick decides; the loader may never ask past the end when its buffer is full), never while paused (it decides once play resumes), and it ends the session by where it lands: within two segments of a known real end with everything up to it buffered, a normal end (reported at the full runtime, so watched, then next-up or exit; in a group, the group's end like a natural one); past the end, a quiet close resuming two segments before the real end (the last real segment can hold a single frame), so a resume plays out to a normal end; with no real media read on this load, "The server's conversion stopped producing video." A stall anywhere else is an ordinary rebuffer. The real end is known only when the run directly follows a segment read with media on this load (a resumed read counts), and is then the run's start; until then only a stall at or past the run's start ends it. Every later read raises the real end. A stop never reports a position in the stubs. Segment times come from the URL's runtimeTicks/actualSegmentLengthTicks, else index × 6 s. Transcode loads only: Direct Play reads pass through. | ≤ 2 past the end, per load (per stretch of stubs a seek lands in; Jellyfin 10.11 can hold a third request open indefinitely, which a third count would wait on forever) |
 | Playing and buffering with nothing loading or seeking, yet the position hasn't moved for 15 s, whatever is buffered (a copied last segment whose truncated final PES never delivers end of stream; a mid-file timestamp gap the renderers can't cross) | Safety net: first one re-seek to the position through the seek serializer, the viewer's manual fix (a `player.stallRecover` diag line), once per load; frozen 15 s again, or any player failure within a second of where that re-seek was spent (the held request's IO timeout), stop with "Playback stopped: the rest of this video couldn't be read." when everything up to the listed end is buffered, else "Playback stopped: this video couldn't continue past this point."; reported at the current position, never watched, with a `player.stalledForGood` diag line (position, buffered ahead, each audio/video renderer's state). Never before this load's first frame, counted again after a retry re-prepares (a cold software decoder can take tens of seconds over a full buffer), while paused (a pause restarts the 15 s), while a load or a seek is in flight, or while the position moves; timed on a monotonic clock. Group members too. | ≤ 2 |
 | A burst of skips during a slow encode | §5's landing timeout is 20 s on a Transcode plan, so held presses coalesce into one final seek. | ≤ 2 per burst |
+| A decoder fails mid-video in Direct Play (`ERROR_CODE_DECODING_FAILED`, video or audio) | Re-prepared in place, keeping play or pause, with no message (a `player.decoderRetry` diag line). Only after this video's first frame, so a file that never decodes reaches its fallback or message at once, and only in a seekable file, which would otherwise restart at 0:00. Retried again only 60 s of video or more past the last retry, and never where Auto can still transcode; anything nearer takes the usual path. Not while a group seek is landing: a re-prepare drops its owed report (docs/28 §5). | 0 |
 | The server sends video this TV can't decode (e.g. it remuxes AV1 because the account may not transcode video) | Every track of the type rejected and no fallback left: end with a message naming the track and its codec, never a black picture or silent playback. Not while a fallback negotiates. | 1 |
 | A source larger than this TV's decoder | A software decoder reports the largest size it decodes at 24 fps, not its independent width/height ceilings, so the server's transcode scales down to it. A hardware decoder keeps its ceilings. | 1 |
 
 One owner decides every end of a load (rows 2 and 3, and a natural end): `PlaybackViewModel.sendEnd` →
 `reducePlaybackEnd` (`PlaybackEnd.kt`), fed by `PlayerHolder` and `OutOfMediaGate` events tagged with the load
 generation, so a late event from an earlier load changes nothing. `LoadRetryPolicy`, `SeekSerializer` via `loadOpening`, `PlaybackViewModel.onTracksChanged`,
-`DeviceCapsProbe`; unit-tested. `tools/ffmpeg-launches.sh` counts launches per scenario
+`DeviceCapsProbe`; unit-tested. The decoder retry is `ReconnectPolicy.retriesDecoder`. `tools/ffmpeg-launches.sh` counts launches per scenario
 from the server's log.

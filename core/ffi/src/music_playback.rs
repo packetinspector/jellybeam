@@ -5,7 +5,7 @@
 use futures_util::{StreamExt, TryStreamExt};
 use jellyfin_api::models::{MediaSourceInfo, MediaStreamProtocol, MediaStreamType};
 use jellyfin_api::{ApiError, JellyfinClient, ReportPlayMethod};
-use jellyfin_core::{PlaybackDecision, ReportContext, ReportMedia, ReportingSession};
+use jellyfin_core::{query_value, PlaybackDecision, ReportContext, ReportMedia, ReportingSession};
 
 use crate::error::CoreError;
 use crate::object::{JellybeamCore, Taken};
@@ -136,14 +136,6 @@ fn audio_mime(container: Option<&str>) -> Option<String> {
         };
         Some(mime.to_string())
     })
-}
-
-/// `name`'s percent-decoded value in `url`'s query, matched without case (the server's spelling
-/// varies).
-fn query_value(url: &str, name: &str) -> Option<String> {
-    let (_, query) = url.split_once('?')?;
-    url::form_urlencoded::parse(query.as_bytes())
-        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.into_owned()))
 }
 
 /// Handoff §6: `TRANSCODE │ {SRC} → {DST} │ {KBPS} KBPS`, in the caution colour beside the

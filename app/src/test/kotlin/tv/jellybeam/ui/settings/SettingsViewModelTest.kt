@@ -23,8 +23,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import uniffi.jellybeam_core.HomeCollection
+import uniffi.jellybeam_core.HomeCollectionPicker
+import uniffi.jellybeam_core.HomeLayout
 import uniffi.jellybeam_core.LanguageSettings
 import uniffi.jellybeam_core.OsdDetailSetting
+import uniffi.jellybeam_core.PickableCollection
 import uniffi.jellybeam_core.PlaybackQuality
 import uniffi.jellybeam_core.ResumeArt
 import uniffi.jellybeam_core.SegmentAction
@@ -697,7 +701,111 @@ class SettingsViewModelTest {
         assertEquals(seeded.copy(remoteControlEnabled = false), gateway.setSettingsCalls.single())
     }
 
+    @Test
+    fun `toggleDlnaRenderer turns the default-off flag on and persists`() = runTest {
+        val seeded = defaultTestSettings().copy(dlnaRenderer = false)
+        val gateway = FakeCoreGateway(settings = seeded)
+        val viewModel = SettingsViewModel(gateway, SettingsStore(gateway, backgroundScope), ioDispatcher = Dispatchers.Main)
+
+        viewModel.toggleDlnaRenderer()
+
+        assertEquals(seeded.copy(dlnaRenderer = true), viewModel.state.value.settings)
+        assertEquals(seeded.copy(dlnaRenderer = true), gateway.setSettingsCalls.single())
+    }
+
     // ---- Normalize volume (docs/29 §1) -----------------------------------
+
+    // ---- Collection rows (docs/07 §1) -------------------------------------
+
+    private val savedRows = listOf(
+        HomeCollection("acct-other", "x1", "Their set"),
+        HomeCollection("acct-test", "b1", "Old name"),
+        HomeCollection("acct-test", "gone", "Saved name"),
+        HomeCollection("acct-test", "a1", "Alpha"),
+    )
+    private val livePicker = HomeCollectionPicker(
+        accountKey = "acct-test",
+        collections = listOf(
+            PickableCollection(id = "a1", name = "Alpha", letter = "A", count = 2u),
+            PickableCollection(id = "b1", name = "Beta", letter = "B", count = 1u),
+        ),
+        complete = true,
+        alwaysFirst = emptyList(),
+    )
+
+    @Test
+    fun `with no collection saved the Home section reads no collection list`() = runTest {
+        val gateway = FakeCoreGateway(settings = defaultTestSettings()).apply { homeCollectionPickerValue = livePicker }
+        val viewModel = SettingsViewModel(gateway, SettingsStore(gateway, backgroundScope), ioDispatcher = Dispatchers.Main)
+
+        viewModel.homeSectionOpened()
+
+        assertEquals(0, gateway.homeCollectionPickerCalls)
+        assertEquals(emptyList<String>(), viewModel.state.value.chosenCollections)
+    }
+
+    @Test
+    fun `with collections saved each opening of the Home section reads this account's rows once, under live names`() = runTest {
+        val gateway = FakeCoreGateway(settings = defaultTestSettings().copy(homeCollections = savedRows)).apply { homeCollectionPickerValue = livePicker }
+        val viewModel = SettingsViewModel(gateway, SettingsStore(gateway, backgroundScope), ioDispatcher = Dispatchers.Main)
+        assertEquals("nothing is read before the section opens", 0, gateway.homeCollectionPickerCalls)
+        assertNull(viewModel.state.value.chosenCollections)
+
+        viewModel.homeSectionOpened()
+        assertEquals(1, gateway.homeCollectionPickerCalls)
+        assertEquals(listOf("Beta", "Saved name", "Alpha"), viewModel.state.value.chosenCollections)
+
+        viewModel.homeSectionOpened()
+        assertEquals(2, gateway.homeCollectionPickerCalls)
+    }
+
+    @Test
+    fun `a collection list that cannot be read shows no count, not zero`() = runTest {
+        val gateway = FakeCoreGateway(settings = defaultTestSettings().copy(homeCollections = savedRows))
+        val viewModel = SettingsViewModel(gateway, SettingsStore(gateway, backgroundScope), ioDispatcher = Dispatchers.Main)
+        viewModel.homeSectionOpened()
+        assertEquals(1, gateway.homeCollectionPickerCalls)
+        assertNull(viewModel.state.value.chosenCollections)
+    }
+
+    @Test
+    fun `collection rows are offered on Classic only, with a Collections library or a choice of this account`() {
+        val boxsets = ViewSnapshot(id = "view-sets", name = "Collections", kind = ViewKind.LIBRARY, collectionType = "boxsets")
+        val settings = defaultTestSettings().copy(homeCollections = savedRows)
+        fun shown(layout: HomeLayout, views: List<ViewSnapshot>, chosen: List<String>) =
+            collectionRowsShown(SettingsUiState(settings = settings.copy(homeLayout = layout), views = views, chosenCollections = chosen))
+
+        assertTrue(shown(HomeLayout.CLASSIC, listOf(movies, boxsets), emptyList()))
+        assertTrue(shown(HomeLayout.CLASSIC, listOf(movies), listOf("Alpha")))
+        assertFalse(shown(HomeLayout.CLASSIC, listOf(movies, shows), emptyList()))
+        assertFalse(shown(HomeLayout.QUICK_VIEW, listOf(boxsets), listOf("Alpha")))
+    }
+
+    @Test
+    fun `with Classic off the Home section reads no collection list, whatever is saved`() = runTest {
+        val seeded = defaultTestSettings().copy(homeCollections = savedRows, homeLayout = HomeLayout.QUICK_VIEW)
+        val gateway = FakeCoreGateway(settings = seeded).apply { homeCollectionPickerValue = livePicker }
+        SettingsViewModel(gateway, SettingsStore(gateway, backgroundScope), ioDispatcher = Dispatchers.Main).homeSectionOpened()
+        assertEquals(0, gateway.homeCollectionPickerCalls)
+    }
+
+    @Test
+    fun `the summary numbers the rows in Home's order and is empty until they are read`() {
+        assertEquals("1 Beta · 2 Alpha", collectionRowsSummary(listOf("Beta", "Alpha")))
+        assertEquals("", collectionRowsSummary(emptyList()))
+        assertEquals("", collectionRowsSummary(null))
+    }
+
+    @Test
+    fun `toggling the collection shuffle flips only that field`() = runTest {
+        val seeded = defaultTestSettings().copy(homeCollections = savedRows, homeCollectionsShuffle = false)
+        val gateway = FakeCoreGateway(settings = seeded)
+        val viewModel = SettingsViewModel(gateway, SettingsStore(gateway, backgroundScope), ioDispatcher = Dispatchers.Main)
+
+        viewModel.toggleHomeCollectionsShuffle()
+
+        assertEquals(listOf(seeded.copy(homeCollectionsShuffle = true)), gateway.setSettingsCalls)
+    }
 
     @Test
     fun `the Normalize volume switch is hidden until Playback opens on a library whose audio carried a gain`() = runTest {

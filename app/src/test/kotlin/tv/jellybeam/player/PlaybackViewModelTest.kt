@@ -471,6 +471,113 @@ class PlaybackViewModelTest {
         }
     }
 
+    private fun decoderError() = PlaybackException("decoder", IllegalStateException(), PlaybackException.ERROR_CODE_DECODING_FAILED)
+
+    private fun FakePlaybackPlayer.showVideo() {
+        firePlaybackStateChanged(Player.STATE_READY)
+        fireRenderedFirstFrame()
+    }
+
+    /** A decoder failing at [seconds] into the file. */
+    private fun TestScope.failDecoderAt(player: FakePlaybackPlayer, seconds: Long) {
+        player.positionTicks = PlaybackTicks.msToTicks(seconds * 1_000)
+        advanceOneTick()
+        player.fireError(decoderError())
+    }
+
+    /** docs/18 §7: a decoder that dies mid-video costs a rebuffer, again only a minute of video further on. */
+    @Test
+    fun `a decoder failure mid-video re-prepares in place, and a second one near it is fatal`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan()
+        val gateway = FakeCoreGateway(preparePlaybackResult = Result.success(plan))
+        val player = FakePlaybackPlayer()
+        val viewModel = buildViewModel(gateway, player, plan.itemId)
+        withSession(viewModel) {
+            player.showVideo()
+            player.playWhenReady = false
+            failDecoderAt(player, 100)
+            assertEquals("same position, still paused", listOf(1_000_000_000L to false), player.retryAfterErrorCalls)
+            assertNull("no message", viewModel.events.replayCache.firstOrNull())
+            assertNull("no reconnect episode", viewModel.state.value.reconnecting)
+
+            failDecoderAt(player, 160)
+            assertEquals("a minute further on", 2, player.retryAfterErrorCalls.size)
+
+            failDecoderAt(player, 219)
+            assertEquals("59 s after the last retry", 2, player.retryAfterErrorCalls.size)
+            assertEquals(listOf(2_190_000_000L), gateway.stopPlaybackCalls)
+            assertTrue(viewModel.events.replayCache.firstOrNull() is PlaybackEvent.FinishWithMessage)
+        }
+    }
+
+    @Test
+    fun `where a transcode can take over, a decoder is retried once and then replaced`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan(transcodeFallbackAllowed = true)
+        val gateway = FakeCoreGateway(
+            preparePlaybackResult = Result.success(plan),
+            prepareTranscodeFallbackResult = Result.success(samplePlan(playMethod = PlayMethodFfi.TRANSCODE)),
+        )
+        val player = FakePlaybackPlayer()
+        val viewModel = buildViewModel(gateway, player, plan.itemId)
+        withSession(viewModel) {
+            player.showVideo()
+            failDecoderAt(player, 100)
+            assertEquals(1, player.retryAfterErrorCalls.size)
+            assertTrue(gateway.prepareTranscodeFallbackCalls.isEmpty())
+
+            failDecoderAt(player, 1_000)
+            assertEquals(1, player.retryAfterErrorCalls.size)
+            assertEquals(1, gateway.prepareTranscodeFallbackCalls.size)
+            assertEquals(PlayMethodFfi.TRANSCODE, viewModel.state.value.playMethod)
+        }
+    }
+
+    /** docs/18 §7: nothing delays a fallback before the first frame, costs an ffmpeg launch, or restarts at 0:00. */
+    @Test
+    fun `no decoder retry before a frame, on a transcode, in an unseekable file or for another error`() = runTest(timeout = TEST_TIMEOUT) {
+        suspend fun retries(
+            method: PlayMethodFfi = PlayMethodFfi.DIRECT_PLAY,
+            seekability: Seekability = Seekability.SEEKABLE,
+            frame: Boolean = true,
+            error: PlaybackException = decoderError(),
+        ): Int {
+            val plan = samplePlan(playMethod = method)
+            val player = FakePlaybackPlayer().apply { seekabilityValue = seekability }
+            val viewModel = buildViewModel(FakeCoreGateway(preparePlaybackResult = Result.success(plan)), player, plan.itemId)
+            withSession(viewModel) {
+                if (frame) player.showVideo() else player.firePlaybackStateChanged(Player.STATE_READY)
+                player.fireError(error)
+            }
+            return player.retryAfterErrorCalls.size
+        }
+        assertEquals("the control", 1, retries())
+        assertEquals(0, retries(frame = false))
+        assertEquals(0, retries(method = PlayMethodFfi.TRANSCODE))
+        assertEquals(0, retries(seekability = Seekability.UNSEEKABLE))
+        assertEquals(0, retries(error = PlaybackException("init", null, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED)))
+    }
+
+    @Test
+    fun `each video and the seek index keep their own decoder retry`() = runTest(timeout = TEST_TIMEOUT) {
+        val plan = samplePlan(itemId = "item-1")
+        val gateway = FakeCoreGateway(
+            preparePlaybackResultsByItemId = mapOf("item-1" to Result.success(plan), "item-2" to Result.success(samplePlan(itemId = "item-2"))),
+        )
+        val player = FakePlaybackPlayer()
+        val viewModel = buildViewModel(gateway, player, plan.itemId)
+        withSession(viewModel) {
+            player.fireError(PlaybackException("parse", tv.jellybeam.player.ass.SeekIndexMiss(IllegalStateException("varint")), PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED))
+            player.showVideo()
+            player.fireError(decoderError())
+            assertEquals(2, player.retryAfterErrorCalls.size)
+
+            viewModel.replaceItem("item-2")
+            player.showVideo()
+            player.fireError(decoderError())
+            assertEquals(3, player.retryAfterErrorCalls.size)
+        }
+    }
+
     /** docs/18 §5.4: only a resume uses a seek index, so an item played to its end keeps none. */
     @Test
     fun `an item played to its end drops its seek index, a stop mid-file keeps it`() = runTest(timeout = TEST_TIMEOUT) {
@@ -4495,16 +4602,17 @@ class PlaybackViewModelTest {
     }
 
     /**
-     * docs/18 §7: a transcode session at [positionMs] (buffered to there), with the first frame shown when [played];
+     * docs/18 §7: a session ([method], by default a transcode) at [positionMs] (buffered to there), with the first frame shown when [played];
      * its gate has read real media ending at [realEndMs] when given. The end's clock is the test's virtual time.
      */
     private fun TestScope.outOfMediaSession(
         played: Boolean = true,
         positionMs: Long,
         realEndMs: Long?,
+        method: PlayMethodFfi = PlayMethodFfi.TRANSCODE,
         body: (FakeCoreGateway, FakePlaybackPlayer, PlaybackViewModel, List<PlaybackEvent>) -> Unit,
     ) {
-        val plan = samplePlan(playMethod = PlayMethodFfi.TRANSCODE)
+        val plan = samplePlan(playMethod = method)
         val gateway = FakeCoreGateway(preparePlaybackResult = Result.success(plan))
         val player = FakePlaybackPlayer()
         val viewModel = buildViewModel(gateway, player, plan.itemId, monotonicClock = Clock { testScheduler.currentTime })
@@ -4695,6 +4803,23 @@ class PlaybackViewModelTest {
     @Test
     fun `a stall that can never move again mid-file (a timestamp gap) says it couldn't continue past this point`() = runTest(timeout = TEST_TIMEOUT) {
         stalledForGood(toEnd = false, positionMs = 39_978L, message = tv.jellybeam.R.string.player_error_stalled_mid)
+    }
+
+    @Test
+    fun `a decoder that fails where the stall's re-seek was spent ends as that stall, not with a retry`() = runTest(timeout = TEST_TIMEOUT) {
+        outOfMediaSession(positionMs = 30_000L, realEndMs = null, method = PlayMethodFfi.DIRECT_PLAY) { _, player, _, events ->
+            player.firePlaybackStateChanged(Player.STATE_READY)
+            player.at(40_000L, bufferedMs = 66_000L)
+            player.firePlaybackStateChanged(Player.STATE_BUFFERING)
+            advanceTimeBy(15_500L)
+            runCurrent()
+            assertEquals(listOf(40_001L), player.seekToCalls)
+
+            player.fireError(decoderError())
+            assertTrue(player.retryAfterErrorCalls.isEmpty())
+            val stalled = ResourceUiStrings.default.get(tv.jellybeam.R.string.player_error_stalled_mid)
+            assertEquals(listOf(PlaybackEvent.FinishWithMessage(stalled)), events)
+        }
     }
 
     @Test
@@ -8679,6 +8804,23 @@ class PlaybackViewModelTest {
         assertEquals(SyncPlayInput.PlaybackError(SyncPlaySeverity.FATAL), rig.inputs.last())
         assertFalse(rig.inputs.contains(SyncPlayInput.PlayerClosed))
         assertTrue(rig.viewModel.events.replayCache.last() is PlaybackEvent.FinishWithMessage)
+    }
+
+    /** docs/18 §7, docs/28 §5: a retry keeps the group, but never drops a group seek's owed landing. */
+    @Test
+    fun `a decoder retry keeps the group, unless a group seek is still landing`() = groupTest(groupGateway(samplePlan(itemId = "item-g"))) { rig ->
+        rig.loadAndLand("item-g")
+        rig.player.showVideo()
+        failDecoderAt(rig.player, 100)
+        runCurrent()
+        assertEquals(1, rig.player.retryAfterErrorCalls.size)
+        assertFalse(rig.inputs.contains(SyncPlayInput.PlaybackError(SyncPlaySeverity.FATAL)))
+
+        rig.player.seekInFlight = true
+        failDecoderAt(rig.player, 200)
+        runCurrent()
+        assertEquals(1, rig.player.retryAfterErrorCalls.size)
+        assertEquals(SyncPlayInput.PlaybackError(SyncPlaySeverity.FATAL), rig.inputs.last())
     }
 
     @Test

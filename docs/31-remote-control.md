@@ -282,6 +282,11 @@ rule is that a player never starts from the background (docs/17 §3). So:
 Dropped requests are not queued for later. A remote press that shows nothing
 for minutes and then plays is worse than nothing.
 
+A `Play` that lands while the player is closing (a `Stop` then a `Play`, as
+Home Assistant's play media sends) waits for that close. It starts once the
+Jellybeam screen behind the player shows, and is dropped if the player closes
+onto another app.
+
 ## 6. Accounts and servers
 
 - Commands arrive only on the installed account's socket (docs/02 §1).
@@ -318,6 +323,9 @@ official client.
   dispatcher drops everything.
 - The server only routes commands from users allowed to control this session
   (the same user, or an administrator), so no in-app pairing is needed.
+- **Show in Home Assistant** (off by default, inert while remote control is
+  off) adds a local-network DLNA renderer whose commands land on these
+  owners: docs/34.
 
 ## 9. Ownership map
 

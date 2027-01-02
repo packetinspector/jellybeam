@@ -120,7 +120,7 @@ Fixed event names, `key=value` fields, no free text from the server.
 | Sync | `sync.pass` | server alias, kind (home/library/nextup/…), items, ms, result |
 | Websocket | `ws.connect`, `ws.drop`, `ws.reconnect` | server alias, ms, attempt |
 | Playback | `playback.prepare`, `playback.plan`, `playback.renegotiate`, `playback.burn_ignored`, `playback.stop` | item alias, item type, mode (DirectPlay/Transcode), container, video/audio codec, subtitle source, reasons enum, renegotiation cause (fallback/pick/audio_pick/changed) with the subtitle and audio stream it names (a `fallback` also `why`: Media3 error code name, `unplayable` or `software_decoder`; `failed` track type; `chain`: the error's cause classes, root first, less "Exception", when there is one), posMs; `burn_ignored` = a landing burned a stream the choice didn't ask for (logged once, never retried) |
-| Player | `player.state`, `player.decoder`, `player.track`, `player.error` | state, decoder name, track index and codec, error code, `chain` (`player.error`'s cause classes as for `playback.renegotiate`), posMs, ms since previous state |
+| Player | `player.state`, `player.decoder`, `player.track`, `player.decoderRetry`, `player.error` | state, decoder name, track index and codec, error code, `chain` (`player.error`'s and `player.decoderRetry`'s cause classes as for `playback.renegotiate`), posMs, ms since previous state |
 | Segments | `segment.skip` | kind, action |
 | UI | `focus.restore.miss`, `nav.screen` | screen name, reason |
 | Settings | `settings.change` | field name, old, new (never server addresses or API keys) |

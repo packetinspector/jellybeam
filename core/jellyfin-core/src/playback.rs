@@ -125,10 +125,25 @@ pub(crate) fn choose(sources: &[SourceFacts]) -> Result<Choice, CoreError> {
     Err(CoreError::NoPlayableSource)
 }
 
-/// `MediaSourceInfo` (PlaybackInfo, server v12.0.0) has no structured
-/// `TranscodeReasons` field (that's only on `/Sessions`'s `TranscodingInfo`),
-/// so this synthesizes a readable reason from the server's support flags.
+/// `name`'s percent-decoded value in `url`'s query, matched without case (the server's spelling
+/// varies).
+pub fn query_value(url: &str, name: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.into_owned()))
+}
+
+/// The server's `TranscodeReasons`, which a `MediaSourceInfo` carries only in its
+/// `TranscodingUrl`; without them, a readable reason from its support flags.
 fn synthesize_reasons(facts: &SourceFacts) -> Vec<String> {
+    let stated = facts
+        .transcoding_url
+        .as_deref()
+        .and_then(|url| query_value(url, "TranscodeReasons"))
+        .filter(|reasons| !reasons.is_empty());
+    if let Some(stated) = stated {
+        return stated.split(',').map(str::to_string).collect();
+    }
     let mut reasons = Vec::new();
     if !facts.supports_direct_play {
         reasons.push("server: direct play not supported for this source".to_string());
@@ -245,6 +260,28 @@ mod tests {
                 assert!(reasons.iter().any(|r| r.contains("wmv")));
             }
             other => panic!("expected Transcode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_quotes_the_servers_own_reasons_when_its_url_states_them() {
+        let refused = |url: &str| {
+            let mut source = transcode_only("a", "mkv");
+            source.transcoding_url = Some(url.to_string());
+            synthesize_reasons(&source)
+        };
+        assert_eq!(
+            refused("/videos/a/master.m3u8?a=1&TranscodeReasons=SubtitleCodecNotSupported,ContainerBitrateExceedsLimit"),
+            ["SubtitleCodecNotSupported", "ContainerBitrateExceedsLimit"]
+        );
+        for silent in [
+            "/videos/a/master.m3u8",
+            "/videos/a/master.m3u8?TranscodeReasons=",
+        ] {
+            assert!(
+                refused(silent).iter().any(|r| r.contains("mkv")),
+                "{silent}"
+            );
         }
     }
 

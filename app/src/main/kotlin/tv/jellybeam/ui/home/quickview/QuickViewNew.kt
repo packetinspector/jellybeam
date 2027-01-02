@@ -33,6 +33,11 @@ import tv.jellybeam.ui.common.GlyphIcon
 import uniffi.jellybeam_core.NewGroup
 import uniffi.jellybeam_core.NewKind
 import uniffi.jellybeam_core.QuickList
+import tv.jellybeam.ui.common.QvLabel
+import tv.jellybeam.ui.common.QvText
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.mono
+import tv.jellybeam.ui.common.px
 import tv.jellybeam.ui.focus.bringZoneIntoView
 import tv.jellybeam.ui.focus.zoneEdge
 

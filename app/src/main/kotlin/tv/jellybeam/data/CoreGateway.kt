@@ -26,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
 import uniffi.jellybeam_core.AccountEpochs
 import uniffi.jellybeam_core.AccountIdentity
@@ -54,6 +55,7 @@ import uniffi.jellybeam_core.GridCounts
 import uniffi.jellybeam_core.GridFilters
 import uniffi.jellybeam_core.GridGroup
 import uniffi.jellybeam_core.GridSort
+import uniffi.jellybeam_core.HomeCollectionPicker
 import uniffi.jellybeam_core.HomeLayout
 import uniffi.jellybeam_core.HomeSnapshot
 import uniffi.jellybeam_core.ImageKind
@@ -209,6 +211,9 @@ interface CoreGateway {
 
     /** docs/25 §4.3: the snapshot for [layout], the layout the caller will draw. */
     suspend fun homeSnapshot(layout: HomeLayout): HomeSnapshot
+
+    /** This account's key and every collection it can choose for Home; null when the mirror is not open or the query failed. */
+    suspend fun homeCollectionPicker(): HomeCollectionPicker?
 
     /** docs/32 §1.8: the Shuffle chooser's sources, read once when it opens; empty before the mirror opens. */
     suspend fun quickViewShuffleSources(): List<ShuffleSource>
@@ -409,8 +414,8 @@ interface CoreGateway {
     /** Whether the launch restore has returned, without suspending. */
     fun accountRestoredNow(): Boolean
 
-    /** Negotiates playback for [itemId] and starts a fresh reporting session. Direct Play only
-     * (CLAUDE.md hard rule): throws [CoreException.WouldTranscode] instead of returning a plan.
+    /** Negotiates playback for [itemId] and starts a fresh reporting session. In Direct
+     * Play mode a file this TV can't play throws [CoreException.WouldTranscode] (docs/18 §1).
      * [startFromBeginning] (docs/11 item 11 pill) ignores any saved resume position; [mediaSourceId]
      * is a remote Play's version (docs/31 §4.1), `null` for the server's pick; [audioStreamIndex] and
      * [subtitleStreamIndex] (-1 off) are its streams, which a transcode is negotiated with from the start.
@@ -1082,7 +1087,11 @@ internal class RealCoreGateway(
         ffi("ffi.setDeviceCaps") { setDeviceCaps(caps) }
 
     override suspend fun homeSnapshot(layout: HomeLayout): HomeSnapshot =
-        ffi("ffi.homeSnapshot") { homeSnapshot(layout) }
+        // The zone is read on each call, so a time zone change is followed.
+        ffi("ffi.homeSnapshot") { homeSnapshot(layout, localEpochDay(System.currentTimeMillis(), TimeZone.getDefault())) }
+
+    override suspend fun homeCollectionPicker(): HomeCollectionPicker? =
+        ffi("ffi.homeCollectionPicker") { homeCollectionPicker() }
 
     override suspend fun quickViewShuffleSources(): List<ShuffleSource> =
         ffi("ffi.quickviewShuffleSources") { quickviewShuffleSources() }
@@ -1671,6 +1680,10 @@ internal class RealCoreGateway(
     override suspend fun syncPlayInput(accountEpoch: ULong, input: SyncPlayInput): SyncPlaySnapshot =
         ffi("ffi.syncPlayInput") { syncPlayInput(accountEpoch, input) }
 }
+
+/** The local calendar day as days since 1970, by which the core orders shuffled collection rows; java.time would load its zone rules on every cold start. */
+internal fun localEpochDay(nowMs: Long, zone: TimeZone): Long =
+    Math.floorDiv(nowMs + zone.getOffset(nowMs), 86_400_000L)
 
 /** docs/07 §5: a merged [ChangeEvent.Refresh] may carry a views change, so it re-reads the list too. */
 internal fun refreshesViews(event: ChangeEvent): Boolean =

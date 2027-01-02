@@ -172,7 +172,9 @@ pub enum HomeSnapshot {
 }
 ```
 
-- There is one FFI entry point, `home_snapshot(layout: HomeLayout)`. It
+- There is one FFI entry point, `home_snapshot(layout: HomeLayout,
+  local_day: i64)`. `local_day` is the device's calendar day, which Classic's
+  shuffled collection rows follow (docs/07 §1); the real gateway fills it in. It
   builds the layout it is **asked** for, not the one in settings. The caller
   always names the layout it will draw, so:
   - A request never races a settings write (§6.4).
@@ -502,7 +504,7 @@ There are two values, each with one job:
   layout.
 - **`JellybeamRoot.homeLayout`** (Compose state) is the **committed** choice
   for the running session. `HomeHost` draws it, and every
-  `home_snapshot(layout)` request names it. Nothing reads the persisted value
+  `home_snapshot(layout, local_day)` request names it. Nothing reads the persisted value
   back during a session, so the order in which the two are written can't
   matter.
 
@@ -511,7 +513,7 @@ The root is seeded like this:
 - **Cold start.** `LaunchWarmup` reads `getSettings().homeLayout` in its
   `Session` step, right after `restoreSession`. This is an in-memory read with
   no network. It hands the value out with the session, and prefetches
-  `home_snapshot(thatLayout)`.
+  `home_snapshot(thatLayout, local_day)`.
 - **Non-warm path** (account switch, added server, recreated Activity). The
   stack-ready effect reads it the same way.
 
@@ -567,7 +569,7 @@ its own variant.
       spec composes under its own store, keyed `home:<layout>` in the
       Activity-scoped holder (§10.1 step 5), and its feed is created.
       - The new layout's own skeleton is what the viewer sees until its first
-        `home_snapshot(newLayout)` lands, exactly as on a cold start.
+        `home_snapshot(newLayout, local_day)` lands, exactly as on a cold start.
       - A switch never takes the `LaunchWarmup` prefetch; that one-shot
         belongs to the first Home of a cold launch.
    3. In a `SideEffect` after that composition has been applied, clear the old
@@ -923,7 +925,7 @@ never does, so they aren't comparable.
   *Status:* done. §8.4 records the outcome, re-checked against QuickView.
 - **P2 Groundwork, no visible change.** Only what survived P1:
   - **Rust:** the `home/` module, `HomeLayout` with only `Classic`,
-    `home_snapshot(layout)`, `blocks.rs`, and Classic's rules (shelf order, the
+    `home_snapshot(layout, local_day)`, `blocks.rs`, and Classic's rules (shelf order, the
     hero, favorites, latest) moved into `classic.rs`. In `media-cache`, the
     favorites index mechanism becomes the generic deferred index groups
     (§4.8).
@@ -947,7 +949,7 @@ passes `./build.sh test` and `./build.sh check` on its own:
    unmodified.
 2. **The Rust `home/` module.**
    - Add `blocks.rs`, `classic.rs`, `HomeLayout` (Classic only), the
-     `HomeSnapshot` enum, and `home_snapshot(layout)`.
+     `HomeSnapshot` enum, and `home_snapshot(layout, local_day)`.
    - Shelf order, empty-shelf dropping and the hero move into `classic.rs`.
    - Kotlin changes only enough to compile: the gateway, `LaunchWarmup`, the
      fakes, and a temporary mapping from `ClassicHome` back into today's

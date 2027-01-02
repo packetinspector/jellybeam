@@ -765,6 +765,18 @@ impl Mirror {
         .ok()
     }
 
+    /// docs/07 §1: see `query::collection_member_ids`.
+    pub fn collection_member_ids(&self, collection_id: &str) -> Vec<String> {
+        query::collection_member_ids(&self.inner.read_pool.acquire(), collection_id)
+    }
+
+    /// docs/07 §1: see `query::collection_choices_checked`; `None` on a query failure, logged.
+    pub fn collection_choices(&self) -> Option<Vec<(String, String, String, u32)>> {
+        query::collection_choices_checked(&self.inner.read_pool.acquire())
+            .map_err(|e| tracing::error!(error = %e, "collection_choices query failed"))
+            .ok()
+    }
+
     /// Per-season episode counts under `series_id`; see `query::season_episode_counts`. Feeds
     /// `JellybeamCore::children`'s virtual-season filtering and QuickView's seasons strip; `None`
     /// on a query failure, logged here.

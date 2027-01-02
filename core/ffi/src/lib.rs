@@ -11,6 +11,7 @@ mod ass;
 mod device_id;
 mod diag;
 mod discovery;
+mod dlna;
 mod error;
 pub mod glide;
 mod home;

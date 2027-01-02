@@ -12,22 +12,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::dlna::LiveTrack;
 use crate::error::CoreError;
-use crate::home::{HomeLayout, HomeSnapshot};
+use crate::home::{HomeCollectionPicker, HomeLayout, HomeSnapshot};
 use crate::library_prefs::LibraryGridPrefsFile;
 use crate::remote::{CapsEvent, CapsInput, CapsLink, RemoteControlListener, ReportFactsFfi};
 use crate::settings::{PlaybackQuality, Settings};
 use crate::syncplay::{rejoin_event, sync_play_feed, wall_ms, StepCtx, SyncPlayOwner};
 use crate::track_prefs::TrackPrefsFile;
 use crate::types::{
-    AccountIdentity, AccountInfo, BrowseRead, Card, ChangeEvent, CollectionInfo, DeviceCaps,
-    EpisodeNeighbors, ExtraItem, FailedTrackFfi, GridCounts, GridFilters, GridGroup, GridSort,
-    ImageKind, ImageUrlPrefix, ItemDetail, LibraryGridPrefs, LiveSort, LockAttempt, LockStep,
-    MediaSegment, MirrorItemCounts, MirrorLibrary, MirrorStats, NamedStreams, PlayMethodFfi,
-    PlaybackOsdDetail, PlaybackPlan, PlaybackRequest, QuickConnectSession, SecondNegotiation,
-    SeriesSummaryRead, ServerDetails, ServerInfoSnapshot, SortOrder, StreamHints, SyncStatus,
-    TrackDecisionFfi, TrackInfo, TrackKindFfi, TrackMemoryFfi, TranscodeCauseFfi,
-    TranscodeStreamsFfi, ViewSnapshot,
+    up_front, AccountIdentity, AccountInfo, BrowseRead, Card, ChangeEvent, CollectionInfo,
+    DeviceCaps, EpisodeNeighbors, ExtraItem, FailedTrackFfi, GridCounts, GridFilters, GridGroup,
+    GridSort, ImageKind, ImageUrlPrefix, ItemDetail, LibraryGridPrefs, LiveSort, LockAttempt,
+    LockStep, MediaSegment, MirrorItemCounts, MirrorLibrary, MirrorStats, NamedStreams,
+    PlayMethodFfi, PlaybackOsdDetail, PlaybackPlan, PlaybackRequest, QuickConnectSession,
+    SecondNegotiation, SeriesSummaryRead, ServerDetails, ServerInfoSnapshot, SortOrder,
+    StreamHints, SyncStatus, TrackDecisionFfi, TrackInfo, TrackKindFfi, TrackMemoryFfi,
+    TranscodeCauseFfi, TranscodeStreamsFfi, UpFront, ViewSnapshot,
 };
 use crate::{device_id, library_prefs, lock, session, settings, signin, track_prefs};
 use playback_policy::syncplay::Event as SyncPlayIn;
@@ -226,7 +227,7 @@ impl SessionAccount {
     }
 
     /// Its client and open mirror, read together, or why it has none.
-    fn require_open(
+    pub(crate) fn require_open(
         self,
     ) -> Result<(jellyfin_api::JellyfinClient, media_cache::Mirror), CoreError> {
         let client = self.client.ok_or(CoreError::NotSignedIn)?;
@@ -274,7 +275,7 @@ impl AccountSlot {
     }
 
     /// The installed account's client with the epoch a result fetched with it is tagged by.
-    fn current_client(&self) -> Option<(u64, jellyfin_api::JellyfinClient)> {
+    pub(crate) fn current_client(&self) -> Option<(u64, jellyfin_api::JellyfinClient)> {
         Some((self.epoch, self.installed.as_ref()?.client.clone()))
     }
 
@@ -396,7 +397,37 @@ impl Drop for StateGuard<'_> {
         self.0
             .playback_active
             .store(live, std::sync::atomic::Ordering::Release);
+        let state = &*self.0;
+        if state.now_playing.receiver_count() > 0 {
+            state.now_playing.send_if_modified(|current| {
+                let fresh = now_playing_locked(state);
+                let changed = fresh != *current;
+                if changed {
+                    *current = fresh;
+                }
+                changed
+            });
+        }
     }
+}
+
+/// docs/34 §1: the session that plays: the installed one, else the one a fallback took over.
+pub(crate) fn live_session_locked(state: &State) -> Option<&jellyfin_core::ReportingSession> {
+    let retiring = state.playback_owner.retiring.as_ref().map(|r| &r.session);
+    state.reporting.as_ref().or(retiring)
+}
+
+/// docs/34 §1: what plays, on the account it reports to; `None` when no stream plays.
+fn now_playing_locked(state: &State) -> Option<LiveTrack> {
+    let session = live_session_locked(state)?;
+    let ctx = session.context();
+    Some(LiveTrack {
+        play_session_id: ctx.play_session_id.clone(),
+        item_id: ctx.item_id.clone(),
+        epoch: JellybeamCore::stream_epoch_locked(state),
+        paused: session.is_paused(),
+        parked: state.playback_owner.parked.is_some(),
+    })
 }
 
 /// Which account boundary [`JellybeamCore::reset_account_state_locked`] is crossing.
@@ -754,6 +785,8 @@ pub(crate) struct State {
     pub(crate) remote_caps: tokio::sync::watch::Sender<CapsInput>,
     /// docs/31 §9: set by [`JellybeamCore::set_remote_control_listener`]; `None` drops commands.
     pub(crate) remote_listener: Option<Arc<dyn RemoteControlListener>>,
+    /// docs/34 §1: written only by [`StateGuard`]'s drop, and only while a receiver exists.
+    pub(crate) now_playing: tokio::sync::watch::Sender<Option<LiveTrack>>,
 }
 
 impl State {
@@ -1018,6 +1051,7 @@ impl JellybeamCore {
         let remote_caps = tokio::sync::watch::Sender::new(CapsInput {
             enabled: loaded_settings.remote_control_enabled,
             volume_adjustable: None,
+            dlna: loaded_settings.dlna_renderer,
         });
         let state = Arc::new(SharedState(Mutex::new(State {
             remote_caps,
@@ -1608,7 +1642,8 @@ impl JellybeamCore {
 
     /// docs/25 §4.3: the Home snapshot for `layout`, the layout the caller will draw; never
     /// the persisted `Settings::home_layout`, so a request can't race a settings write.
-    pub fn home_snapshot(&self, layout: HomeLayout) -> HomeSnapshot {
+    /// `local_day` is the device's calendar day in days since 1970 (docs/07 §1).
+    pub fn home_snapshot(&self, layout: HomeLayout, local_day: i64) -> HomeSnapshot {
         let (mirror, settings, account_key) = self.home_inputs();
         crate::home::snapshot(
             layout,
@@ -1616,7 +1651,15 @@ impl JellybeamCore {
             &settings,
             &account_key,
             chrono::Utc::now(),
+            local_day,
         )
+    }
+
+    /// docs/07 §1: every collection to choose a Home row from; `None` before the mirror opens or
+    /// when the read fails, so the chooser writes nothing.
+    pub fn home_collection_picker(&self) -> Option<HomeCollectionPicker> {
+        let (mirror, settings, account_key) = self.home_inputs();
+        crate::home::collection_picker(&mirror?, &settings, account_key)
     }
 
     /// docs/16 §2.7: the item types present among favorites (`"Movie"`, `"Series"`, ...), for
@@ -2239,6 +2282,7 @@ impl JellybeamCore {
                 changed
             });
             state.caps = caps.into();
+            self.start_dlna_locked(&state, crate::dlna::PORT, crate::dlna::SSDP_GROUP);
             state.preload_invalidate()
         };
         Self::abort_task(preload_task);
@@ -2263,10 +2307,13 @@ impl JellybeamCore {
             state.settings = new_settings.clone();
             state.settings_revision += 1;
             state.remote_caps.send_if_modified(|input| {
-                let changed = input.enabled != new_settings.remote_control_enabled;
+                let changed = input.enabled != new_settings.remote_control_enabled
+                    || input.dlna != new_settings.dlna_renderer;
                 input.enabled = new_settings.remote_control_enabled;
+                input.dlna = new_settings.dlna_renderer;
                 changed
             });
+            self.start_dlna_locked(&state, crate::dlna::PORT, crate::dlna::SSDP_GROUP);
             Self::push_next_up_options_locked(&state);
             let preload_task = state.preload_invalidate();
             (
@@ -2359,9 +2406,8 @@ impl JellybeamCore {
     /// docs/18-playback-quality.md §2: on a cache miss, resolution depends on
     /// `Settings::playback_quality` -- `Cap` always forces a real `Transcode`
     /// plan via [`transcode_url_from_decision`]; `DirectPlay`/`Auto` resolve
-    /// through [`resolve_plan`] (`DirectPlay` refuses with
-    /// [`CoreError::WouldTranscode`], `Auto` attempts Direct Play or
-    /// transcodes on local codec corroboration).
+    /// through [`resolve_plan`] (a file this TV can't play is refused with
+    /// [`CoreError::WouldTranscode`] under `DirectPlay`, transcoded under `Auto`).
     /// [`Self::prepare_transcode_fallback`] is unrelated: Kotlin's own
     /// local-player-failure fallback.
     ///
@@ -3686,6 +3732,28 @@ impl JellybeamCore {
             .get_or_init(jellyfin_api::build_http_client)
     }
 
+    /// docs/34 §1: starts the DLNA renderer, announcing to `target`, the first time its mode is on;
+    /// its `now_playing` receiver marks it started, so it runs once per core. Caller holds the lock.
+    pub(crate) fn start_dlna_locked(&self, state: &State, port: u16, target: std::net::SocketAddr) {
+        if state.now_playing.receiver_count() > 0
+            || !crate::dlna::is_on(*state.remote_caps.borrow())
+        {
+            return;
+        }
+        let udn = format!("uuid:{}", device_id::for_server(&self.device_id, "dlna"));
+        let name = format!("Jellybeam ({})", Self::identity_with(String::new()).device);
+        let renderer = crate::dlna::Renderer {
+            state: Arc::downgrade(&self.state),
+            http: jellyfin_api::dlna::event_client(),
+            desc: jellyfin_api::dlna::description(&udn, &name),
+            udn,
+            playing: state.now_playing.subscribe(),
+        };
+        let (caps, presence) = (state.remote_caps.subscribe(), self.presence.subscribe());
+        let run = renderer.run(caps, presence, port, target);
+        self.runtime.spawn(run);
+    }
+
     /// `pub(crate)` accessor for `seerr.rs`'s `block_on` calls.
     pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
         &self.runtime
@@ -3803,14 +3871,17 @@ impl JellybeamCore {
     /// stream's (the parked account's while one is parked) -- so a stopped playback owns nothing.
     pub(crate) fn playing_epoch_locked(state: &State) -> Option<u64> {
         let owner = &state.playback_owner;
-        owner.current_claim().map(|claim| claim.epoch).or_else(|| {
-            Self::playback_live_locked(state).then(|| {
-                owner
-                    .parked
-                    .as_ref()
-                    .map_or(state.account.epoch, |parked| parked.epoch)
-            })
-        })
+        owner
+            .current_claim()
+            .map(|claim| claim.epoch)
+            .or_else(|| Self::playback_live_locked(state).then(|| Self::stream_epoch_locked(state)))
+    }
+
+    /// docs/18 §2.1: the epoch a live stream reports on: the parked account's while one is
+    /// parked, else the installed one's.
+    fn stream_epoch_locked(state: &State) -> u64 {
+        let parked = state.playback_owner.parked.as_ref();
+        parked.map_or(state.account.epoch, |parked| parked.epoch)
     }
 
     /// docs/18 §2.1: whether the newest playback is the parked one, so leaving its account ends
@@ -5949,6 +6020,7 @@ fn home_reads(s: &Settings) -> impl PartialEq + '_ {
         s.hide_watched_in_latest,
         s.home_shelf_size,
         s.home_show_favorites,
+        (&s.home_collections, s.home_collections_shuffle),
         s.home_resume_art,
         s.show_clock,
         (s.next_up_rewatching, s.next_up_cutoff_days),
@@ -6208,7 +6280,7 @@ fn build_android_profile_for_quality(
 /// mode never produces one: it negotiates forced-transcode from the start
 /// and resolves through [`transcode_url_from_decision`] instead.
 #[derive(Debug)]
-enum ResolvedPlan {
+pub(crate) enum ResolvedPlan {
     DirectPlay {
         source: jellyfin_api::models::MediaSourceInfo,
         url: String,
@@ -6241,22 +6313,12 @@ fn decision_source(
 ///
 /// - `DirectPlay` decision -> `Ok(DirectPlay)`, `server_verdict: None`, in
 ///   every mode.
-/// - `Transcode` decision, mode `DirectPlay` -> `Err(reasons.join("; "))`,
-///   mapped by the caller onto `CoreError::WouldTranscode`.
-/// - `Transcode` decision, mode `Auto`, `tolerate_mislabeled_levels` is
-///   `false` -> `Ok(Transcode)` on `hls_url` -- with the setting off, level
-///   verdicts are the TV's own declared limits talking (docs/18 §1.1 row 2).
-/// - `Transcode` decision, mode `Auto`, `miss` is a `VideoCodec` miss ->
-///   `Ok(Transcode)` on the decision's own `hls_url`,
-///   `reason: "no <codec> decoder on this TV"`.
-/// - `Transcode` decision, mode `Auto`, any other `miss` (or none, as for a
-///   codec-blind source) -> `Ok(DirectPlay)` on `direct_url`,
-///   `server_verdict: Some(...)` -- a server "would transcode" verdict
-///   alone is never a reason to transcode (docs/18 §1).
+/// - `Transcode` decision -> what [`up_front`] makes of `miss`: `Ok(DirectPlay)` on
+///   `direct_url` with `server_verdict: Some(...)`, `Ok(Transcode)` on `hls_url`, or
+///   `Err(reasons)`, mapped by the caller onto `CoreError::WouldTranscode`.
 ///
-/// `quality: &PlaybackQuality` keeps this total; an unexpected `Cap` value
-/// resolves like `Auto` rather than panicking. Pure, unit-tested per row.
-fn resolve_plan(
+/// Pure, unit-tested per row.
+pub(crate) fn resolve_plan(
     quality: &PlaybackQuality,
     decision: jellyfin_core::PlaybackDecision,
     miss: Option<&jellyfin_core::ProfileMiss>,
@@ -6276,28 +6338,25 @@ fn resolve_plan(
             direct_url,
             reasons,
         } => {
-            if matches!(quality, PlaybackQuality::DirectPlay) {
-                return Err(reasons.join("; "));
-            }
-            // docs/18 §1.1: everything else is a Direct Play attempt.
-            if !crate::types::auto_transcodes_up_front(miss, tolerate_mislabeled_levels) {
-                return Ok(ResolvedPlan::DirectPlay {
+            let verdict = reasons.join("; ");
+            match up_front(quality, miss, tolerate_mislabeled_levels) {
+                UpFront::DirectPlay => Ok(ResolvedPlan::DirectPlay {
                     source,
                     url: direct_url,
-                    server_verdict: Some(reasons.join("; ")),
-                });
+                    server_verdict: Some(verdict),
+                }),
+                UpFront::Refuse => Err(verdict),
+                UpFront::Transcode => Ok(ResolvedPlan::Transcode {
+                    source,
+                    url: hls_url,
+                    reason: match miss {
+                        Some(miss) if tolerate_mislabeled_levels => {
+                            format!("no {} decoder on this TV", miss.value)
+                        }
+                        _ => verdict,
+                    },
+                }),
             }
-            let reason = match miss {
-                Some(miss) if tolerate_mislabeled_levels => {
-                    format!("no {} decoder on this TV", miss.value)
-                }
-                _ => reasons.join("; "),
-            };
-            Ok(ResolvedPlan::Transcode {
-                source,
-                url: hls_url,
-                reason,
-            })
         }
     }
 }
@@ -6476,7 +6535,7 @@ pub(crate) mod tests {
             .expect("the active account is removed");
     }
 
-    fn core_in_tempdir() -> (tempfile::TempDir, Arc<JellybeamCore>) {
+    pub(crate) fn core_in_tempdir() -> (tempfile::TempDir, Arc<JellybeamCore>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let core = JellybeamCore::new(dir.path().to_string_lossy().to_string());
         (dir, core)
@@ -6543,7 +6602,7 @@ pub(crate) mod tests {
             BrowseRead::NotReady
         ));
         assert!(core.search("anything".to_string(), 10).is_empty());
-        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic, 0) else {
             panic!("asked for Classic");
         };
         assert_eq!(home, crate::home::ClassicHome::default());
@@ -7782,17 +7841,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// docs/18 §1's pre-feature refusal: `DirectPlay` mode never turns a
-    /// `Transcode` decision into a plan of either kind.
+    /// docs/18 §1: `DirectPlay` mode refuses a `Transcode` decision only when this TV's own
+    /// profile rejects the file too; the refusal quotes the server.
     #[test]
-    fn resolve_plan_transcode_decision_under_direct_play_mode_errors() {
+    fn resolve_plan_direct_play_mode_refuses_what_this_tv_cannot_play() {
+        let miss = jellyfin_core::ProfileMiss {
+            kind: jellyfin_core::MissKind::VideoCodec,
+            value: "wmv3".to_string(),
+        };
         let err = resolve_plan(
             &PlaybackQuality::DirectPlay,
             transcode_decision(Some("wmv3")),
-            None,
+            Some(&miss),
             true,
         )
-        .expect_err("Direct Play mode must refuse a Transcode decision outright");
+        .expect_err("Direct Play mode must refuse a file this TV can't play");
         assert_eq!(err, "container 'wmv' requires transcoding");
     }
 
@@ -7800,12 +7863,16 @@ pub(crate) mod tests {
     /// plan on the decision's own `hls_url`, "no <codec> decoder" reason.
     #[test]
     fn resolve_plan_auto_mode_trusts_a_transcode_verdict_when_tolerate_mislabeled_levels_is_off() {
-        // With the tolerate setting off, even a locally-supported codec
-        // (hevc) transcodes up front on the server's own reasons.
+        // With the tolerate setting off, a level miss alone transcodes up front on the
+        // server's own reasons.
+        let miss = jellyfin_core::ProfileMiss {
+            kind: jellyfin_core::MissKind::VideoLevel,
+            value: "153".to_string(),
+        };
         match resolve_plan(
             &PlaybackQuality::Auto,
             transcode_decision(Some("hevc")),
-            None,
+            Some(&miss),
             false,
         ) {
             Ok(ResolvedPlan::Transcode { url, reason, .. }) => {
@@ -7856,27 +7923,6 @@ pub(crate) mod tests {
                     server_verdict.as_deref(),
                     Some("container 'wmv' requires transcoding")
                 );
-            }
-            other => panic!("expected an attempt-anyway Ok(DirectPlay), got {other:?}"),
-        }
-    }
-
-    /// Auto + a miss that is not a missing decoder (here a profile) -> the same attempt-anyway
-    /// plan: only a missing decoder is proof enough to transcode up front.
-    #[test]
-    fn resolve_plan_auto_mode_transcode_decision_with_a_non_codec_miss_attempts_direct_play() {
-        let miss = jellyfin_core::ProfileMiss {
-            kind: jellyfin_core::MissKind::VideoProfile,
-            value: "Main 10".to_string(),
-        };
-        match resolve_plan(
-            &PlaybackQuality::Auto,
-            transcode_decision(Some("hevc")),
-            Some(&miss),
-            true,
-        ) {
-            Ok(ResolvedPlan::DirectPlay { server_verdict, .. }) => {
-                assert!(server_verdict.is_some());
             }
             other => panic!("expected an attempt-anyway Ok(DirectPlay), got {other:?}"),
         }
@@ -9131,7 +9177,7 @@ pub(crate) mod tests {
             .expect("grid reads");
         assert_eq!(grid.len(), 1);
         assert_eq!(grid[0].overview, None);
-        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic, 0) else {
             panic!("asked for Classic");
         };
         let shelved: Vec<&Card> = home.shelves.iter().flat_map(|s| &s.cards).collect();
@@ -9183,10 +9229,275 @@ pub(crate) mod tests {
         };
         core.set_settings(new_settings);
 
-        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+        let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic, 0) else {
             panic!("asked for Classic");
         };
         assert!(home.shelves.is_empty());
+    }
+
+    // ---- Collection rows (docs/07 §1) ------------------------------------
+
+    /// Synthetic collections seeded straight into the open mirror; `c-noir`'s own order is
+    /// m3, m1, m5, m2, m4 plus one member with no row, and `c-gone` has members but no row.
+    fn seed_collections(dir: &Path, core: &JellybeamCore) -> rusqlite::Connection {
+        let conn =
+            rusqlite::Connection::open(dir.join(installed_mirror_dir(core)).join("mirror.db"))
+                .expect("opens the mirror file");
+        conn.busy_timeout(Duration::from_secs(5)).expect("timeout");
+        conn.execute_batch(
+            "INSERT INTO views (id, name, collection_type, sort_index, item_type) VALUES \
+             ('v-movies', 'Synthetic Movies', 'movies', 0, 'CollectionFolder'), \
+             ('v-sets', 'Synthetic Collections', 'boxsets', 1, 'CollectionFolder'); \
+             INSERT INTO items (id, item_type, name, sort_name, parent_id, library_id, dto, \
+             updated_at) VALUES \
+             ('c-noir', 'BoxSet', 'Noir', 'noir', 'v-sets', NULL, '{}', 0), \
+             ('c-ani', 'BoxSet', 'Animation', 'animation', 'v-sets', NULL, '{}', 0), \
+             ('c-empty', 'BoxSet', 'Empty', 'empty', 'v-sets', NULL, '{}', 0), \
+             ('c-num', 'BoxSet', '2000s', '2000s', 'v-sets', NULL, '{}', 0), \
+             ('m1', 'Movie', 'One', 'one', 'v-movies', 'v-movies', '{}', 0), \
+             ('m2', 'Movie', 'Two', 'two', 'v-movies', 'v-movies', '{}', 0), \
+             ('m3', 'Movie', 'Three', 'three', 'v-movies', 'v-movies', '{}', 0), \
+             ('m4', 'Movie', 'Four', 'four', 'v-movies', 'v-movies', '{}', 0), \
+             ('m5', 'Movie', 'Five', 'five', 'v-movies', 'v-movies', '{}', 0); \
+             INSERT INTO collection_members (collection_id, item_id, sort_index) VALUES \
+             ('c-noir', 'm3', 0), ('c-noir', 'm1', 1), ('c-noir', 'm5', 2), ('c-noir', 'm2', 3), \
+             ('c-noir', 'm4', 4), ('c-noir', 'no-row', 5), ('c-ani', 'm2', 1), ('c-ani', 'm1', 0), \
+             ('c-num', 'm4', 0), ('c-gone', 'm1', 0);",
+        )
+        .expect("seeds collections");
+        conn
+    }
+
+    fn chosen_collection(account_key: &str, id: &str) -> crate::settings::HomeCollection {
+        crate::settings::HomeCollection {
+            account_key: account_key.to_string(),
+            id: id.to_string(),
+            name: "Synthetic".to_string(),
+        }
+    }
+
+    type ShelfRow = (String, u32, Vec<String>);
+
+    fn shelf_row(label: &str, total: u32, ids: &[&str]) -> ShelfRow {
+        let ids = ids.iter().map(ToString::to_string).collect();
+        (label.to_string(), total, ids)
+    }
+
+    /// Each Classic shelf as (collection card id, total, card ids); a Latest shelf is only its
+    /// view id, since its order isn't under test.
+    fn shelf_rows(snapshot: HomeSnapshot) -> Vec<ShelfRow> {
+        let HomeSnapshot::Classic { home } = snapshot else {
+            panic!("asked for Classic");
+        };
+        home.shelves
+            .into_iter()
+            .map(|shelf| {
+                let ids = shelf.cards.into_iter().map(|c| c.id).collect();
+                match shelf.source {
+                    crate::home::ShelfSource::Collection { card, total } => (card.id, total, ids),
+                    crate::home::ShelfSource::Latest { view_id, .. } => (view_id, 0, Vec::new()),
+                    other => (format!("{other:?}"), 0, ids),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chosen_collections_are_rows_after_latest_in_saved_order_with_the_full_total() {
+        let (dir, core) = core_with_open_mirror();
+        let _conn = seed_collections(dir.path(), &core);
+        let key = installed_mirror_dir(&core);
+        let mine = |id: &str| chosen_collection(&key, id);
+        let elsewhere = chosen_collection("mirror-elsewhere", "c-num");
+        let read = |home_collections, hidden: &[&str]| {
+            core.set_settings(Settings {
+                home_collections,
+                home_shelf_size: 2,
+                hidden_library_ids: hidden.iter().map(ToString::to_string).collect(),
+                ..Settings::default()
+            });
+            shelf_rows(core.home_snapshot(HomeLayout::Classic, 0))
+        };
+        let latest = shelf_row("v-movies", 0, &[]);
+        let noir = shelf_row("c-noir", 5, &["m3", "m1"]);
+        let ani = shelf_row("c-ani", 2, &["m1", "m2"]);
+        let saved = vec![
+            mine("c-noir"),
+            mine("c-gone"),
+            mine("c-ani"),
+            mine("c-noir"),
+            mine("c-empty"),
+            elsewhere.clone(),
+        ];
+
+        assert_eq!(
+            read(saved.clone(), &[]),
+            [latest.clone(), noir.clone(), ani.clone()]
+        );
+        assert_eq!(
+            read(saved, &["v-movies"]),
+            [noir, ani],
+            "a hidden library's titles still show in a collection"
+        );
+        assert_eq!(read(Vec::new(), &[]), [latest.clone()]);
+        assert_eq!(read(vec![elsewhere], &[]), [latest]);
+    }
+
+    #[test]
+    fn a_shuffled_collection_row_keeps_one_order_per_local_day_and_its_total() {
+        let (dir, core) = core_with_open_mirror();
+        let _conn = seed_collections(dir.path(), &core);
+        let key = installed_mirror_dir(&core);
+        let read = |shuffle: bool, size: u32, local_day: i64| {
+            core.set_settings(Settings {
+                home_collections: vec![chosen_collection(&key, "c-noir")],
+                home_collections_shuffle: shuffle,
+                home_shelf_size: size,
+                ..Settings::default()
+            });
+            shelf_rows(core.home_snapshot(HomeLayout::Classic, local_day))
+                .pop()
+                .expect("the collection row is last")
+        };
+        let own = shelf_row("c-noir", 5, &["m3", "m1", "m5", "m2", "m4"]);
+        assert_eq!(read(false, 20, 20_000), own);
+
+        let today = read(true, 20, 20_000);
+        assert_eq!(read(true, 20, 20_000), today, "a refresh keeps the order");
+        assert_ne!(today, own);
+        let tomorrow = read(true, 20, 20_001);
+        assert_ne!(tomorrow, today);
+        let sorted = |mut row: ShelfRow| {
+            row.2.sort();
+            row
+        };
+        assert_eq!(sorted(today.clone()), sorted(own.clone()));
+        assert_eq!(sorted(tomorrow), sorted(own));
+
+        let short = read(true, 2, 20_000);
+        assert_eq!(short.1, 5);
+        assert_eq!(short.2, today.2[..2], "the whole set is shuffled, then cut");
+    }
+
+    /// docs/07 §1: the shuffle day is the device's, never derived from the core's UTC clock.
+    #[test]
+    fn the_local_day_alone_reorders_a_shuffled_row_not_the_clock() {
+        let (dir, core) = core_with_open_mirror();
+        let _conn = seed_collections(dir.path(), &core);
+        let key = installed_mirror_dir(&core);
+        let settings = Settings {
+            home_collections: vec![chosen_collection(&key, "c-noir")],
+            home_collections_shuffle: true,
+            ..Settings::default()
+        };
+        let mirror = core.require_mirror().expect("mirror open");
+        let read = |now: &str, local_day: i64| {
+            shelf_rows(crate::home::snapshot(
+                HomeLayout::Classic,
+                Some(&mirror),
+                &settings,
+                &key,
+                now.parse().expect("an RFC 3339 instant"),
+                local_day,
+            ))
+        };
+        let before = "2027-01-01T23:59:00Z";
+        let after = "2027-01-02T00:01:00Z";
+
+        assert_eq!(read(before, 20_000), read(after, 20_000));
+        assert_ne!(read(before, 20_000), read(before, 20_001));
+    }
+
+    #[test]
+    fn the_collection_picker_lists_every_collection_by_name_with_letters_and_counts() {
+        use crate::home::ShelfSource;
+        let (dir, core) = core_with_open_mirror();
+        let conn = seed_collections(dir.path(), &core);
+        let read = || core.home_collection_picker().expect("reads");
+        let latest = |id: &str, name: &str| ShelfSource::Latest {
+            view_id: id.to_string(),
+            view_name: name.to_string(),
+        };
+
+        let picker = read();
+        assert_eq!(picker.account_key, installed_mirror_dir(&core));
+        let listed: Vec<(&str, &str, &str, u32)> = picker
+            .collections
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str(), c.letter.as_str(), c.count))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("c-num", "2000s", "#", 1),
+                ("c-ani", "Animation", "A", 2),
+                ("c-empty", "Empty", "E", 0),
+                ("c-noir", "Noir", "N", 5),
+            ]
+        );
+        assert_eq!(
+            picker.always_first,
+            [
+                ShelfSource::ContinueWatching,
+                ShelfSource::NextUp,
+                ShelfSource::Favorites,
+                latest("v-movies", "Synthetic Movies"),
+                latest("v-sets", "Synthetic Collections"),
+            ]
+        );
+        assert!(!picker.complete, "no full sync yet");
+
+        conn.execute_batch("INSERT INTO meta (key, value) VALUES ('last_full_sync', '1');")
+            .expect("marks the first sync");
+        assert!(read().complete);
+
+        core.set_settings(Settings {
+            home_show_favorites: false,
+            hidden_library_ids: vec!["v-movies".to_string(), "v-sets".to_string()],
+            ..Settings::default()
+        });
+        let hidden = read();
+        assert_eq!(
+            hidden.always_first,
+            [ShelfSource::ContinueWatching, ShelfSource::NextUp]
+        );
+        assert_eq!(hidden.collections, picker.collections);
+
+        conn.execute_batch("DELETE FROM views WHERE id = 'v-sets';")
+            .expect("drops the collections view");
+        let lost = read();
+        assert!(!lost.complete);
+        assert!(lost.collections.is_empty());
+    }
+
+    #[test]
+    fn the_collection_picker_lists_two_thousand_collections() {
+        let (dir, core) = core_with_open_mirror();
+        let conn = seed_collections(dir.path(), &core);
+        conn.execute_batch(
+            "DELETE FROM items; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) \
+             INSERT INTO items (id, item_type, name, sort_name, parent_id, dto, updated_at) \
+             SELECT printf('c%04d', i), 'BoxSet', printf('Set %04d', i), printf('set %04d', i), \
+             'v-sets', '{}', 0 FROM n;",
+        )
+        .expect("seeds collections");
+
+        let listed = core.home_collection_picker().expect("reads").collections;
+        assert_eq!(listed.len(), 2000);
+        assert_eq!(listed[0].id, "c0001");
+        assert_eq!(listed[1999].id, "c2000");
+    }
+
+    #[test]
+    fn there_is_no_collection_picker_without_a_mirror_or_when_its_read_fails() {
+        let (_dir, closed) = core_in_tempdir();
+        assert!(closed.home_collection_picker().is_none());
+
+        let (dir, core) = core_with_open_mirror();
+        let _conn = seed_collections(dir.path(), &core);
+        break_mirror_reads(dir.path(), &core);
+        assert!(core.home_collection_picker().is_none());
     }
 
     // ---- QuickView (docs/32) ----------------------------------------------
@@ -9195,7 +9506,7 @@ pub(crate) mod tests {
     /// re-reads until the snapshot is ready.
     fn ready_quickview(core: &JellybeamCore) -> crate::home::quickview::QuickViewHome {
         let mut changes = core.require_mirror().expect("mirror").changes();
-        let read = || match core.home_snapshot(HomeLayout::QuickView) {
+        let read = || match core.home_snapshot(HomeLayout::QuickView, 0) {
             HomeSnapshot::QuickView { home } => home,
             HomeSnapshot::Classic { .. } => panic!("asked for QuickView"),
         };
@@ -10249,9 +10560,9 @@ pub(crate) mod tests {
     /// Thin [`RouteMockServer`] config scoped to exactly the two request
     /// shapes prepare_playback/preload_playback issue against a reachable
     /// server: a static `/Items` fixture and a scripted `/PlaybackInfo`.
-    struct PlaybackMockServer {
+    pub(crate) struct PlaybackMockServer {
         base_url: String,
-        routes: RouteMockServer,
+        pub(crate) routes: RouteMockServer,
     }
 
     impl PlaybackMockServer {
@@ -10359,7 +10670,7 @@ pub(crate) mod tests {
 
     /// A `/Items` + `/PlaybackInfo` fixture where the source is
     /// Direct-Play-capable -- shared by every cache-hit/TTL test below.
-    fn direct_play_fixture() -> (serde_json::Value, serde_json::Value) {
+    pub(crate) fn direct_play_fixture() -> (serde_json::Value, serde_json::Value) {
         playback_fixture(
             "Test Movie",
             "ms-1",
@@ -11340,8 +11651,8 @@ pub(crate) mod tests {
         )
     }
 
-    /// docs/18-playback-quality.md §2: Direct Play mode (default) refuses a
-    /// server `Transcode` decision outright, never cached or turned into a plan.
+    /// docs/18-playback-quality.md §2: a file Direct Play mode (default)
+    /// refuses is never cached or turned into a plan.
     #[test]
     fn preload_playback_does_not_cache_a_would_transcode_decision() {
         let (item_json, playback_info_json) = transcode_fixture();
@@ -11357,16 +11668,32 @@ pub(crate) mod tests {
         );
         assert!(
             core.lock_state().preload_cache.is_none(),
-            "a Transcode decision must never be cached in Direct Play mode"
+            "a refusal must never be cached"
         );
 
         // prepare_playback runs its own uncached negotiation as if preload
         // had never run.
         let err = core
             .prepare_playback_now("item-1".to_string(), false)
-            .expect_err("Direct Play mode refuses a Transcode decision outright");
+            .expect_err("Direct Play mode refuses a file this TV can't play");
         assert!(matches!(err, CoreError::WouldTranscode { .. }));
         assert_eq!(mock.playback_info_hit_count(), 2);
+    }
+
+    /// docs/18 §1: Direct Play mode plays what this TV can play although the server would
+    /// transcode it, keeping the server's reasons for the error text.
+    #[test]
+    fn direct_play_mode_plays_a_compatible_file_the_server_refuses() {
+        let (item_json, playback_info_json) = compatible_codec_transcode_fixture();
+        let (_dir, core, _mock) = core_signed_in_against_mock(item_json, playback_info_json);
+
+        let plan = core
+            .prepare_playback_now("item-1".to_string(), false)
+            .expect("this TV plays h264");
+
+        assert_eq!(plan.play_method, PlayMethodFfi::DirectPlay);
+        assert!(plan.server_verdict.is_some());
+        assert!(!plan.transcode_fallback_allowed);
     }
 
     /// Cap mode always forces a transcode negotiation, so a speculative
@@ -13025,7 +13352,7 @@ pub(crate) mod tests {
     }
 
     /// Signed in against the mock in Auto mode, so a fallback may negotiate.
-    fn auto_core(
+    pub(crate) fn auto_core(
         playback_info_responses: Vec<serde_json::Value>,
     ) -> (tempfile::TempDir, Arc<JellybeamCore>, PlaybackMockServer) {
         let (item_json, _) = direct_play_fixture();
@@ -14102,7 +14429,7 @@ pub(crate) mod tests {
             "its negotiation was in flight"
         );
         held.open();
-        join(a).expect_err("Direct Play mode refuses a Transcode decision outright");
+        join(a).expect_err("Direct Play mode refuses a file this TV can't play");
 
         core.switch_session(1 - other).expect("back to A");
         remove_active_account(&core);
@@ -14263,6 +14590,114 @@ pub(crate) mod tests {
         );
     }
 
+    /// docs/34 §1: a receiver sees the playing session and its pause edge, the retired stream while
+    /// a fallback negotiates, parking on a switch, and Idle once an abandon or a leave ends it.
+    #[test]
+    fn now_playing_follows_abandon_fallback_and_parking() {
+        let live = |play_session_id: &str, epoch, paused, parked| {
+            Some(LiveTrack {
+                play_session_id: play_session_id.to_string(),
+                item_id: "item-1".to_string(),
+                epoch,
+                paused,
+                parked,
+            })
+        };
+
+        let (_dir, core, mock) = auto_core(vec![direct_play_fixture().1, transcode_fixture().1]);
+        let mut now_playing = core.lock_state().now_playing.subscribe();
+        let mut seen = || now_playing.borrow_and_update().clone();
+        assert_eq!(seen(), None, "nothing plays yet");
+        let a = core
+            .prepare_playback_now("item-1".to_string(), false)
+            .expect("A plays");
+        let epoch = core.account_epoch();
+        let a_live = |paused| live(&a.play_session_id, epoch, paused, false);
+        assert_eq!(seen(), a_live(false), "A plays");
+        drop(core.lock_state());
+        assert!(
+            !now_playing
+                .has_changed()
+                .expect("the core holds the sender"),
+            "a release that changes nothing notifies nothing"
+        );
+        let mut seen = || now_playing.borrow_and_update().clone();
+        core.report_paused(a.play_session_id.clone(), true);
+        assert_eq!(seen(), a_live(true), "A paused");
+        let held = mock.hold_playback_info(1);
+        let fallback = spawn_fallback(&core, &a.play_session_id);
+        wait_for_playback_info_hits(&mock, 2);
+        assert_eq!(seen(), a_live(true), "the retired stream still plays");
+        core.abandon_playback(a.play_session_id.clone());
+        assert_eq!(seen(), None, "abandoned");
+        held.open();
+        join(fallback).expect_err("the revoked fallback is stale");
+        assert_eq!(seen(), None, "the stale fallback installs nothing");
+
+        let (_dir, core, _mock) = auto_core(vec![direct_play_fixture().1, transcode_fixture().1]);
+        let now_playing = core.lock_state().now_playing.subscribe();
+        let seen = || now_playing.borrow().clone();
+        let a = core
+            .prepare_playback_now("item-1".to_string(), false)
+            .expect("A plays");
+        let epoch = core.account_epoch();
+        let b = join(spawn_fallback(&core, &a.play_session_id)).expect("the fallback installs");
+        let b_live = |parked| live(&b.play_session_id, epoch, false, parked);
+        assert_eq!(seen(), b_live(false), "the fallback's session replaces A's");
+        let other = switch_to_other_account(&core);
+        assert_eq!(seen(), b_live(true), "the switch parks it");
+        core.remove_session(1 - other).expect("removes its account");
+        assert_eq!(seen(), None, "leaving its account ends it");
+    }
+
+    /// docs/34 §1: with no receiver no release derives; the first release with one catches up.
+    #[test]
+    fn now_playing_is_not_derived_without_a_receiver() {
+        let sent = |core: &JellybeamCore| {
+            let state = core.lock_state();
+            let sent = state.now_playing.borrow().clone();
+            sent
+        };
+        let (_dir, core, _mock) = auto_core(vec![direct_play_fixture().1]);
+        let a = core
+            .prepare_playback_now("item-1".to_string(), false)
+            .expect("A plays");
+        assert_eq!(sent(&core), None, "no receiver: nothing derived");
+
+        let now_playing = core.lock_state().now_playing.subscribe();
+        assert!(
+            now_playing.borrow().is_some(),
+            "the subscribing lock's release derives"
+        );
+        drop(now_playing);
+        core.abandon_playback(a.play_session_id);
+        assert!(
+            sent(&core).is_some(),
+            "the receiver is gone: the abandon derives nothing"
+        );
+    }
+
+    /// docs/34 §1: the DLNA setting reaches the caps input on write and on the next launch.
+    #[test]
+    fn set_settings_and_a_restart_carry_dlna_into_the_caps_input() {
+        let caps = |core: &JellybeamCore| *core.lock_state().remote_caps.borrow();
+        let (dir, core) = core_in_tempdir();
+        assert!(!caps(&core).dlna, "off by default");
+        let mut caps_rx = core.lock_state().remote_caps.subscribe();
+        core.set_settings(Settings {
+            dlna_renderer: true,
+            ..core.get_settings()
+        });
+        assert!(caps_rx.has_changed().expect("open"), "a dlna flip notifies");
+        assert!(caps_rx.borrow_and_update().dlna, "set_settings writes it");
+        drop(core);
+        let restarted = JellybeamCore::new(dir.path().to_string_lossy().to_string());
+        assert!(
+            caps(&restarted).dlna,
+            "a new core seeds it from the saved file"
+        );
+    }
+
     /// docs/18 §2.1: a negotiation that fails streams nothing, so no mirror yields to it, and it
     /// is undone: a switch after it parks nothing.
     #[test]
@@ -14270,7 +14705,7 @@ pub(crate) mod tests {
         let (item_json, playback_info_json) = transcode_fixture();
         let (_dir, core, _mock) = core_signed_in_against_mock(item_json, playback_info_json);
         core.prepare_playback_now("item-1".to_string(), false)
-            .expect_err("Direct Play mode refuses a Transcode decision outright");
+            .expect_err("Direct Play mode refuses a file this TV can't play");
         let opened = installed_mirror(&core);
         assert!(core.lock_state().playback_owner.claim.is_none());
 
@@ -14838,6 +15273,8 @@ pub(crate) mod tests {
         auth_log: Mutex<Vec<(String, String)>>,
         /// ("METHOD path", arrival time) in arrival order, see [`RouteMockServer::arrivals`].
         arrivals: Mutex<Vec<(String, Instant)>>,
+        /// Every request's text as first read, in arrival order.
+        raw: Mutex<Vec<String>>,
     }
 
     /// A held mock reply; see [`RouteMockServer::gate`].
@@ -14854,14 +15291,19 @@ pub(crate) mod tests {
     /// unregistered path gets a harmless default so sync's incidental calls
     /// never hang or fail unrelated tests.
     pub(crate) struct RouteMockServer {
-        base_url: String,
+        pub(crate) base_url: String,
         shared: Arc<MockShared>,
         _handle: tokio::task::JoinHandle<()>,
     }
 
     impl RouteMockServer {
         async fn start() -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            Self::start_on(std::net::Ipv4Addr::LOCALHOST.into()).await
+        }
+
+        /// [`Self::start`] on `ip`, so a test can serve from a chosen loopback address.
+        pub(crate) async fn start_on(ip: std::net::IpAddr) -> Self {
+            let listener = tokio::net::TcpListener::bind((ip, 0))
                 .await
                 .expect("bind loopback");
             let addr = listener.local_addr().expect("local_addr");
@@ -14944,7 +15386,7 @@ pub(crate) mod tests {
         /// [`Self::gate`] restricted to arrivals whose query string contains `query_substring`;
         /// only those arrivals count toward `hit_index`, so a same-path request with another
         /// query neither trips nor shifts the hold.
-        fn gate_with_query(
+        pub(crate) fn gate_with_query(
             &self,
             method: &str,
             path_substring: &str,
@@ -14975,6 +15417,11 @@ pub(crate) mod tests {
         /// Every logged "METHOD target", in arrival order.
         pub(crate) fn log_snapshot(&self) -> Vec<String> {
             unlock(&self.shared.log).clone()
+        }
+
+        /// Every request's head and body as text, in arrival order.
+        pub(crate) fn raw_requests(&self) -> Vec<String> {
+            unlock(&self.shared.raw).clone()
         }
 
         /// Index of the first logged request whose target contains
@@ -15129,6 +15576,7 @@ pub(crate) mod tests {
         *unlock(&shared.hits).entry(key.clone()).or_insert(0) += 1;
         unlock(&shared.arrivals).push((key.clone(), Instant::now()));
         unlock(&shared.log).push(format!("{method} {target}"));
+        unlock(&shared.raw).push(request.to_string());
         let authorization = request
             .lines()
             .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
@@ -15405,7 +15853,7 @@ pub(crate) mod tests {
         // only the shelf.
         assert!(core.has_favorites());
         let favorites_shelf = |core: &JellybeamCore| -> Vec<String> {
-            let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic) else {
+            let HomeSnapshot::Classic { home } = core.home_snapshot(HomeLayout::Classic, 0) else {
                 panic!("asked for Classic");
             };
             home.shelves
@@ -17360,9 +17808,9 @@ pub(crate) mod tests {
         assert_eq!(record.server_version.as_deref(), Some("12.0.0"));
     }
 
-    const TITLE: &str = "00000000-0000-0000-0000-000000000011";
+    pub(crate) const TITLE: &str = "00000000-0000-0000-0000-000000000011";
     const SINGLE: &str = "00000000-0000-0000-0000-000000000012";
-    const OTHER_ITEM: &str = "00000000-0000-0000-0000-000000000022";
+    pub(crate) const OTHER_ITEM: &str = "00000000-0000-0000-0000-000000000022";
 
     /// The version whose spot the mirror holds for [`TITLE`].
     fn active_version(core: &JellybeamCore) -> Option<String> {
@@ -17372,7 +17820,8 @@ pub(crate) mod tests {
 
     /// Signed in to a server that groups versions: [`TITLE`] has two, last watched in
     /// [`OTHER_ITEM`] at 15 minutes, and [`SINGLE`] has one.
-    fn core_with_two_versions() -> (tempfile::TempDir, Arc<JellybeamCore>, RouteMockServer) {
+    pub(crate) fn core_with_two_versions(
+    ) -> (tempfile::TempDir, Arc<JellybeamCore>, RouteMockServer) {
         // One test at a time: the reports still in flight are known by item id, process-wide, and
         // hold back every refresh of [`TITLE`].
         static TURN: Mutex<()> = Mutex::new(());
@@ -17951,12 +18400,17 @@ pub(crate) mod tests {
     }
 
     /// Answers `episode`'s PlaybackInfo with `versions`: id, name, and how the
-    /// server judged it: "direct", "transcode", "blind" (no codecs) or "unprobed" (no tracks).
+    /// server judged it: "direct", "transcode", "undecodable" (here too), "blind" (no codecs) or
+    /// "unprobed" (no tracks).
     fn answer_versions(mock: &RouteMockServer, episode: &str, versions: &[(&str, &str, &str)]) {
         let sources: Vec<_> = versions
             .iter()
             .map(|(id, name, verdict)| {
-                let codec = (*verdict != "blind").then_some("h264");
+                let codec = match *verdict {
+                    "blind" => None,
+                    "undecodable" => Some("wmv3"),
+                    _ => Some("h264"),
+                };
                 let video = serde_json::json!({ "Type": "Video", "Codec": codec });
                 let (direct, probed) = (*verdict == "direct", *verdict != "unprobed");
                 serde_json::json!({
@@ -18127,7 +18581,6 @@ pub(crate) mod tests {
         let auto = |core: &JellybeamCore| {
             core.set_settings(Settings {
                 playback_quality: PlaybackQuality::Auto,
-                tolerate_mislabeled_levels: false, // A transcode verdict transcodes up front.
                 ..core.get_settings()
             });
         };
@@ -18155,7 +18608,7 @@ pub(crate) mod tests {
             answer_versions(
                 &mock,
                 id,
-                &[("c", "One", "direct"), ("d", "Two", "transcode")],
+                &[("c", "One", "direct"), ("d", "Two", "undecodable")],
             );
         }
         let plays = start(&core, picked, Some("d"));
@@ -18169,7 +18622,7 @@ pub(crate) mod tests {
         answer_versions(
             &mock,
             followed,
-            &[("c", "One", "transcode"), ("d", "Two", "transcode")],
+            &[("c", "One", "undecodable"), ("d", "Two", "undecodable")],
         );
         let plays = start(&core, followed, None);
         check(
@@ -18187,7 +18640,7 @@ pub(crate) mod tests {
         answer_versions(
             &mock,
             TITLE,
-            &[(&own, "One", "direct"), (&other, "Other", "transcode")],
+            &[(&own, "One", "direct"), (&other, "Other", "undecodable")],
         );
         let plays = start(&core, TITLE, None);
         check(
@@ -18197,7 +18650,7 @@ pub(crate) mod tests {
             other.as_str().into(),
             &other,
         );
-        answer_versions(&mock, SINGLE, &[("ms-1", "Only", "transcode")]);
+        answer_versions(&mock, SINGLE, &[("ms-1", "Only", "undecodable")]);
         let plays = start(&core, SINGLE, None);
         check(
             "one version",
@@ -20355,7 +20808,9 @@ pub(crate) mod tests {
     }
 
     /// Records every delivered remote command with its epoch; reads a fixed volume.
-    struct RemoteRecorder(Mutex<std::sync::mpsc::Sender<(u64, crate::remote::RemoteCommandFfi)>>);
+    pub(crate) struct RemoteRecorder(
+        Mutex<std::sync::mpsc::Sender<(u64, crate::remote::RemoteCommandFfi)>>,
+    );
 
     impl crate::remote::RemoteControlListener for RemoteRecorder {
         fn on_command(
@@ -20363,12 +20818,12 @@ pub(crate) mod tests {
             epoch: u64,
             command: crate::remote::RemoteCommandFfi,
         ) -> Result<(), crate::error::CallbackError> {
-            let _ = self
-                .0
+            // A dropped receiver throws, as a Kotlin listener can.
+            self.0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .send((epoch, command));
-            Ok(())
+                .send((epoch, command))
+                .map_err(|_| crate::error::CallbackError::Failed)
         }
 
         fn volume(&self) -> Result<crate::remote::VolumeFfi, crate::error::CallbackError> {
@@ -20379,7 +20834,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn remote_recorder(
+    pub(crate) fn remote_recorder(
         core: &JellybeamCore,
     ) -> std::sync::mpsc::Receiver<(u64, crate::remote::RemoteCommandFfi)> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -21726,7 +22181,7 @@ pub(crate) mod tests {
     #[test]
     fn only_a_setting_home_reads_asks_home_to_re_read() {
         type Edit = fn(&mut Settings);
-        let edits: [(Edit, usize); 10] = [
+        let edits: [(Edit, usize); 12] = [
             (|s| s.hidden_library_ids = vec!["v-hidden".to_string()], 1),
             (|s| s.hide_watched_in_latest = !s.hide_watched_in_latest, 1),
             (|s| s.home_shelf_size += 1, 1),
@@ -21738,14 +22193,21 @@ pub(crate) mod tests {
             (|s| s.show_clock = !s.show_clock, 1),
             (|s| s.next_up_rewatching = !s.next_up_rewatching, 1),
             (|s| s.next_up_cutoff_days = Some(7), 1),
+            (|s| s.home_collections.reverse(), 1),
+            (|s| s.home_collections_shuffle = true, 1),
             (|s| s.normalization_enabled = !s.normalization_enabled, 0),
             (|_| {}, 0),
         ];
         for (i, (edit, refreshes)) in edits.into_iter().enumerate() {
             let (_dir, core) = core_in_tempdir();
+            let mut settings = core.get_settings();
+            settings.home_collections = vec![
+                chosen_collection("mirror-a", "c1"),
+                chosen_collection("mirror-a", "c2"),
+            ];
+            core.set_settings(settings.clone());
             let counter = Arc::new(RefreshCounter::default());
             core.set_change_listener(counter.clone());
-            let mut settings = core.get_settings();
             edit(&mut settings);
             core.set_settings(settings);
             assert_eq!(

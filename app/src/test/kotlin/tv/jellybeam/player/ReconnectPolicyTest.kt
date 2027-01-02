@@ -24,6 +24,20 @@ private class ParserException(message: String) : Exception(message)
 
 class ReconnectPolicyTest {
 
+    /** docs/18 §7: the first decoder failure, then one a minute of video past the last retry. */
+    @Test
+    fun `a decoder retries again only a minute further on, and never where a transcode can take over`() {
+        val last = PlaybackTicks.msToTicks(600_000)
+        fun retries(atMs: Long, transcode: Boolean = false) =
+            ReconnectPolicy.retriesDecoder(PlaybackTicks.msToTicks(atMs), last, transcode)
+        assertTrue("first", ReconnectPolicy.retriesDecoder(0L, null, transcodePossible = true))
+        assertFalse("same spot", retries(600_000))
+        assertFalse("just short", retries(659_999))
+        assertTrue("a minute on", retries(660_000))
+        assertFalse("rewound before it", retries(300_000))
+        assertFalse("Auto", retries(6_000_000, transcode = true))
+    }
+
     /** docs/18 §5.4: which failures retry cold once, with no reconnect episode. */
     @Test
     fun `only a seek-index miss retries cold, once per play session`() {

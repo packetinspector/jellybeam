@@ -114,5 +114,5 @@ internal fun PlaylistReorder.heldEntry(): String? = when (val m = mode) {
     ReorderMode.Off, ReorderMode.Browsing -> null
 }
 
-private fun moved(entries: List<PlaylistEntry>, from: Int, to: Int): List<PlaylistEntry> =
+internal fun <T> moved(entries: List<T>, from: Int, to: Int): List<T> =
     if (from == to) entries else entries.toMutableList().apply { add(to, removeAt(from)) }

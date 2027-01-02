@@ -572,6 +572,19 @@ fn children_via_collection_membership_checked(
     rows.collect()
 }
 
+/// docs/07 §1: a collection's mirrored members in the server's order; their number is its Home
+/// row's total.
+pub(crate) fn collection_member_ids(conn: &Connection, collection_id: &str) -> Vec<String> {
+    read_rows(
+        conn,
+        "SELECT cm.item_id FROM collection_members cm JOIN items ON items.id = cm.item_id \
+         WHERE cm.collection_id = ?1 ORDER BY cm.sort_index",
+        [collection_id],
+        "collection_member_ids",
+        |row| row.get(0),
+    )
+}
+
 /// docs/19-detail-action-menu.md §2.2: the menu's `ALREADY IN` state --
 /// every collection (BoxSet id) `item_id` is currently a member of. Unlike
 /// [`children_via_collection_membership_checked`] (one collection's members,
@@ -1617,6 +1630,26 @@ pub(crate) fn collection_names(conn: &Connection, view_id: &str, limit: u32) -> 
         "collection_names",
         |row| row.get(0),
     )
+}
+
+/// docs/07 §1: every collection, in one name order across all `boxsets` views, as `(id, name,
+/// letter, members)`; members are joined to `items` so the count equals the Home row's total.
+pub(crate) fn collection_choices_checked(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<(String, String, String, u32)>> {
+    let sql = format!(
+        "SELECT id, COALESCE(name, ''), {}, (SELECT COUNT(*) FROM collection_members cm \
+         JOIN items m ON m.id = cm.item_id WHERE cm.collection_id = items.id) FROM items \
+         WHERE item_type = 'BoxSet' \
+         AND parent_id IN (SELECT id FROM views WHERE collection_type = 'boxsets') \
+         ORDER BY sort_name COLLATE NOCASE, id",
+        grid_group_key_expr(GridSortField::Name)
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
+    rows.collect()
 }
 
 /// docs/32 §1.8: the one predicate for what Shuffle may pick (alias `s`), outside every hidden

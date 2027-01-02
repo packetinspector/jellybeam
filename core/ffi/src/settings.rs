@@ -247,6 +247,14 @@ impl From<StillWatchingPrefs> for StillWatchingSettings {
     }
 }
 
+/// docs/07 §1: one account's chosen collection row; `name` is for showing it once `id` is gone.
+#[derive(uniffi::Record, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HomeCollection {
+    pub account_key: String,
+    pub id: String,
+    pub name: String,
+}
+
 /// The whole settings record, per `docs/09-settings-plan.md`: one
 /// coarse-grained value traded whole across the FFI boundary, never a
 /// per-field setter. The container's `#[serde(default)]` gives a field an old
@@ -277,6 +285,12 @@ pub struct Settings {
     /// ignores this; it shows whenever favorites exist.
     #[uniffi(default = true)]
     pub home_show_favorites: bool,
+    /// docs/07 §1: every account's chosen collection rows; list order is row order.
+    #[uniffi(default = [])]
+    pub home_collections: Vec<HomeCollection>,
+    /// docs/07 §1: collection rows reorder each local day; off keeps the collection's own order.
+    #[uniffi(default = false)]
+    pub home_collections_shuffle: bool,
     /// docs/07 §1: the art Continue Watching and Next Up draw. Defaults to the episode still;
     /// a pre-enum `home_resume_posters: true` loads as `Poster` (see [`load`]).
     pub home_resume_art: ResumeArt,
@@ -401,6 +415,9 @@ pub struct Settings {
     /// docs/31 §8: whether this TV advertises and answers remote control.
     #[uniffi(default = true)]
     pub remote_control_enabled: bool,
+    /// docs/34 §1: whether this TV shows in Home Assistant as a DLNA renderer; off by default.
+    #[uniffi(default = false)]
+    pub dlna_renderer: bool,
     /// docs/32 §1.8: QuickView's own settings (docs/25 §4.7).
     pub quickview: crate::home::QuickViewSettings,
 }
@@ -422,6 +439,8 @@ impl Default for Settings {
             startup_screen_view_id: None,
             home_shelf_size: 20,
             home_show_favorites: true,
+            home_collections: Vec::new(),
+            home_collections_shuffle: false,
             home_resume_art: ResumeArt::default(),
             skip_back_secs: skip.back_secs,
             skip_forward_secs: skip.forward_secs,
@@ -462,6 +481,7 @@ impl Default for Settings {
             visualizer_auto_change: true,
             ambient_style: "cover".to_owned(),
             remote_control_enabled: true,
+            dlna_renderer: false,
             quickview: crate::home::QuickViewSettings::default(),
         }
     }
@@ -472,8 +492,8 @@ impl Default for Settings {
 /// transcoder. **Auto** only transcodes on evidence this TV's own device profile can
 /// judge, never on the server's link-measurement prediction.
 ///
-/// - `DirectPlay` (`#[default]`): never transcodes -- a server `Transcode`
-///   decision is refused outright with `CoreError::WouldTranscode`.
+/// - `DirectPlay` (`#[default]`): never transcodes -- a file this TV can't play is
+///   refused with `CoreError::WouldTranscode`.
 /// - `Auto`: a server `DirectPlay` decision plays directly; a `Transcode`
 ///   decision is checked against this TV's own probed decoder list -- an
 ///   unsupported codec corroborates and transcodes up front, else it
@@ -576,6 +596,7 @@ mod tests {
     fn sample() -> Settings {
         Settings {
             remote_control_enabled: false,
+            dlna_renderer: true,
             automatic_update_checks: true,
             next_up_cutoff_days: Some(30),
             next_up_rewatching: true,
@@ -584,6 +605,12 @@ mod tests {
             startup_screen_view_id: Some("view-1".to_string()),
             home_shelf_size: 30,
             home_show_favorites: false,
+            home_collections: vec![HomeCollection {
+                account_key: "mirror-0000000000000001".to_owned(),
+                id: "boxset-1".to_owned(),
+                name: "Synthetic Collection".to_owned(),
+            }],
+            home_collections_shuffle: true,
             home_resume_art: ResumeArt::SeriesThumb,
             skip_back_secs: 15,
             skip_forward_secs: 30,
@@ -643,6 +670,22 @@ mod tests {
                 }],
             },
         }
+    }
+
+    /// docs/07 §1: an older file has no collection rows and no shuffle; chosen ones round-trip.
+    #[test]
+    fn collection_rows_default_to_none_and_round_trip() {
+        let mut raw = legacy_base();
+        raw["show_clock"] = json!(false);
+        let loaded = load_from_json(raw);
+        assert!(!loaded.show_clock, "the older file itself loads");
+        assert!(loaded.home_collections.is_empty());
+        assert!(!loaded.home_collections_shuffle);
+
+        let saved = sample();
+        let loaded = load_from_json(serde_json::to_value(&saved).expect("serialize"));
+        assert_eq!(loaded.home_collections, saved.home_collections);
+        assert!(loaded.home_collections_shuffle);
     }
 
     /// Handoff §9: a settings.json written before the normalisation switch loads it off, one
@@ -956,6 +999,7 @@ mod tests {
     fn load_tolerates_a_settings_json_written_before_show_clock_existed() {
         let loaded = load_from_json(legacy_base());
         assert!(loaded.show_clock);
+        assert!(!loaded.dlna_renderer, "docs/34 §1: DLNA loads off");
     }
 
     /// Pins [`Settings::tolerate_mislabeled_levels`]'s exact JSON shape at

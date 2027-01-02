@@ -68,9 +68,11 @@ a Home row of your favorite movies, shows, seasons, episodes and collections,
 most recently played first, and a Favorites page under Home in the drawer while
 any exist, the same sortable grid with a Type filter; a favorited episode shows
 its series' poster with an S·E tag, and favorites set on another device land on
-the next launch or reconnect; library grid (Page Up / Page Down, or the
-remote's Channel Up / Down rocker, move focus by one screenful of rows in the
-same column, one screenful per press however fast -- library grids only, never Home, detail pages, or a plugin
+the next launch or reconnect; collection rows on Classic Home (docs/07 §1):
+choose collections and their order in Settings › Home, per account, each a row
+under Latest that ends in See all, optionally shuffled anew each day; library
+grid (Page Up / Page Down, or the remote's Channel Up / Down rocker, move
+focus by one screenful of rows in the same column, one screenful per press however fast -- library grids only, never Home, detail pages, or a plugin
 channel's live folder-listing); Movies and TV Shows libraries sort and
 filter in place (docs/16): a permanent summary line under the title names
 the count, the active sort with its direction, and every active filter;
@@ -351,10 +353,12 @@ card that happens to sit above or below. Both are hidden on API-key connections,
 act as the key's owner rather than you.
 
 **Playback** — Direct Play by default, with an opt-in Quality setting
-(docs/18): Direct Play never transcodes and refuses a file the server would
-transcode; Auto Direct Plays whatever this TV can decode and transcodes only
+(docs/18): Direct Play never transcodes, plays every file this TV can play and refuses
+the rest, by the same rule as the detail page's DIRECT PLAY label; Auto Direct Plays whatever this TV can decode and transcodes only
 on local evidence (no declared decoder for the codec, the tolerate-levels
 setting off, a software-only decoder, a decode error, or no supported track);
+a decoder that fails mid-video restarts in place: once where Auto can transcode
+instead, otherwise again only a minute of video further on (docs/18 §7);
 20/8/3 Mbps presets transcode everything at that rate. The OSD's Direct Play line and
 stats headline read TRANSCODE with the reason when one is active; Media3
 ExoPlayer + Jellyfin's FFmpeg
@@ -681,8 +685,9 @@ public display.)*
 **Plays everything, honestly**
 
 - Direct Play is the default and refuses rather than quietly downgrading:
-  when the server decides a file would need transcoding, Jellybeam tells you
-  why instead of handing you a transcode. Transcoding is strictly opt-in:
+  when your TV can't play a file, Jellybeam tells you why instead of handing
+  you a transcode. A file it can play plays directly, even when the server
+  would rather transcode it. Transcoding is strictly opt-in:
   Auto keeps Direct Playing everything your TV's decoders can actually
   handle and transcodes only on local evidence, and a bitrate preset
   transcodes everything at the rate you chose. When a file fails to play
@@ -701,7 +706,7 @@ public display.)*
   default, and choosing Off or another track re-requests the stream with
   the new choice; a paused video stays paused through the switch.
   <!-- verified: core/jellyfin-core/src/device_profile.rs transcoding_profile(caps) + android_subtitle_profiles (Hls before External); core/ffi/src/types.rs embedded_subtitles_of; core/ffi/src/object.rs fallback_options(); PlaybackViewModel choiceBeforeReload/armReapply/reapplyChoice, manifestTrackInfos + transcodeStreamRows -->
-  <!-- verified: core/ffi/src/object.rs resolve_plan() (Direct Play mode: Transcode decision -> CoreError::WouldTranscode; Auto: up-front transcode only when tolerate_mislabeled_levels is off or profile_miss names the video codec, else attempt-anyway Direct Play; Cap: force_transcode negotiation); app/src/main/kotlin/tv/jellybeam/player/LocalPlayability.kt, SoftwareDecoder.kt + PlaybackViewModel.maybeFallBackToTranscode() are the runtime fallback triggers -->
+  <!-- verified: core/ffi/src/object.rs resolve_plan() (up_front(), shared with the Detail cell. Direct Play mode: a profile_miss -> CoreError::WouldTranscode, else attempt-anyway Direct Play; Auto: up-front transcode on a missing video decoder, or any miss with tolerate_mislabeled_levels off, else attempt-anyway Direct Play; Cap: force_transcode negotiation); app/src/main/kotlin/tv/jellybeam/player/LocalPlayability.kt, SoftwareDecoder.kt + PlaybackViewModel.maybeFallBackToTranscode() are the runtime fallback triggers -->
 
 - Works with Jellyfin 10.11 through 12.x, including 12.0's default of
   refusing legacy authorization: the app never depended on the removed
@@ -1004,6 +1009,17 @@ public display.)*
   through the same proxy. Costs nothing until a command arrives: one
   capabilities post per server connection.
   <!-- verified: app/src/main/kotlin/tv/jellybeam/player/RemoteControl.kt route/RemoteControlBridge; app/src/test/kotlin/tv/jellybeam/player/RemoteControlTest.kt; core/ffi/src/remote.rs CapsLink; core/jellyfin-api/src/remote.rs; core/jellyfin-core/src/reporting.rs Edges -->
+- Home Assistant media player (docs/34): with Settings › Playback › Show in
+  Home Assistant on (off by default; needs Allow remote control), Home
+  Assistant's built-in DLNA integration discovers the TV on its own (no
+  HACS, phone or pairing) and shows it as a media player: what's playing,
+  with series, season, episode or artist and album, position, state and
+  art, plus play, pause, stop, seek, next, previous, volume (when the TV's
+  volume isn't fixed) and playing a Jellyfin item by its URL. Listens only
+  while Jellybeam is in front or playing, and a minute after, announcing
+  itself again every 15 minutes while Home Assistant isn't connected; costs
+  nothing while off.
+  <!-- verified: core/ffi/src/dlna/mod.rs Renderer::run/lifecycle; core/jellyfin-api/src/dlna.rs; app/src/main/kotlin/tv/jellybeam/ui/settings/SettingsSections.kt playback/dlna_renderer -->
 
 ## Planned
 

@@ -6,7 +6,8 @@ mod blocks;
 mod classic;
 pub(crate) mod quickview;
 
-pub use classic::{ClassicHome, HomeShelf, ShelfSource};
+pub(crate) use classic::picker as collection_picker;
+pub use classic::{ClassicHome, HomeCollectionPicker, HomeShelf, ShelfSource};
 pub use quickview::{QuickViewHome, QuickViewSettings};
 
 use media_cache::Mirror;
@@ -39,17 +40,21 @@ pub enum HomeSnapshot {
 
 /// docs/25 §4.4: builds the layout the caller asked for, never the persisted one, so a
 /// request can't race a settings write. Without a mirror, the requested variant comes back
-/// empty. `account_key` names the installed account and `now` is the export's one clock read.
+/// empty. `account_key` names the installed account, `now` is the export's one clock read and
+/// `local_day` the device's calendar day (days since 1970), which only Classic reads.
 pub(crate) fn snapshot(
     layout: HomeLayout,
     mirror: Option<&Mirror>,
     settings: &Settings,
     account_key: &str,
     now: chrono::DateTime<chrono::Utc>,
+    local_day: i64,
 ) -> HomeSnapshot {
     match layout {
         HomeLayout::Classic => HomeSnapshot::Classic {
-            home: mirror.map_or_else(ClassicHome::default, |m| classic::build(m, settings)),
+            home: mirror.map_or_else(ClassicHome::default, |m| {
+                classic::build(m, settings, account_key, local_day)
+            }),
         },
         HomeLayout::QuickView => HomeSnapshot::QuickView {
             home: mirror.map_or_else(QuickViewHome::default, |m| {
@@ -113,13 +118,13 @@ mod tests {
         let settings = Settings::default();
         let now = chrono::Utc::now();
         assert_eq!(
-            snapshot(HomeLayout::Classic, None, &settings, "", now),
+            snapshot(HomeLayout::Classic, None, &settings, "", now, 0),
             HomeSnapshot::Classic {
                 home: ClassicHome::default()
             }
         );
         assert_eq!(
-            snapshot(HomeLayout::QuickView, None, &settings, "", now),
+            snapshot(HomeLayout::QuickView, None, &settings, "", now, 0),
             HomeSnapshot::QuickView {
                 home: QuickViewHome::default()
             }

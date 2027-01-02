@@ -5,6 +5,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -20,6 +21,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -42,6 +48,7 @@ import tv.jellybeam.ui.music.AmbientStyle
 import tv.jellybeam.ui.music.ambientStyleFor
 import tv.jellybeam.ui.music.visualizerSupported
 import tv.jellybeam.ui.music.visualizerUnsupportedText
+import tv.jellybeam.ui.settings.collections.COLLECTION_ROWS_KEY
 import uniffi.jellybeam_core.OsdDetailSetting
 import uniffi.jellybeam_core.ResumeArt
 import uniffi.jellybeam_core.SeekPreviewSize
@@ -108,7 +115,7 @@ private fun nextUpCutoffChipLabel(days: UInt?): String = when (days) {
  * not Home.
  */
 @Composable
-internal fun HomeSectionContent(state: SettingsUiState, viewModel: SettingsViewModel) {
+internal fun HomeSectionContent(state: SettingsUiState, viewModel: SettingsViewModel, onOpenCollections: () -> Unit) {
     val settings = state.settings
     val homeLabel = stringResource(R.string.settings_startup_screen_home)
     // Insertion-ordered: Home first, then the server's view order.
@@ -149,6 +156,31 @@ internal fun HomeSectionContent(state: SettingsUiState, viewModel: SettingsViewM
             )
         }
 
+        // docs/07 §1: choosing collection rows, and the one shuffle for all of them.
+        if (collectionRowsShown(state)) {
+            SectionHeader(stringResource(R.string.library_type_collections))
+            val chosen = state.chosenCollections
+            ActionRow(
+                label = stringResource(R.string.settings_collection_rows),
+                description = if (chosen?.isEmpty() == true) stringResource(R.string.settings_desc_home_collection_rows) else collectionRowsSummary(chosen),
+                onClick = onOpenCollections,
+                key = COLLECTION_ROWS_KEY,
+                modifier = Modifier.onKeyEvent { event ->
+                    // A Right still held from the rail stops on the row.
+                    val opens = event.key == Key.DirectionRight && event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0
+                    if (opens) onOpenCollections()
+                    opens
+                },
+            ) { BasicText(listOfNotNull(chosen?.size, "›").joinToString("  "), Modifier.padding(start = 16.dp), rowLabelStyle().copy(color = JellybeamTheme.Panna2)) }
+            ToggleRow(
+                label = stringResource(R.string.settings_collections_shuffle),
+                description = stringResource(R.string.settings_desc_home_collections_shuffle),
+                value = settings.homeCollectionsShuffle,
+                onToggle = viewModel::toggleHomeCollectionsShuffle,
+                key = "home/collections_shuffle",
+            )
+            SectionHeader(stringResource(R.string.settings_other_rows))
+        }
         ToggleRow(
             label = stringResource(R.string.settings_home_show_favorites),
             description = stringResource(R.string.settings_desc_home_show_favorites),
@@ -349,6 +381,15 @@ internal fun PlaybackSectionContent(state: SettingsUiState, viewModel: SettingsV
             value = settings.remoteControlEnabled,
             onToggle = viewModel::toggleRemoteControl,
             key = "playback/remote_control",
+        )
+        ToggleRow(
+            label = stringResource(R.string.settings_dlna_renderer),
+            description = stringResource(R.string.settings_desc_playback_dlna_renderer),
+            // docs/34 §1: the renderer only runs under remote control, so it reads Off and is inert without it.
+            value = settings.dlnaRenderer && settings.remoteControlEnabled,
+            onToggle = viewModel::toggleDlnaRenderer,
+            key = "playback/dlna_renderer",
+            enabled = settings.remoteControlEnabled,
         )
         SectionHeader(stringResource(R.string.settings_still_watching_group))
         StillWatchingGroup(state = state, viewModel = viewModel)

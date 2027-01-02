@@ -48,10 +48,15 @@ import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.R
 import tv.jellybeam.ui.focus.FocusRestorer
+import tv.jellybeam.ui.focus.LocalFocusGate
 import tv.jellybeam.ui.home.common.DrawerFocusRestore
 import tv.jellybeam.ui.focus.asFocusTarget
 import tv.jellybeam.ui.focus.focusKey
+import tv.jellybeam.ui.focus.placeByKeys
 import tv.jellybeam.ui.focus.rememberFocusMemory
+import tv.jellybeam.ui.settings.collections.COLLECTIONS_PAGE_KEY
+import tv.jellybeam.ui.settings.collections.COLLECTION_ROWS_KEY
+import tv.jellybeam.ui.settings.collections.CollectionsPage
 
 private val PAGE_MARGIN = 32.dp
 private val RAIL_PANE_GAP = 24.dp
@@ -135,8 +140,22 @@ fun SettingsScreen(
     var activeSection by rememberSaveable(stateSaver = SettingsSectionSaver) { mutableStateOf(sections.first()) }
     // docs/29 §1: the Normalize volume row's gate is read from the mirror each time Playback opens.
     LaunchedEffect(activeSection) { if (activeSection == SettingsSection.PLAYBACK) viewModel.playbackSectionOpened() }
+    // docs/07 §1: the Collections page stands in for the Home pane; moving to another section closes it.
+    var collectionsOpen by rememberSaveable(activeSection) { mutableStateOf(false) }
+    LaunchedEffect(activeSection, collectionsOpen) { if (activeSection == SettingsSection.HOME && !collectionsOpen) viewModel.homeSectionOpened() }
     val railFocusRequesters = remember(sections) { sections.associateWith { FocusRequester() } }
     val memory = rememberFocusMemory()
+    val focusGate = LocalFocusGate.current
+    // docs/15 §4: the page and its entry row hand focus over by key, in the composition that swaps them; the rail row catches an entry that is gone.
+    var swapFocusTo by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(swapFocusTo) {
+        swapFocusTo?.let { memory.placeByKeys(listOf(it, railFocusKey(activeSection)), focusGate) }
+        swapFocusTo = null
+    }
+    fun showCollections(open: Boolean) {
+        collectionsOpen = open
+        swapFocusTo = if (open) COLLECTIONS_PAGE_KEY else COLLECTION_ROWS_KEY
+    }
     // The swatch focused in Appearance, or null; hoisted so the rail dot can follow it (docs/09).
     var focusedAccent by remember { mutableStateOf<AccentScheme?>(null) }
 
@@ -145,10 +164,11 @@ fun SettingsScreen(
     val paneLastKey = rememberSaveable(saver = PaneLastKeySaver) { mutableStateMapOf() }
 
     // Keyed on [memory], not [activeSection], so it observes every focus move for this screen's
-    // lifetime. Only a pane key, never a rail key, is recorded (see [isPaneKey]).
+    // lifetime. Only a pane key, never a rail key, is recorded (see [isPaneKey]); nor the Collections
+    // page's, which is closed by the time the section is entered again.
     LaunchedEffect(memory) {
         snapshotFlow { memory.lastKey }.collect { key ->
-            key?.takeIf { isPaneKey(it) }?.let { paneKey ->
+            key?.takeIf { isPaneKey(it) && it != COLLECTIONS_PAGE_KEY }?.let { paneKey ->
                 paneLastKey[activeSection.name] = paneKey
             }
         }
@@ -171,7 +191,9 @@ fun SettingsScreen(
         if (state.isLoading) return@Box
 
         CompositionLocalProvider(LocalSettingsFocusMemory provides memory) {
-            // One pane, two placements: beside the rail, or (About) over the full page height.
+            // Above the placements, so the Home section keeps its scroll behind the Collections page.
+            val paneScroll = rememberSaveable(activeSection, saver = ScrollState.Saver) { ScrollState(0) }
+            // One pane, two placements: beside the rail, or (About, Collections) over the full page height.
             val pane: @Composable (Modifier, Dp) -> Unit = { paneModifier, contentPadding ->
                 // §3 pane entry point: `enter` hands focus to this section's recorded last-focused
                 // row/chip or else the first row (never the spatially nearest). One target per
@@ -180,7 +202,6 @@ fun SettingsScreen(
                     val section = activeSection
                     SettingsPaneEntryTarget { paneLastKey[section.name] }
                 }
-                val paneScroll = rememberSaveable(activeSection, saver = ScrollState.Saver) { ScrollState(0) }
                 // About alone snaps its scroll so the brand header is never half-clipped.
                 val aboutSnap = remember(paneScroll) { AboutScrollSnap(paneScroll) }
                 AboutSnapScope(aboutSnap.takeIf { activeSection == SettingsSection.ABOUT }) {
@@ -200,7 +221,7 @@ fun SettingsScreen(
                                 }
                             }
                             .focusGroup()
-                            .then(if (paneScrolls(activeSection)) Modifier.verticalScroll(paneScroll) else Modifier)
+                            .then(if (paneScrolls(activeSection) && !collectionsOpen) Modifier.verticalScroll(paneScroll) else Modifier)
                             .padding(vertical = if (activeSection == SettingsSection.UPDATES) 0.dp else contentPadding),
                     ) {
                         CompositionLocalProvider(
@@ -208,7 +229,14 @@ fun SettingsScreen(
                             LocalSettingsRailEntry provides railFocusRequesters.getValue(activeSection),
                         ) {
                             when (activeSection) {
-                                SettingsSection.HOME -> HomeSectionContent(state, viewModel)
+                                SettingsSection.HOME -> if (collectionsOpen) {
+                                    CollectionsPage(
+                                        onOpenRail = { railFocusRequesters.getValue(SettingsSection.HOME).requestFocus() },
+                                        onLeave = { showCollections(false) },
+                                    )
+                                } else {
+                                    HomeSectionContent(state, viewModel, onOpenCollections = { showCollections(true) })
+                                }
                                 SettingsSection.APPEARANCE -> AppearanceSectionContent(
                                     storedKey = state.settings.accentColor,
                                     storedGroundKey = state.settings.backgroundColor,
@@ -285,20 +313,20 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.width(RAIL_PANE_GAP))
 
-                    if (activeSection != SettingsSection.ABOUT) {
+                    if (activeSection != SettingsSection.ABOUT && !collectionsOpen) {
                         pane(Modifier.weight(1f).fillMaxHeight(), PANE_CONTENT_VERTICAL_PADDING)
                     }
                 }
             }
 
             // About's brand header rises into the title band beside "Settings" so its cards fit
-            // one screen; every other pane starts level with the rail.
-            if (activeSection == SettingsSection.ABOUT) {
+            // one screen, and the Collections page brings its own header; every other pane starts level with the rail.
+            if (activeSection == SettingsSection.ABOUT || collectionsOpen) {
                 pane(
                     Modifier
                         .fillMaxSize()
                         .padding(start = PAGE_MARGIN + RAIL_WIDTH + RAIL_PANE_GAP, end = PAGE_MARGIN, bottom = PAGE_MARGIN),
-                    ABOUT_PANE_VERTICAL_PADDING,
+                    if (collectionsOpen) 0.dp else ABOUT_PANE_VERTICAL_PADDING,
                 )
             }
         }

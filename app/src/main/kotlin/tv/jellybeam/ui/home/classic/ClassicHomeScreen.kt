@@ -74,9 +74,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -85,7 +87,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import tv.jellybeam.ui.common.archivo
 import tv.jellybeam.ui.common.liveMaxWidth
+import tv.jellybeam.ui.common.monoStyle
 import tv.jellybeam.ui.music.pressPlayOnAlbum
 import tv.jellybeam.AppGraph
 import tv.jellybeam.JellybeamTheme
@@ -101,6 +105,7 @@ import tv.jellybeam.ui.music.SquareCard
 import tv.jellybeam.ui.music.albumArt
 import tv.jellybeam.ui.music.isMusicLibrary
 import tv.jellybeam.ui.music.rememberMusicImageUrl
+import tv.jellybeam.ui.cards.ArtBox
 import tv.jellybeam.ui.cards.WIDE_ART_ASPECT
 import tv.jellybeam.ui.cards.BACKDROP_PLACEHOLDER_DIM
 import tv.jellybeam.ui.cards.CARD_TITLE_BLOCK_HEIGHT
@@ -443,8 +448,7 @@ internal fun ClassicHomeScreen(
                 waited++
             }
         }
-        val spec = shelves[targetShelfIndex]
-        val index = spec.items.indexOfFirst { it.id == cardId }
+        val index = shelves[targetShelfIndex].cellIndex(cardId)
         if (index < 0) return@scrollTo false
         val listState = shelfListStates[shelfId] ?: return@scrollTo false
         listState.scrollToItem(index)
@@ -1230,7 +1234,7 @@ private fun Shelf(
             )
             if (spec.items.isNotEmpty()) {
                 BasicText(
-                    text = spec.items.size.toString(),
+                    text = (spec.collection?.total?.toInt() ?: spec.items.size).toString(),
                     style = TextStyle(
                         fontFamily = JellybeamTheme.MartianMono,
                         color = JellybeamTheme.Grigio,
@@ -1340,8 +1344,41 @@ private fun Shelf(
                         )
                     }
                 }
+                spec.collection?.let { collection ->
+                    item(key = SEE_ALL_CELL, contentType = SEE_ALL_CELL) {
+                        var isFocused by remember { mutableStateOf(false) }
+                        SeeAllCell(
+                            titles = collection.total.toInt(),
+                            isFocused = isFocused,
+                            onClick = { onOpenDetail(collection.card) },
+                            modifier = Modifier
+                                .focusKey(memory, "shelf:${spec.id}/card:$SEE_ALL_CELL")
+                                .animateItem()
+                                .onFocusChanged { isFocused = it.isFocused },
+                        )
+                    }
+                }
             }
             }
+        }
+    }
+}
+
+/** docs/07 §1: a capped row's last cell, the size and focus treatment of poster art. */
+@Composable
+private fun SeeAllCell(titles: Int, isFocused: Boolean, onClick: () -> Unit, modifier: Modifier) {
+    ArtBox(
+        width = POSTER_CELL_WIDTH,
+        height = POSTER_CELL_WIDTH * 1.5f,
+        isFocused = isFocused,
+        modifier = modifier.clickable(onClick = onClick),
+    ) {
+        Column(Modifier.align(Alignment.Center).padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            BasicText(
+                text = stringResource(R.string.shelf_see_all),
+                style = archivo(if (isFocused) JellybeamTheme.Panna else JellybeamTheme.Panna2, 15.sp).copy(textAlign = TextAlign.Center),
+            )
+            BasicText(pluralStringResource(R.plurals.collection_title_count, titles, titles), Modifier.padding(top = 5.dp), monoStyle(JellybeamTheme.Panna2, 11))
         }
     }
 }

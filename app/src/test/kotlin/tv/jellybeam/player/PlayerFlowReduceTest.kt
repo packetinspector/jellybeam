@@ -583,6 +583,17 @@ class PlayerFlowReduceTest {
         assertEquals(emptyList<PlayerEffect>(), run(hidden.state, PlayerEvent.Destroyed(1), HostEvent.MainShown).effects)
     }
 
+    /** docs/31 §5: a remote Play behind a closing fullscreen player (Stop then Play) waits for the MainActivity its exit shows, or drops at its destroy. */
+    @Test
+    fun `a remote Play behind a closing player launches once MainActivity shows`() {
+        val req = remote(1, ITEM_B)
+        val waiting = reduce(home(Closing(1)), HostEvent.Arrive(req), ITEM_A)
+        assertEquals(emptyList<PlayerEffect>(), waiting.effects)
+        assertEquals(Request.Waiting(req, Policy.Any), waiting.state.request)
+        assertEquals(listOf(PlayerEffect.Launch(req)), run(waiting.state, HostEvent.MainShown, PlayerEvent.Destroyed(1)).effects)
+        assertEquals("a close onto another app drops it", listOf(PlayerEffect.RemoteDropped(req.id)), run(waiting.state, PlayerEvent.Destroyed(1)).effects)
+    }
+
     /** docs/31 §4.1: a signed-out remote Play is dropped without the sign-in toast an intent gets. */
     @Test
     fun `a signed-out remote Play is dropped without a toast`() {
@@ -813,10 +824,11 @@ class PlayerFlowReduceTest {
             same(Root.Pending, after.root, "leaving the app drops the root")
         }
 
-        // docs/31 §5 T1, T2: a remote request waits only while MainActivity is shown, but a detail over a mini player (approved Q1), and never as Fresh.
+        // docs/31 §5 T1, T2: a remote request waits only while MainActivity is shown, but a detail over a mini player (approved Q1) or a Play behind a closing one, and never as Fresh.
         (after.request as? Request.Waiting)?.takeIf { it.req.origin == Req.Origin.Remote }?.let { waiting ->
             val overMini = waiting.req.kind is Req.Kind.OpenDetail && after.player is Pip
-            holds(after.main == Main.Shown || overMini, "T1 a remote request waits hidden only as a detail over a mini player")
+            val behindClose = waiting.req.kind is Req.Kind.Play && after.player is Closing
+            holds(after.main == Main.Shown || overMini || behindClose, "T1 a remote request waits hidden only as a detail over a mini player or a Play behind a closing one")
             same(Policy.Any, waiting.policy, "T2 a remote request is never Fresh")
         }
         // T3: the sign-in toast is an intent's; a remote request leaves silently.

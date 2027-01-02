@@ -9,6 +9,8 @@
 
 /// LAN server autodetection (docs/feature-dev/spec-still-watching-and-lan-discovery.md).
 pub mod discovery;
+/// docs/34 §2: the DLNA renderer's wire text.
+pub mod dlna;
 // Generated (see codegen/regen.sh) and not hand-tuned for clippy's stricter
 // lints -- don't hand-edit to satisfy them, regen would reintroduce them.
 #[allow(clippy::all)]

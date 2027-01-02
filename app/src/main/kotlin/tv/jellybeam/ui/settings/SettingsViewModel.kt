@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import tv.jellybeam.ui.music.AmbientStyle
+import tv.jellybeam.ui.settings.collections.openedPage
 import uniffi.jellybeam_core.HomeLayout
 import uniffi.jellybeam_core.QuickViewSettings
 import uniffi.jellybeam_core.LanguageSettings
@@ -213,7 +214,17 @@ data class SettingsUiState(
     val crashPending: Boolean = false,
     /** docs/29 §1: whether any fetched audio item carried a normalisation gain, read when Playback opens. */
     val musicHasNormalizationGain: Boolean = false,
+    /** docs/07 §1: this account's collection rows by name, in Home's order; null until read, or when the read failed. */
+    val chosenCollections: List<String>? = null,
 )
+
+/** docs/07 §1: only Classic draws collection rows; this account's saved choice stays reachable when the Collections library is gone. */
+internal fun collectionRowsShown(state: SettingsUiState): Boolean = state.settings.homeLayout == HomeLayout.CLASSIC &&
+    (!state.chosenCollections.isNullOrEmpty() || state.views.any { it.collectionType == "boxsets" })
+
+/** "1 Name · 2 Name", names as the server has them. */
+internal fun collectionRowsSummary(names: List<String>?): String =
+    names.orEmpty().withIndex().joinToString(" · ") { (at, name) -> "${at + 1} $name" }
 
 /** docs/29 §1: the switch shows once a gain was seen, and stays while it is on so it can be turned off. */
 internal fun normalizationRowShown(state: SettingsUiState): Boolean =
@@ -355,6 +366,17 @@ class SettingsViewModel(
 
     fun toggleHomeShowFavorites() = updateSettings { it.copy(homeShowFavorites = !it.homeShowFavorites) }
 
+    fun toggleHomeCollectionsShuffle() = updateSettings { it.copy(homeCollectionsShuffle = !it.homeCollectionsShuffle) }
+
+    /** docs/07 §1: reads the chosen rows' live names each time the Home section shows; with nothing saved, or Classic off, there is no read. The caller's effect cancels a stale one. */
+    suspend fun homeSectionOpened() {
+        val names = runCatchingCancellable {
+            val saved = settingsStore.load().run { if (homeLayout == HomeLayout.CLASSIC) homeCollections else emptyList() }
+            if (saved.isEmpty()) emptyList<String>() else gateway.homeCollectionPicker()?.let { picker -> openedPage(picker, saved).chosen.map { it.name } }
+        }.getOrNull()
+        _state.update { it.copy(chosenCollections = names) }
+    }
+
     fun selectHomeResumeArt(value: ResumeArt) = updateSettings { it.copy(homeResumeArt = value) }
 
     fun toggleLibraryVisibility(viewId: String) = updateSettings { settings ->
@@ -430,6 +452,9 @@ class SettingsViewModel(
 
     /** docs/31 §8: Playback "Allow remote control" row; the core reposts capabilities on this write. */
     fun toggleRemoteControl() = updateSettings { it.copy(remoteControlEnabled = !it.remoteControlEnabled) }
+
+    /** docs/34 §1: Playback "Show in Home Assistant" row (the DLNA renderer), default off. */
+    fun toggleDlnaRenderer() = updateSettings { it.copy(dlnaRenderer = !it.dlnaRenderer) }
 
     fun toggleNormalization() = updateSettings { it.copy(normalizationEnabled = !it.normalizationEnabled) }
 

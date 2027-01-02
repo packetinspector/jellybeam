@@ -45,6 +45,21 @@ pub struct PlayRequest {
     pub subtitle_stream_index: Option<i32>,
 }
 
+impl PlayRequest {
+    /// A `PlayNow` of `item_ids` from the first, on the server's default source and streams.
+    pub fn now(item_ids: Vec<String>) -> Self {
+        Self {
+            item_ids,
+            start_index: None,
+            start_position_ticks: None,
+            play_command: PlayCommand::PlayNow,
+            media_source_id: None,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 pub enum PlayCommand {
     PlayNow,
@@ -255,14 +270,13 @@ fn decode_general(data: Value) -> Option<RemoteCommand> {
 
 /// docs/31 §4.5: `PlayMediaSource` is a `Play` of one item with its media source.
 fn play_media_source(args: &Args) -> Option<PlayRequest> {
+    let item = text(args, "ItemId")?.to_string();
     Some(PlayRequest {
-        item_ids: vec![text(args, "ItemId")?.to_string()],
-        start_index: None,
         start_position_ticks: optional_number(args, "StartPositionTicks").ok()?,
-        play_command: PlayCommand::PlayNow,
         media_source_id: text(args, "MediaSourceId").map(str::to_string),
         audio_stream_index: optional_number(args, "AudioStreamIndex").ok()?,
         subtitle_stream_index: optional_number(args, "SubtitleStreamIndex").ok()?,
+        ..PlayRequest::now(vec![item])
     })
 }
 

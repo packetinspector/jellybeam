@@ -261,6 +261,34 @@
     <string name="settings_desc_home_hide_watched_in_latest">Hide fully watched items from the Latest row.</string>
     <string name="settings_libraries_on_home">Libraries on Home</string>
     <string name="settings_desc_home_library_visibility">Show this library on the Home screen.</string>
+    <!-- Collection rows (docs/07 §1): the Home section's entry, then its page, whose labels and hints are cased up in code. -->
+    <string name="settings_collection_rows">Collection rows</string>
+    <string name="settings_desc_home_collection_rows">Choose collections to show as rows on Home.</string>
+    <string name="settings_collections_shuffle">Shuffle collection rows</string>
+    <string name="settings_desc_home_collections_shuffle">A new order each day. Off keeps each collection\'s own order.</string>
+    <string name="settings_other_rows">Other rows</string>
+    <string name="collections_page_all">All collections</string>
+    <string name="collections_page_range">%1$d–%2$d of %3$d</string>
+    <string name="collections_page_order">Home, top to bottom</string>
+    <plurals name="collections_page_count">
+        <item quantity="one">%d collection</item>
+        <item quantity="other">%d collections</item>
+    </plurals>
+    <string name="collections_page_always_first">Always first</string>
+    <string name="collections_page_empty">Your collection rows go here, in this order.</string>
+    <string name="collections_page_empty_action">Tick one on the left to add it.</string>
+    <string name="collections_page_gone">No longer on the server</string>
+    <string name="collections_page_moving">Moving · %1$d of %2$d</string>
+    <string name="collections_page_more">%1$d more</string>
+    <string name="collections_page_none_chosen">Nothing on Home yet · tick a collection first</string>
+    <string name="collections_page_removed">%1$s removed from Home</string>
+    <string name="collections_page_failed">Couldn\'t load your collections.</string>
+    <string name="collections_page_hint_list">OK ticks or unticks · Hold ▲ ▼ jumps a letter · Right goes to Home order</string>
+    <string name="collections_page_hint_added">Added as %1$d · Right to move it</string>
+    <string name="collections_page_hint_moving">▲ ▼ carries it · OK or Left puts it here · Back puts it back</string>
+    <string name="collections_page_hint_move">OK moves · Right for Remove · Left back to all collections · Back leaves</string>
+    <string name="collections_page_hint_remove">OK removes · Left back to Move</string>
+    <string name="collections_page_hint_menu">Right returns to Collections</string>
     <string name="settings_home_shelf_size">Shelf size</string>
     <string name="settings_desc_home_shelf_size">How many titles each Home row shows: Continue Watching, Next Up and every Latest row.</string>
     <string name="settings_home_resume_art">Resume art</string>
@@ -298,6 +326,8 @@
     <string name="settings_desc_playback_mini_player">Back or Home during playback shrinks the video into a corner window that keeps playing while you browse.</string>
     <string name="settings_remote_control">Allow remote control</string>
     <string name="settings_desc_playback_remote_control">Let the Jellyfin app, Home Assistant and other controllers play and control media on this TV.</string>
+    <string name="settings_dlna_renderer">Show in Home Assistant</string>
+    <string name="settings_desc_playback_dlna_renderer">Lets Home Assistant find this TV as a media player on your network. Anyone on the network can then control playback.</string>
     <!-- docs/29 §1: shown once the server sent a loudness gain for any song. -->
     <string name="settings_normalize_volume">Normalize volume</string>
     <string name="settings_desc_playback_normalize_volume">Plays songs at a similar loudness, using the gain your server measured for each track or album. Music only.</string>

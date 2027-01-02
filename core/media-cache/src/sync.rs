@@ -1515,8 +1515,8 @@ async fn upsert_cross_library_items(state: &MirrorState, items: &[BaseItemDto]) 
     any_changed
 }
 
-/// Resolves each item's owning library id purely from already-synced ancestor rows, no
-/// network calls. Tries `series_id`, then `season_id`, then `parent_id`, in that order.
+/// Resolves each item's owning library id purely from already-synced rows, no network calls.
+/// Tries `series_id`, then `season_id`, then `parent_id`, then the item's own row, in that order.
 /// `None` for a brand new root-level item with nothing local to walk to.
 async fn resolve_library_ids_via_ancestors(
     state: &MirrorState,
@@ -1530,6 +1530,7 @@ async fn resolve_library_ids_via_ancestors(
                 item.series_id.map(|u| u.to_string()),
                 item.season_id.map(|u| u.to_string()),
                 item.parent_id.map(|u| u.to_string()),
+                item.id.map(|u| u.to_string()),
             ]
             .into_iter()
             .flatten()
@@ -1561,9 +1562,9 @@ async fn resolve_library_ids_via_ancestors(
     })
 }
 
-/// After the ancestor-chain lookup above, anything still unresolved is probed against each
-/// known library's recursive membership directly. Bounded by the number of libraries, not
-/// the number of changed items, and stops once everything's resolved.
+/// After the local lookup above, anything still unresolved is probed against each known
+/// library's recursive membership, in [`WS_BATCH_SIZE`] batches that keep the request line
+/// under a server's limit, and stops once everything's resolved.
 async fn resolve_library_ids_for_changed_items(
     state: &MirrorState,
     items: &[BaseItemDto],
@@ -1585,34 +1586,36 @@ async fn resolve_library_ids_for_changed_items(
             break;
         }
 
-        let query = ItemQuery {
-            parent_id: Some(view_id.clone()),
-            recursive: true,
-            ids: unresolved_ids.clone(),
-            limit: unresolved_ids.len() as u32,
-            ..ItemQuery::new()
-        };
-        match state.client.get_items(&query).await {
-            Ok(result) => {
-                for found in &result.items {
-                    let Some(found_id) = found.id.map(|u| u.to_string()) else {
-                        continue;
-                    };
-                    if let Some(pos) = ids
-                        .iter()
-                        .position(|id| id.as_deref() == Some(found_id.as_str()))
-                    {
-                        if resolved[pos].is_none() {
-                            resolved[pos] = Some(view_id.clone());
+        for chunk in unresolved_ids.chunks(WS_BATCH_SIZE) {
+            let query = ItemQuery {
+                parent_id: Some(view_id.clone()),
+                recursive: true,
+                ids: chunk.to_vec(),
+                limit: chunk.len() as u32,
+                ..ItemQuery::new()
+            };
+            match state.client.get_items(&query).await {
+                Ok(result) => {
+                    for found in &result.items {
+                        let Some(found_id) = found.id.map(|u| u.to_string()) else {
+                            continue;
+                        };
+                        if let Some(pos) = ids
+                            .iter()
+                            .position(|id| id.as_deref() == Some(found_id.as_str()))
+                        {
+                            if resolved[pos].is_none() {
+                                resolved[pos] = Some(view_id.clone());
+                            }
                         }
                     }
                 }
+                Err(e) => tracing::error!(
+                    error = %e,
+                    view_id,
+                    "failed to probe view membership for unresolved changed items"
+                ),
             }
-            Err(e) => tracing::error!(
-                error = %e,
-                view_id,
-                "failed to probe view membership for unresolved changed items"
-            ),
         }
     }
     resolved
@@ -5735,6 +5738,90 @@ mod tests {
         assert!(
             cursor.as_str() > "2026-08-01T00:00:00Z",
             "cursor should have advanced past the seeded value, got {cursor}"
+        );
+    }
+
+    const PROBED_VIEW: &str = "11111111-1111-1111-1111-111111111111";
+
+    /// A mirror with one library and a delta waiting that returns `items`.
+    async fn mirror_with_delta(server: &MockServer, items: &[BaseItemDto]) -> TestMirror {
+        let client = JellyfinClient::from_token(&server.base_url, identity(), "tok");
+        let mirror = TestMirror::new(client);
+        mirror
+            .state
+            .writer
+            .upsert_views(vec![crate::ViewRow {
+                id: PROBED_VIEW.to_string(),
+                name: "Movies".to_string(),
+                collection_type: "movies".to_string(),
+                item_type: "CollectionFolder".to_string(),
+            }])
+            .await;
+        mirror
+            .state
+            .writer
+            .set_meta(LAST_DELTA_SYNC_KEY, "2026-08-01T00:00:00Z".to_string())
+            .await;
+        server.route("/Shows/NextUp", &[], json!({ "Items": [] }));
+        server.route(
+            "/Items",
+            &[("minDateLastSaved", "2026-07-31T23:55:00Z")],
+            json!({ "Items": items, "TotalRecordCount": items.len() }),
+        );
+        mirror
+    }
+
+    /// Library probes name at most [`WS_BATCH_SIZE`] ids, so the request line stays under a
+    /// server's limit (HTTP 414), and a failed batch leaves only its own items unstamped.
+    #[tokio::test]
+    async fn library_probes_are_batched_and_fail_one_batch_at_a_time() {
+        let server = MockServer::start().await;
+        let items = page_items(250);
+        let mirror = mirror_with_delta(&server, &items).await;
+        let batches: Vec<&[BaseItemDto]> = items.chunks(WS_BATCH_SIZE).collect();
+        // The middle batch has no route and answers 404.
+        for batch in [batches[0], batches[2]] {
+            let ids: Vec<String> = batch
+                .iter()
+                .filter_map(|i| i.id.map(|id| id.to_string()))
+                .collect();
+            server.route(
+                "/Items",
+                &[("parentId", PROBED_VIEW), ("ids", &ids.join(","))],
+                json!({ "Items": batch }),
+            );
+        }
+
+        delta_sync(&mirror.state).await;
+
+        assert_eq!(server.request_count_matching("parentId="), 3);
+        let stamped = local_library_ids(&mirror.state, PROBED_VIEW).await;
+        assert_eq!(stamped.expect("ids").len(), 150);
+    }
+
+    /// A changed item whose row already names its library costs no library probe.
+    #[tokio::test]
+    async fn delta_sync_never_probes_for_an_item_already_in_a_library() {
+        let server = MockServer::start().await;
+        let updated: BaseItemDto =
+            serde_json::from_value(movie_json(DELTA_ITEM_A, "Existing Movie (1080p)"))
+                .expect("dto");
+        let mirror = mirror_with_delta(&server, &[updated]).await;
+        let existing: BaseItemDto =
+            serde_json::from_value(movie_json(DELTA_ITEM_A, "Existing Movie (720p)")).expect("dto");
+        mirror
+            .state
+            .writer
+            .upsert_items_scoped(vec![existing], Some(PROBED_VIEW.to_string()))
+            .await;
+        mirror.state.writer.barrier().await;
+
+        delta_sync(&mirror.state).await;
+
+        assert_eq!(server.request_count_matching("parentId="), 0);
+        assert_eq!(
+            mirror.item_name(DELTA_ITEM_A).await.as_deref(),
+            Some("Existing Movie (1080p)")
         );
     }
 

@@ -59,8 +59,11 @@ seerr-api = { path = "../seerr-api" }
 url = "2"
 # "rt-multi-thread" for JellybeamCore's own owned runtime (2 worker threads);
 # "sync" for the broadcast channel it creates for jellyfin-core's BusEvent
-# bus and for consuming media-cache's MirrorChange broadcast receiver.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+# bus and for consuming media-cache's MirrorChange broadcast receiver;
+# "net"/"io-util" for the DLNA renderer's sockets (docs/34 §2).
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+# docs/34 §2: the DLNA renderer's request parser; already locked through hyper.
+httparse = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -82,8 +85,6 @@ sha2 = "0.10"
 tempfile = "3"
 # Test-only: breaks a mirror's schema so the browse reads' "query failed" outcome is reachable.
 rusqlite = { version = "0.32", features = ["bundled"] }
-# Test-only: "net"/"io-util" for `seerr.rs`'s scripted mock server (`seerr_submit_request_detail` cache test).
-tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]
 workspace = true

@@ -57,6 +57,8 @@ why, not how a change came to be.
   progress: the board, New, the libraries ledger and Shuffle (in progress)
 - `33-account-lock.md` — per-account D-pad pattern lock: the rule, storage and
   its honest limit, backoff, the lock screen, remote and intent behaviour
+- `34-dlna-renderer.md` — the Home Assistant media player: the DLNA
+  renderer's lifecycle, HTTP/SOAP surface, events and cost
 - `jellybeam-osd-handoff/` — the OSD specification files that `12-osd-ux-spec.md`
   summarizes; code cites them by section, so they stay as they are
 - `brand.md` — name, colour tokens, wordmark, mascot usage, and the acceptance bar

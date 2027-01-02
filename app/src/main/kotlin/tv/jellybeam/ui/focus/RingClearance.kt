@@ -27,3 +27,12 @@ internal fun ringClearBringIntoViewSpec(marginPx: Float): BringIntoViewSpec = ob
     override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float =
         ringClearScrollDistance(offset, size, containerSize, marginPx)
 }
+
+/**
+ * docs/32 §1.8: pixels to scroll so the cursor row sits whole inside the list and clear of its [padding] (a row half
+ * under the footer counts as hidden); null when the row isn't laid out, so the caller jumps to it.
+ */
+internal fun chooserScrollBy(rowOffset: Int?, rowSize: Int, viewportStart: Int, viewportEnd: Int, padding: Int): Float? {
+    rowOffset ?: return null
+    return ringClearScrollDistance((rowOffset - viewportStart).toFloat(), rowSize.toFloat(), (viewportEnd - viewportStart).toFloat(), padding.toFloat())
+}

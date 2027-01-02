@@ -7,6 +7,7 @@ import org.junit.Test
 import tv.jellybeam.ui.cards.shelfBringIntoViewScrollDistance
 import tv.jellybeam.ui.cards.testCard
 import tv.jellybeam.ui.focus.atLeastTall
+import tv.jellybeam.ui.focus.chooserScrollBy
 import uniffi.jellybeam_core.BoardRow
 import uniffi.jellybeam_core.EpisodeMap
 import uniffi.jellybeam_core.Fact

@@ -35,6 +35,16 @@ object ReconnectPolicy {
     fun retriesCold(seekIndexMiss: Boolean, session: String?, retriedSession: String?): Boolean =
         seekIndexMiss && session != null && session != retriedSession
 
+    const val DECODER_RETRY_GAP_MS = 60_000L
+
+    /**
+     * docs/18 §7: whether a decoder that died at [positionTicks] is re-prepared there; [lastRetryTicks] is
+     * this session's previous retry. A second one is never spent where [transcodePossible] can take over.
+     */
+    fun retriesDecoder(positionTicks: Long, lastRetryTicks: Long?, transcodePossible: Boolean): Boolean =
+        lastRetryTicks == null ||
+            (!transcodePossible && positionTicks - lastRetryTicks >= PlaybackTicks.msToTicks(DECODER_RETRY_GAP_MS))
+
     /** [decide]'s fixed opening backoff (1-based); past this falls back to
      * [STEADY_STATE_RETRY_INTERVAL_MS].
      */

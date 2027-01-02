@@ -19,7 +19,19 @@ data class ShelfSpec(
     val items: List<Card>,
     val kind: ShelfKind,
     val art: ResumeArt = ResumeArt.EPISODE,
+    /** docs/07 §1: the collection this row shows; its total is the count and its card what "See all" opens. */
+    val collection: ShelfSource.Collection? = null,
 )
+
+/** The "See all" cell's id, used where a card's focus key has its card id. */
+const val SEE_ALL_CELL = "see-all"
+
+/** The row position of a focus key's [cell], "See all" following the last card; -1 when the row has no such cell. */
+fun ShelfSpec.cellIndex(cell: String): Int = when {
+    cell != SEE_ALL_CELL -> items.indexOfFirst { it.id == cell }
+    collection != null -> items.size
+    else -> -1
+}
 
 /**
  * docs/25 §3: the core already decided which shelves show and in what order; this only gives each
@@ -45,6 +57,9 @@ fun buildShelves(
             val kind = if (source.viewId in musicViewIds) ShelfKind.SQUARE else ShelfKind.POSTER
             ShelfSpec(source.key(), latestInTitle(source.viewName), shelf.cards, kind)
         }
+        is ShelfSource.Collection -> ShelfSpec(
+            source.key(), source.card.name, shelf.cards, ShelfKind.POSTER, collection = source,
+        )
     }
 }
 
@@ -56,6 +71,7 @@ fun ShelfSource.key(): String = when (this) {
     ShelfSource.NextUp -> "next-up"
     ShelfSource.Favorites -> "favorites"
     is ShelfSource.Latest -> "latest:$viewId"
+    is ShelfSource.Collection -> "collection:${card.id}"
 }
 
 /** Height of Home's floating wordmark band and its top wash. */

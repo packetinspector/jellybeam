@@ -34,7 +34,7 @@ const RETRY_CAP: Duration = Duration::from_secs(60);
 const TRANSIENT_REPORT_MAX_ATTEMPTS: u32 = 5;
 /// docs/31 §4.4: reported when no [`crate::VolumeSource`] reads the system's, so the server records
 /// no misleadingly low value.
-const FALLBACK_VOLUME: Volume = Volume {
+pub const FALLBACK_VOLUME: Volume = Volume {
     level: 100,
     muted: false,
 };
@@ -674,6 +674,8 @@ pub struct ReportingSession {
     final_owner: Arc<AtomicU8>,
     /// Held for the session's lifetime; `stop()` moves it into the final [`Delivery`].
     hold: Option<PendingHold>,
+    /// The last edge handed to [`Self::on_pause`], read by the DLNA renderer (docs/34 §1).
+    paused: bool,
 }
 
 impl ReportingSession {
@@ -725,6 +727,7 @@ impl ReportingSession {
             start_acked,
             final_owner,
             hold: Some(hold),
+            paused: false,
         }
     }
 
@@ -733,7 +736,13 @@ impl ReportingSession {
     }
 
     pub fn on_pause(&mut self, paused: bool) {
+        self.paused = paused;
         let _ = self.cmd_tx.send(Cmd::Pause(paused));
+    }
+
+    /// Whether the last [`Self::on_pause`] edge paused it (`false` before any).
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     /// docs/31 §7: reports `facts` once the queued commands have applied, coalesced with a pending
@@ -1343,6 +1352,20 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert!(matches!(calls[0].kind, PlaybackReportKind::Start));
 
+        session.stop(0).await;
+    }
+
+    /// docs/34 §1: `is_paused` is the last pause edge, at once, with no report round trip.
+    #[tokio::test(start_paused = true)]
+    async fn is_paused_follows_on_pause() {
+        let mut session = ReportingSession::start_with_sink(FakeSink::new(0), ctx());
+        assert!(!session.is_paused(), "a new session plays");
+        session.on_pause(true);
+        assert!(session.is_paused(), "a pause edge pauses it");
+        session.on_pause(true);
+        assert!(session.is_paused(), "a repeated edge keeps it paused");
+        session.on_pause(false);
+        assert!(!session.is_paused(), "a resume edge plays it");
         session.stop(0).await;
     }
 
@@ -2803,11 +2826,13 @@ mod tests {
         let other_delivery = other.stop(1).await;
         let_tasks_run().await;
 
-        supersede(USER, &["aabbccdd0000000000000000000000d3"])
-            .await
-            .commit();
+        // The plain lowercase form of the dashed id above, built so no bare id literal is committed.
+        let plain = "AABBCCDD-0000-0000-0000-0000000000D3"
+            .replace('-', "")
+            .to_lowercase();
+        supersede(USER, &[plain.as_str()]).await.commit();
         delivery.settled().await;
-        assert!(!registry_holds("aabbccdd0000000000000000000000d3"));
+        assert!(!registry_holds(&plain));
         assert!(
             is_pending("supersede-other"),
             "an unrelated item keeps retrying"

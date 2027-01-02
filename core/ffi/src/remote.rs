@@ -31,6 +31,8 @@ type BusWatch = tokio::sync::watch::Receiver<jellyfin_core::BusConnection>;
 pub(crate) struct CapsInput {
     pub(crate) enabled: bool,
     pub(crate) volume_adjustable: Option<bool>,
+    /// docs/34 §1: [`crate::settings::Settings::dlna_renderer`], written beside `enabled`.
+    pub(crate) dlna: bool,
 }
 
 impl CapsInput {
@@ -42,6 +44,12 @@ impl CapsInput {
                 (true, false) => RemoteControl::FixedVolume,
                 (true, true) => RemoteControl::AdjustableVolume,
             })
+    }
+
+    /// docs/34 §1: the DLNA renderer's mode, [`Self::mode`] gated by its own setting.
+    pub(crate) fn dlna_mode(self) -> Option<RemoteControl> {
+        self.mode()
+            .map(|mode| if self.dlna { mode } else { RemoteControl::Off })
     }
 }
 
@@ -383,10 +391,7 @@ pub(crate) fn volume_source(
         },
         Err(_) => {
             tracing::debug!("remote control listener threw reading the volume");
-            jellyfin_core::Volume {
-                level: 100,
-                muted: false,
-            }
+            jellyfin_core::FALLBACK_VOLUME
         }
     }))
 }
@@ -535,9 +540,14 @@ pub(crate) fn admit_remote(
 /// docs/31 §6, §8: hands `command` to the registered listener tagged with `epoch`, only while the
 /// setting is on and that account is still installed, both read under one lock at delivery so a
 /// command admitted before the setting went off is dropped; a throw is logged and the next goes out.
-pub(crate) fn deliver_remote(state: &Weak<SharedState>, epoch: u64, command: RemoteCommandFfi) {
+/// `true` once the listener took it.
+pub(crate) fn deliver_remote(
+    state: &Weak<SharedState>,
+    epoch: u64,
+    command: RemoteCommandFfi,
+) -> bool {
     let Some(shared) = state.upgrade() else {
-        return;
+        return false;
     };
     let (enabled, listener) = {
         let mut guard = shared.lock();
@@ -548,22 +558,24 @@ pub(crate) fn deliver_remote(state: &Weak<SharedState>, epoch: u64, command: Rem
     drop(shared);
     if !enabled {
         tracing::debug!("remote command dropped: remote control is off");
-        return;
+        return false;
     }
     let listener = match listener {
         None => {
             tracing::warn!("remote command dropped: stale account");
-            return;
+            return false;
         }
         Some(None) => {
             tracing::warn!("remote command dropped: no listener registered");
-            return;
+            return false;
         }
         Some(Some(listener)) => listener,
     };
-    if listener.on_command(epoch, command).is_err() {
+    let taken = listener.on_command(epoch, command).is_ok();
+    if !taken {
         tracing::warn!("remote control listener threw; the next command still goes out");
     }
+    taken
 }
 
 /// docs/31 §4.1: the most songs a remote queue holds and one expansion reads; Kotlin's
@@ -694,7 +706,7 @@ async fn lookup_items(
 
 /// docs/31 §4.1: the Play's ids classified by [`lookup_items`], then each item of the start item's family resolved; an
 /// Instant Mix resolves only its seed. `None`, with one diag line, when the start item plays nothing.
-async fn enrich_play(
+pub(crate) async fn enrich_play(
     client: jellyfin_api::JellyfinClient,
     mirror: Mirror,
     request: PlayRequest,
@@ -1001,6 +1013,35 @@ mod tests {
     }
 
     const ADJUSTABLE: RemoteControl = RemoteControl::AdjustableVolume;
+
+    /// docs/34 §1: DLNA follows remote control's mode while its own setting is on, is Off while
+    /// it is off, and waits for the probe either way.
+    #[test]
+    fn dlna_mode_table() {
+        use RemoteControl::Off;
+        let rows = [
+            (false, false, None, None),
+            (false, true, None, None),
+            (true, false, None, None),
+            (true, true, None, None),
+            (false, false, Some(false), Some(Off)),
+            (false, true, Some(false), Some(Off)),
+            (true, false, Some(false), Some(Off)),
+            (true, true, Some(false), Some(FIXED)),
+            (false, false, Some(true), Some(Off)),
+            (false, true, Some(true), Some(Off)),
+            (true, false, Some(true), Some(Off)),
+            (true, true, Some(true), Some(ADJUSTABLE)),
+        ];
+        for (enabled, dlna, volume_adjustable, expected) in rows {
+            let input = CapsInput {
+                enabled,
+                volume_adjustable,
+                dlna,
+            };
+            assert_eq!(input.dlna_mode(), expected, "{input:?}");
+        }
+    }
 
     fn owner() -> Option<TokenOwner> {
         Some(TokenOwner {

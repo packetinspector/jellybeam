@@ -728,6 +728,9 @@ class PlaybackViewModel internal constructor(
     /** docs/18 §5.4: the play session that spent its one cold retry after a seek-index miss. */
     private var coldRetriedSession: String? = null
 
+    /** docs/18 §7: where this session last re-prepared a failed decoder. Reset by every [start]. */
+    private var decoderRetriedAtTicks: Long? = null
+
     /** docs/21 §2.1's `playback.prepare` `type` tag -- the previous session's [PlaybackPlan
      * .itemType], best-effort only: the constructor's very first [start] call has no prior plan
      * to read a type from, so that one line's `type` reads "unknown". */
@@ -1009,8 +1012,9 @@ class PlaybackViewModel internal constructor(
                 return
             }
 
-            // A network-ish SOURCE/IO error gets a reconnect episode; a
-            // codec/renderer/parsing error falls straight to the fatal path.
+            if (retryDecoder(error)) return
+            // A network-ish SOURCE/IO error gets a reconnect episode; any
+            // other codec/renderer/parsing error falls to the fatal path.
             if (ReconnectPolicy.isRecoverable(error)) {
                 (mode as? PlayerMode.Group)?.send { GroupEvent.PlayerError(it, SyncPlaySeverity.RECOVERABLE) }
                 beginOrContinueReconnect()
@@ -1023,6 +1027,24 @@ class PlaybackViewModel internal constructor(
                 failPlayback(error.errorCodeName, httpResponseCode(error), error)
             }
         }
+    }
+
+    /** docs/18 §7: re-prepares a decoder that died mid-video in Direct Play; false leaves [error] to the usual path. */
+    private fun retryDecoder(error: PlaybackException): Boolean {
+        val playing = _state.value
+        if (error.errorCode != PlaybackException.ERROR_CODE_DECODING_FAILED || !playing.hasRenderedFirstFrame) return false
+        if (currentPlan?.playMethod != PlayMethodFfi.DIRECT_PLAY || playing.seekability != Seekability.SEEKABLE) return false
+        // docs/28 §5: a re-prepare drops a group seek's owed landing report, which would stall the group.
+        if (mode is PlayerMode.Group && playerHolder.seekInFlight) return false
+        val at = _positionTicks.value
+        if (!ReconnectPolicy.retriesDecoder(at, decoderRetriedAtTicks, fallbackPossible())) return false
+        decoderRetriedAtTicks = at
+        AppGraph.diag.event("player.decoderRetry") {
+            causeTag(error)?.let { tag("chain", it) }
+            ms("posMs", PlaybackTicks.ticksToMs(at))
+        }
+        playerHolder.retryAfterError(at, playerHolder.playWhenReady)
+        return true
     }
 
     /**
@@ -1650,6 +1672,7 @@ class PlaybackViewModel internal constructor(
         logPlan(itemId, plan)
         transcodeFallbackAttempted = false // docs/18 §1: one fallback per item
         sessionFallback = null
+        decoderRetriedAtTicks = null
         owner = SessionOwner.Playing(scope)
         lastReportedPaused = null
         playbackWasActive = false

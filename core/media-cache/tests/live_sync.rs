@@ -1,8 +1,8 @@
 //! End-to-end test against a real (dockerized) Jellyfin server: an initial sync doing a real
 //! initial sync and asserting item counts.
 //!
-//! The expected movie count is derived from `dev/media/Movies` at runtime rather than
-//! hardcoded, since local fixtures added to the corpus would rot any fixed number.
+//! Expected counts come from the server itself, never from the files on disk: extras and
+//! alternate versions are files that don't become items of their own.
 //!
 //! Run explicitly (not part of the default `cargo test`):
 //!   cargo test -p media-cache --test live_sync -- --ignored --nocapture
@@ -11,28 +11,31 @@
 
 use std::time::Duration;
 
-use jellyfin_api::{ClientIdentity, JellyfinClient};
+use jellyfin_api::{ClientIdentity, ItemQuery, JellyfinClient};
 use jellyfin_core::BusEvent;
 use media_cache::{Mirror, Sort};
 
 const BASE_URL: &str = "http://localhost:8096";
+/// More rows than any parent on a dev server has.
+const PAGE: u32 = 5_000;
 
-/// Count the video files present in `dev/media/Movies`, the same set the dockerized server
-/// scans (sidecar files like `.srt` don't become items). See the module doc.
-fn corpus_movie_count() -> usize {
-    const VIDEO_EXTS: &[&str] = &["mkv", "mp4", "ts", "avi", "webm", "m4v", "mov"];
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dev/media/Movies");
-    std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("read corpus dir {}: {e}", dir.display()))
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| VIDEO_EXTS.contains(&ext.to_lowercase().as_str()))
+/// The server's own total for `item_type` under `parent_id`, which the mirror must match.
+async fn server_total(client: &JellyfinClient, parent_id: &str, item_type: &str) -> usize {
+    let page = client
+        .get_items(&ItemQuery {
+            parent_id: Some(parent_id.to_string()),
+            include_item_types: vec![item_type.to_string()],
+            recursive: true,
+            is_missing: Some(false),
+            limit: 1,
+            ..ItemQuery::new()
         })
-        .count()
+        .await
+        .expect("count items on the live server");
+    let total = page
+        .total_record_count
+        .expect("server returns TotalRecordCount");
+    usize::try_from(total).expect("a count is never negative")
 }
 
 fn identity() -> ClientIdentity {
@@ -66,7 +69,7 @@ async fn wait_for<F: Fn() -> usize>(
 
 #[tokio::test]
 #[ignore = "requires a live Jellyfin server at localhost:8096 (see dev/README.md: make server-up)"]
-async fn initial_sync_against_live_server_matches_corpus_counts() {
+async fn initial_sync_against_live_server_matches_its_counts() {
     let (client, _auth) = JellyfinClient::authenticate_by_name(
         &jellyfin_api::build_http_client(),
         BASE_URL,
@@ -82,7 +85,7 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mirror = Mirror::open(
         dir.path().to_path_buf(),
-        client,
+        client.clone(),
         bus_rx,
         std::sync::Arc::default(),
         tokio::sync::watch::channel(media_cache::AppPresence::Foreground).1,
@@ -117,39 +120,44 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
     };
 
     // Movies are direct children of the Movies library folder.
-    let expected_movies = corpus_movie_count();
+    let expected_movies = server_total(&client, &movies_id, "Movie").await;
+    assert!(
+        expected_movies > 0,
+        "the live server's Movies library is empty"
+    );
     let movie_count = wait_for("movies", expected_movies, Duration::from_secs(30), || {
         mirror
-            .children_checked(&movies_id, Sort::NameAsc, 0, 200)
+            .children_checked(&movies_id, Sort::NameAsc, 0, PAGE)
             .unwrap_or_default()
             .len()
     })
     .await;
     assert_eq!(
         movie_count, expected_movies,
-        "server's movie count should match the video files in dev/media/Movies \
-         (has the server library-scanned recently added local fixtures? \
-         dev/setup-server.sh triggers a scan)"
+        "the mirror should hold every movie the server counts"
     );
 
     // Episodes nest under Series -> Season, so `latest()` is the mirror's own path to
-    // "recently added" for Shows. For a tvshows view this is series-grouped
-    // (`query::latest_grouped_series`), so the corpus's episodes surface as fewer
-    // series-level rows; the raw episode count is asserted separately below.
+    // "recently added" for Shows: one row per series (`query::latest_grouped_series`).
+    let expected_series = server_total(&client, &shows_id, "Series").await;
+    assert!(
+        expected_series > 0,
+        "the live server's Shows library is empty"
+    );
     let series_latest_count = wait_for(
         "shows latest (series-grouped)",
-        2,
+        expected_series,
         Duration::from_secs(30),
-        || mirror.latest(&shows_id, 200, false).len(),
+        || mirror.latest(&shows_id, PAGE, false).len(),
     )
     .await;
     assert_eq!(
-        series_latest_count, 2,
-        "corpus v1's Shows Latest must show one row per series (2 series), not one per episode"
+        series_latest_count, expected_series,
+        "Shows Latest must show one row per series, not one per episode"
     );
     assert!(
         mirror
-            .latest(&shows_id, 200, false)
+            .latest(&shows_id, PAGE, false)
             .iter()
             .all(|r| r.item_type == "Series"),
         "every row of a tvshows view's Latest shelf must be the series' own row"
@@ -158,56 +166,33 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
     // The server only returns `ParentId` when explicitly requested (see
     // `rows::browse_parent_id`); assert the browse path works end to end against the real
     // server response, series -> seasons -> episodes.
-    let series_rows = mirror
-        .children_checked(&shows_id, Sort::NameAsc, 0, 200)
-        .expect("children");
+    let children = |id: &str| {
+        mirror
+            .children_checked(id, Sort::NameAsc, 0, PAGE)
+            .unwrap_or_default()
+    };
     assert_eq!(
-        series_rows.len(),
-        2,
-        "corpus v1 has 2 series directly under Shows, got {series_rows:?}"
+        children(&shows_id).len(),
+        expected_series,
+        "every series should sit directly under Shows"
     );
-
-    let mut total_episodes_via_children = 0usize;
-    for series in &series_rows {
-        let seasons = wait_for(
-            &format!("seasons of {}", series.name),
-            1,
-            Duration::from_secs(15),
-            || {
-                mirror
-                    .children_checked(&series.id, Sort::NameAsc, 0, 200)
-                    .unwrap_or_default()
-                    .len()
-            },
-        )
-        .await;
-        assert!(
-            seasons >= 1,
-            "series {:?} ({}) should have at least one season as a child, got 0",
-            series.name,
-            series.id
-        );
-
-        let season_rows = mirror
-            .children_checked(&series.id, Sort::NameAsc, 0, 200)
-            .expect("children");
-        for season in &season_rows {
-            let episodes = mirror
-                .children_checked(&season.id, Sort::NameAsc, 0, 200)
-                .expect("children");
-            assert!(
-                !episodes.is_empty(),
-                "season {:?} ({}) under series {:?} should have at least one episode as a child, got 0",
-                season.name,
-                season.id,
-                series.name
-            );
-            total_episodes_via_children += episodes.len();
-        }
-    }
+    let expected_episodes = server_total(&client, &shows_id, "Episode").await;
+    let episodes = wait_for(
+        "episodes via children",
+        expected_episodes,
+        Duration::from_secs(30),
+        || {
+            children(&shows_id)
+                .iter()
+                .flat_map(|series| children(&series.id))
+                .map(|season| children(&season.id).len())
+                .sum()
+        },
+    )
+    .await;
     assert_eq!(
-        total_episodes_via_children, 4,
-        "children(series_id) -> children(season_id) should reach all 4 corpus episodes"
+        episodes, expected_episodes,
+        "children(series_id) -> children(season_id) should reach every episode the server counts"
     );
 
     // Search should find at least one of the distinctly-titled corpus files.
@@ -264,10 +249,8 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
             )
             .expect("count movies-scoped items");
         assert_eq!(
-            movies_scoped as usize,
-            corpus_movie_count(),
-            "all corpus movies must be stamped with the Movies view's id \
-             (count derived from dev/media/Movies -- see module doc)"
+            movies_scoped as usize, expected_movies,
+            "every movie must be stamped with the Movies view's id"
         );
 
         let shows_scoped: i64 = conn
@@ -278,8 +261,8 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
             )
             .expect("count shows-scoped episodes");
         assert_eq!(
-            shows_scoped, 4,
-            "all 4 corpus episodes must be stamped with the Shows view's id"
+            shows_scoped as usize, expected_episodes,
+            "every episode must be stamped with the Shows view's id"
         );
     }
 
@@ -304,17 +287,5 @@ async fn initial_sync_against_live_server_matches_corpus_counts() {
         movies_latest_ids.is_disjoint(&shows_latest_ids),
         "Movies and Shows Latest shelves must never share an id: \
          movies={movies_latest_ids:?} shows={shows_latest_ids:?}"
-    );
-
-    // The Shows library's Latest shelf must be series-grouped (one tile per series,
-    // Jellyfin's GroupItems=true semantics), not one tile per episode.
-    assert_eq!(
-        shows_latest.len(),
-        2,
-        "Shows Latest must show one row per series (2 series, 4 episodes), not one per episode; got {shows_latest:?}"
-    );
-    assert!(
-        shows_latest.iter().all(|r| r.item_type == "Series"),
-        "every row in a tvshows view's Latest shelf must be the series' own row, got {shows_latest:?}"
     );
 }

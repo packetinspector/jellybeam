@@ -1,9 +1,11 @@
 //! docs/07 §1's Classic Home: a hero over rows of shelves.
 
-use media_cache::Mirror;
+use std::collections::HashSet;
+
+use media_cache::{Mirror, ViewSummary};
 
 use super::blocks;
-use crate::settings::Settings;
+use crate::settings::{HomeCollection, Settings};
 use crate::types::Card;
 
 /// docs/07 §1: what Classic draws, already decided. `shelves` is in display order with empty
@@ -22,7 +24,9 @@ pub struct HomeShelf {
 }
 
 /// Where a shelf's cards came from; Kotlin maps it to a localised title and a card treatment.
-#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+/// Unboxed: UniFFI lowers it by value, once per read.
+#[allow(clippy::large_enum_variant)]
+#[derive(uniffi::Enum, Debug, Clone, PartialEq)]
 pub enum ShelfSource {
     ContinueWatching,
     NextUp,
@@ -32,9 +36,38 @@ pub enum ShelfSource {
         view_id: String,
         view_name: String,
     },
+    /// docs/07 §1: one chosen collection; `total` counts every title, not only the shelf's cards.
+    Collection {
+        card: Card,
+        total: u32,
+    },
 }
 
-pub(super) fn build(mirror: &Mirror, settings: &Settings) -> ClassicHome {
+/// docs/07 §1: what the collections chooser draws. `always_first` are the rows ahead of any
+/// collection; an id absent from `collections` means it is gone only when `complete`.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct HomeCollectionPicker {
+    pub account_key: String,
+    pub collections: Vec<PickableCollection>,
+    pub complete: bool,
+    pub always_first: Vec<ShelfSource>,
+}
+
+/// docs/07 §1: one collection to choose; `count` 0 means empty or not yet synced.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct PickableCollection {
+    pub id: String,
+    pub name: String,
+    pub letter: String,
+    pub count: u32,
+}
+
+pub(super) fn build(
+    mirror: &Mirror,
+    settings: &Settings,
+    account_key: &str,
+    local_day: i64,
+) -> ClassicHome {
     let size = settings.home_shelf_size;
     let resume = blocks::resume(mirror, size);
     let next_up = blocks::next_up(mirror, &resume, size);
@@ -47,7 +80,9 @@ pub(super) fn build(mirror: &Mirror, settings: &Settings) -> ClassicHome {
     } else {
         Vec::new()
     };
-    assemble(resume, next_up, favorites, latest_shelves(mirror, settings))
+    let mut library = latest_shelves(mirror, settings);
+    library.extend(collection_shelves(mirror, settings, account_key, local_day));
+    assemble(resume, next_up, favorites, library)
 }
 
 /// One shelf per visible library in server order.
@@ -65,23 +100,115 @@ fn latest_shelves(mirror: &Mirror, settings: &Settings) -> Vec<HomeShelf> {
                 .map(Card::list_cell)
                 .collect();
             HomeShelf {
-                source: ShelfSource::Latest {
-                    view_id: view.id,
-                    view_name: view.name,
-                },
+                source: latest_source(view),
                 cards,
             }
         })
         .collect()
 }
 
-/// docs/07 §1's order: Continue Watching, Next Up, Favorites, then each Latest shelf; an empty
-/// shelf is dropped, and the hero is shelf 0's first card when shelf 0 is Continue Watching.
+fn latest_source(view: ViewSummary) -> ShelfSource {
+    ShelfSource::Latest {
+        view_id: view.id,
+        view_name: view.name,
+    }
+}
+
+/// docs/07 §1: this account's collections in saved order; a repeated id counts once, since a
+/// repeated row key crashes Home.
+fn chosen<'a>(settings: &'a Settings, account_key: &str) -> Vec<&'a HomeCollection> {
+    let mut seen = HashSet::new();
+    settings
+        .home_collections
+        .iter()
+        .filter(|c| c.account_key == account_key && seen.insert(c.id.as_str()))
+        .collect()
+}
+
+/// docs/07 §1: one shelf per chosen collection still in the mirror, hidden libraries' titles
+/// included.
+fn collection_shelves(
+    mirror: &Mirror,
+    settings: &Settings,
+    account_key: &str,
+    local_day: i64,
+) -> Vec<HomeShelf> {
+    chosen(settings, account_key)
+        .into_iter()
+        .filter_map(|collection| {
+            let card = Card::list_cell(mirror.card_by_id(&collection.id)?);
+            let mut ids = mirror.collection_member_ids(&collection.id);
+            let total = media_cache::count_u32(ids.len());
+            if settings.home_collections_shuffle {
+                shuffle_for_day(&mut ids, local_day);
+            }
+            ids.truncate(settings.home_shelf_size as usize);
+            let cards = mirror
+                .cards_by_ids(&ids)
+                .into_iter()
+                .map(Card::list_cell)
+                .collect();
+            Some(HomeShelf {
+                source: ShelfSource::Collection { card, total },
+                cards,
+            })
+        })
+        .collect()
+}
+
+/// docs/07 §1: one order per local day, keyed on the ids (FNV-1a) so a refresh or restart agrees.
+fn shuffle_for_day(ids: &mut [String], local_day: i64) {
+    ids.sort_by_cached_key(|id| {
+        let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, byte| {
+            (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        jellyfin_core::splitmix64(hash, local_day.cast_unsigned())
+    });
+}
+
+/// docs/07 §1: the chooser's read; `None` when a collection query fails, so nothing is written
+/// from a partial list. Hiding the Collections library from Latest doesn't hide its collections.
+pub(crate) fn picker(
+    mirror: &Mirror,
+    settings: &Settings,
+    account_key: String,
+) -> Option<HomeCollectionPicker> {
+    let collections = mirror
+        .collection_choices()?
+        .into_iter()
+        .map(|(id, name, letter, count)| PickableCollection {
+            id,
+            name,
+            letter,
+            count,
+        })
+        .collect();
+    let has_view = mirror
+        .views()
+        .iter()
+        .any(|v| v.collection_type == "boxsets");
+    let mut always_first = vec![ShelfSource::ContinueWatching, ShelfSource::NextUp];
+    if settings.home_show_favorites {
+        always_first.push(ShelfSource::Favorites);
+    }
+    let latest = blocks::visible_views(mirror, &settings.hidden_library_ids, &[]);
+    always_first.extend(latest.into_iter().map(latest_source));
+    Some(HomeCollectionPicker {
+        account_key,
+        collections,
+        complete: has_view && mirror.meta_value("last_full_sync").is_some(),
+        always_first,
+    })
+}
+
+/// docs/07 §1's order: Continue Watching, Next Up, Favorites, then the `library` shelves (Latest,
+/// then collections); an empty shelf is dropped, and the hero is shelf 0's first card when shelf 0
+/// is Continue Watching.
 fn assemble(
     resume: Vec<Card>,
     next_up: Vec<Card>,
     favorites: Vec<Card>,
-    latest: Vec<HomeShelf>,
+    library: Vec<HomeShelf>,
 ) -> ClassicHome {
     let hero = resume.first().cloned();
     let shelves = [
@@ -99,7 +226,7 @@ fn assemble(
         },
     ]
     .into_iter()
-    .chain(latest)
+    .chain(library)
     .filter(|shelf| !shelf.cards.is_empty())
     .collect();
     ClassicHome { hero, shelves }
@@ -125,6 +252,31 @@ mod tests {
 
     fn sources(home: &ClassicHome) -> Vec<ShelfSource> {
         home.shelves.iter().map(|s| s.source.clone()).collect()
+    }
+
+    /// docs/07 §1: only what `chosen` returns is ever queried.
+    #[test]
+    fn only_this_accounts_entries_are_chosen_once_each_in_saved_order() {
+        let entry = |account_key: &str, id: &str| HomeCollection {
+            account_key: account_key.to_string(),
+            id: id.to_string(),
+            name: "Synthetic".to_string(),
+        };
+        let mut settings = Settings::default();
+        assert!(chosen(&settings, "me").is_empty());
+        settings.home_collections = vec![entry("other", "c1")];
+        assert!(chosen(&settings, "me").is_empty());
+        settings.home_collections = vec![
+            entry("me", "c2"),
+            entry("other", "c1"),
+            entry("me", "c1"),
+            entry("me", "c2"),
+        ];
+        let ids: Vec<&str> = chosen(&settings, "me")
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, ["c2", "c1"]);
     }
 
     #[test]

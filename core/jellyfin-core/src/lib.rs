@@ -14,9 +14,10 @@ pub use device_profile::{
     Verdict, VideoCodec, VideoCodecCaps, VideoProfileLevel,
 };
 pub use event_bus::{BusConnection, EventBus, EventBusHandle};
+pub use playback::query_value;
 pub use reporting::{
     account_key, pending_local_item_ids, supersede, FinalDelivery, ReportFacts, ReportList,
-    ReportingSession, Superseded,
+    ReportingSession, Superseded, FALLBACK_VOLUME,
 };
 
 use jellyfin_api::models::{

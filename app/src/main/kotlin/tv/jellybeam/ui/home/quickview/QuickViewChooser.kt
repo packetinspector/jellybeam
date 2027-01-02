@@ -43,9 +43,14 @@ import tv.jellybeam.JellybeamTheme
 import tv.jellybeam.LocalAccent
 import tv.jellybeam.R
 import tv.jellybeam.i18n.uppercaseUi
-import tv.jellybeam.ui.focus.ringClearScrollDistance
+import tv.jellybeam.ui.common.QvLabel
+import tv.jellybeam.ui.common.QvText
+import tv.jellybeam.ui.common.archivo
+import tv.jellybeam.ui.common.mono
+import tv.jellybeam.ui.common.px
 import uniffi.jellybeam_core.ShuffleSource
 import uniffi.jellybeam_core.ShuffleSourceRef
+import tv.jellybeam.ui.focus.chooserScrollBy
 import tv.jellybeam.ui.nav.OwnDrawerLeft
 
 /**
@@ -142,13 +147,4 @@ internal fun ShuffleChooser(env: QvEnv, sources: List<ShuffleSource>, requester:
 internal fun chooserStart(sources: List<ShuffleSource>, last: ShuffleSourceRef?): Int {
     last ?: return 0
     return sources.indexOfFirst { it.source == last }.coerceAtLeast(0)
-}
-
-/**
- * docs/32 §1.8: pixels to scroll so the cursor row sits whole inside the list and clear of its [padding] (a row half
- * under the footer counts as hidden); null when the row isn't laid out, so the caller jumps to it.
- */
-internal fun chooserScrollBy(rowOffset: Int?, rowSize: Int, viewportStart: Int, viewportEnd: Int, padding: Int): Float? {
-    rowOffset ?: return null
-    return ringClearScrollDistance((rowOffset - viewportStart).toFloat(), rowSize.toFloat(), (viewportEnd - viewportStart).toFloat(), padding.toFloat())
 }

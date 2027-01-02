@@ -41,6 +41,7 @@ import uniffi.jellybeam_core.GridCounts
 import uniffi.jellybeam_core.GridFilters
 import uniffi.jellybeam_core.GridGroup
 import uniffi.jellybeam_core.GridSort
+import uniffi.jellybeam_core.HomeCollectionPicker
 import uniffi.jellybeam_core.GridSortField
 import uniffi.jellybeam_core.HomeLayout
 import uniffi.jellybeam_core.QuickViewSettings
@@ -669,6 +670,22 @@ class FakeCoreGateway(
 
     override suspend fun homeSnapshot(layout: HomeLayout): HomeSnapshot =
         HomeSnapshot.Classic(ClassicHome(hero = null, shelves = emptyList()))
+
+    /** What [homeCollectionPicker] returns; null is the real gateway's "can't read". */
+    var homeCollectionPickerValue: HomeCollectionPicker? = null
+
+    /** When non-null, [homeCollectionPicker] awaits this after reading [homeCollectionPickerValue]. */
+    var homeCollectionPickerGate: CompletableDeferred<Unit>? = null
+
+    var homeCollectionPickerCalls = 0
+        private set
+
+    override suspend fun homeCollectionPicker(): HomeCollectionPicker? {
+        homeCollectionPickerCalls++
+        val value = homeCollectionPickerValue
+        homeCollectionPickerGate?.await()
+        return value
+    }
 
     override suspend fun quickViewShuffleSources(): List<ShuffleSource> = emptyList()
 

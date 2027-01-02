@@ -47,6 +47,12 @@ the in-memory state and mirror side effects.
   resume, next_up, favorites and every latest shelf in home_snapshot.
 - `home_show_favorites: bool` (default true) → whether home_snapshot returns
   the Favorites shelf; the drawer's Favorites entry ignores it (docs/07 §5).
+- `home_collections: Vec<HomeCollection { account_key, id, name }>` (default
+  empty) → the collection rows home_snapshot adds for the installed account, in
+  list order (docs/07 §1). `name` is for showing the entry once the collection is
+  gone; a removed account's entries stay, so signing in again brings them back.
+- `home_collections_shuffle: bool` (default false) → device-wide; every
+  collection row takes a new order each local day.
 - `home_resume_art: ResumeArt` (`Episode` default / `SeriesThumb` / `Poster`) →
   Kotlin-only: the art Continue Watching and Next Up draw (docs/07 §1). `load`
   maps the retired bool `home_resume_posters: true` to `Poster` when the new key
